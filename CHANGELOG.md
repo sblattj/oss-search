@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.4.0] - 2026-11-30
+
+### Added
+
+- GITHUB_TOKEN_COMMAND: a shell command (e.g. `gh auth token`) that supplies the GitHub token when GITHUB_TOKEN is unset and is re-run after a GitHub 401, so a long-running `oss-mcp --live` heals after the token is rotated instead of failing every GitHub-backed tool until a restart. One retry per request; refreshes are shared across clients, time out after 15 s, and pause 30 s after a refresh that yields no new token. The token is never logged (#10).
+
 ## [0.3.3] - 2026-11-20
 
 ### Fixed

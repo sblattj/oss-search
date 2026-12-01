@@ -101,10 +101,10 @@ fn npm_shim_and_registry_entry_match_workspace_version() {
 }
 
 #[test]
-fn all_three_sources_read_0_3_3() {
-    assert_eq!(workspace_version(), "0.3.3");
-    assert_eq!(oss_mcp::version::VERSION, "0.3.3");
-    assert_eq!(changelog_version(), "0.3.3");
+fn all_three_sources_read_0_4_0() {
+    assert_eq!(workspace_version(), "0.4.0");
+    assert_eq!(oss_mcp::version::VERSION, "0.4.0");
+    assert_eq!(changelog_version(), "0.4.0");
 }
 
 #[test]
