@@ -5,6 +5,7 @@ use crate::error::{FacadeError, Result};
 use crate::cooldown::{skipped_reason, Cooldown};
 use crate::http::{build_url, header_value, is_rate_limited, rate_limit_wait, Http, DEFAULT_TIMEOUT};
 use crate::rate::RateLimiter;
+use crate::token::GithubToken;
 use crate::types::{BackendResponse, Capabilities, Filters, Hit, Status};
 use crate::BackendClient;
 
@@ -19,7 +20,7 @@ const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25
 pub struct GitHubSearchClient {
     http: Http,
     base: String,
-    token: Option<String>,
+    token: GithubToken,
     limiter: RateLimiter,
     /// Code search and repository search are separate GitHub quotas.
     code_cooldown: Cooldown,
@@ -28,9 +29,9 @@ pub struct GitHubSearchClient {
 
 impl GitHubSearchClient {
     pub fn from_env() -> Self {
-        Self::with_base_and_limiter(
+        Self::with_token_source(
             GITHUB_API_BASE,
-            std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()),
+            GithubToken::from_env(),
             RateLimiter::new(GITHUB_CODE_SEARCH_RPM, std::time::Duration::from_secs(60)),
         )
     }
@@ -42,6 +43,15 @@ impl GitHubSearchClient {
     pub fn with_base_and_limiter(
         base: impl Into<String>,
         token: Option<String>,
+        limiter: RateLimiter,
+    ) -> Self {
+        Self::with_token_source(base, GithubToken::fixed(token), limiter)
+    }
+
+    /// Construct over a shared, refreshable token source.
+    pub fn with_token_source(
+        base: impl Into<String>,
+        token: GithubToken,
         limiter: RateLimiter,
     ) -> Self {
         Self {
@@ -274,7 +284,7 @@ impl GitHubSearchClient {
     ) -> Result<GitHubRepoSearchResponse> {
         let start = Instant::now();
         let mut warnings = Vec::new();
-        if self.token.is_none() {
+        if !self.token.is_configured() {
             warnings.push(
                 "GITHUB_TOKEN is not set: unauthenticated repository search is limited to 10 requests/min"
                     .to_string(),
@@ -289,17 +299,19 @@ impl GitHubSearchClient {
             RepoSort::Updated => params.push(("sort", "updated".to_string())),
         }
         let url = build_url(&self.base, "/search/repositories", &params)?;
-        let mut headers: Vec<(&'static str, String)> = vec![
-            ("Accept", "application/vnd.github+json".to_string()),
-            ("X-GitHub-Api-Version", "2022-11-28".to_string()),
-        ];
-        if let Some(token) = &self.token {
-            headers.push(("Authorization", format!("Bearer {token}")));
-        }
         let mut backoff = INITIAL_BACKOFF;
         let mut attempt = 0;
+        let mut auth_retried = false;
         loop {
             attempt += 1;
+            let sent = self.token.get().await;
+            let mut headers: Vec<(&'static str, String)> = vec![
+                ("Accept", "application/vnd.github+json".to_string()),
+                ("X-GitHub-Api-Version", "2022-11-28".to_string()),
+            ];
+            if let Some(token) = &sent {
+                headers.push(("Authorization", format!("Bearer {token}")));
+            }
             if let Some(rem) = self.repo_cooldown.remaining() {
                 return Ok(GitHubRepoSearchResponse::unavailable(
                     skipped_reason("github repository search", rem),
@@ -373,6 +385,10 @@ impl GitHubSearchClient {
             }
             let code = status.as_u16();
             if code == 401 {
+                if !auth_retried && self.token.refresh_after_unauthorized(sent.as_deref()).await {
+                    auth_retried = true;
+                    continue;
+                }
                 return Ok(GitHubRepoSearchResponse::unavailable(
                     "GitHub rejected the request as unauthorized (401): GITHUB_TOKEN is missing or invalid",
                     start.elapsed(),
@@ -438,7 +454,7 @@ impl BackendClient for GitHubSearchClient {
     async fn search_code(&self, query: &str, filters: &Filters) -> Result<BackendResponse> {
         let start = Instant::now();
         let mut warnings = Vec::new();
-        if self.token.is_none() {
+        if !self.token.is_configured() {
             warnings.push(
                 "GITHUB_TOKEN is not set: GitHub code search requires authentication and unauthenticated requests will be rejected with 401"
                     .to_string(),
@@ -457,17 +473,19 @@ impl BackendClient for GitHubSearchClient {
                 ("page", page.to_string()),
             ],
         )?;
-        let mut headers: Vec<(&'static str, String)> = vec![
-            ("Accept", "application/vnd.github.text-match+json".to_string()),
-            ("X-GitHub-Api-Version", "2022-11-28".to_string()),
-        ];
-        if let Some(token) = &self.token {
-            headers.push(("Authorization", format!("Bearer {token}")));
-        }
         let mut backoff = INITIAL_BACKOFF;
         let mut attempt = 0;
+        let mut auth_retried = false;
         loop {
             attempt += 1;
+            let sent = self.token.get().await;
+            let mut headers: Vec<(&'static str, String)> = vec![
+                ("Accept", "application/vnd.github.text-match+json".to_string()),
+                ("X-GitHub-Api-Version", "2022-11-28".to_string()),
+            ];
+            if let Some(token) = &sent {
+                headers.push(("Authorization", format!("Bearer {token}")));
+            }
             if let Some(rem) = self.code_cooldown.remaining() {
                 return Ok(BackendResponse::unavailable(
                     skipped_reason("github code search", rem),
@@ -552,6 +570,10 @@ impl BackendClient for GitHubSearchClient {
                 });
             }
             if status.as_u16() == 401 {
+                if !auth_retried && self.token.refresh_after_unauthorized(sent.as_deref()).await {
+                    auth_retried = true;
+                    continue;
+                }
                 return Ok(BackendResponse::unavailable(
                     "GitHub rejected the request as unauthorized (401): GITHUB_TOKEN is missing or invalid",
                     start.elapsed(),

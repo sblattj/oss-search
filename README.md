@@ -152,6 +152,13 @@ per-signal model; a GitHub-only repo has no dependents signal, so it is scored
 on stars, recency, and license. Without `GITHUB_TOKEN` repository search is
 limited to 10 requests/min. Sourcegraph answers anonymously; set
 `SOURCEGRAPH_TOKEN` for higher rate limits.
+
+A long-running server whose GitHub token gets rotated (a refreshed `gh` login,
+for example) can read it from a command instead: set
+`GITHUB_TOKEN_COMMAND="gh auth token"`. The command supplies the token when
+`GITHUB_TOKEN` is unset and is re-run after a GitHub 401 (one retry, a 15 s
+timeout, and a 30 s pause before re-running after a failed refresh), so a
+rotated token heals without a restart. Its output is never logged.
 `oss-mcp --help` prints the full invocation contract.
 
 ## Query language

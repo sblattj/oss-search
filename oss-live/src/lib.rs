@@ -60,6 +60,10 @@ pub struct LiveEngineConfig {
     pub ecosystems_packages_base: String,
     pub deps_dev_base: String,
     pub github_token: Option<String>,
+    /// Optional shell command printing a GitHub token (`GITHUB_TOKEN_COMMAND`).
+    /// Supplies the token when `github_token` is unset and is re-run after a
+    /// GitHub 401, so a rotated credential heals without a restart.
+    pub github_token_command: Option<String>,
     /// Optional Sourcegraph token (`SOURCEGRAPH_TOKEN`); anonymous when unset.
     pub sourcegraph_token: Option<String>,
     /// Skip client-side rate-limit pacing (tests only: uncapped pacers).
@@ -77,6 +81,9 @@ impl Default for LiveEngineConfig {
             ecosystems_packages_base: PACKAGES_BASE.to_string(),
             deps_dev_base: DEPS_DEV_BASE.to_string(),
             github_token: std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()),
+            github_token_command: std::env::var(oss_facade::GITHUB_TOKEN_COMMAND_ENV)
+                .ok()
+                .filter(|t| !t.trim().is_empty()),
             sourcegraph_token: std::env::var("SOURCEGRAPH_TOKEN").ok().filter(|t| !t.is_empty()),
             uncapped_limiters: false,
         }
@@ -96,6 +103,7 @@ impl LiveEngineConfig {
             ecosystems_packages_base: base.clone(),
             deps_dev_base: base,
             github_token: Some("test-token".to_string()),
+            github_token_command: None,
             sourcegraph_token: None,
             uncapped_limiters: true,
         }
@@ -111,7 +119,7 @@ pub(crate) struct Inner {
     pub ecosystems: EcosystemsClient,
     pub deps_dev: DepsDevClient,
     pub ranker: Ranker,
-    pub github_token: Option<String>,
+    pub github_token: oss_facade::GithubToken,
     pub last_status: Mutex<HashMap<String, Vec<BackendStatus>>>,
     /// The engine's private runtime. Dropping a runtime blocks (joins its
     /// worker threads), which panics inside an async context — `Drop for
@@ -161,13 +169,21 @@ impl LiveEngine {
         // the rate-limited clients MUST be constructed inside our own
         // runtime's context (block_on here runs the closure on it). The
         // runtime itself is attached afterwards (Runtime is not Clone).
+        let token = oss_facade::GithubToken::new(
+            config.github_token.clone(),
+            config.github_token_command.clone(),
+        );
         let mut inner = rt.block_on(async {
             let github = if config.uncapped_limiters {
-                GitHubSearchClient::with_base(&config.github_api_base, config.github_token.clone())
-            } else {
-                GitHubSearchClient::with_base_and_limiter(
+                GitHubSearchClient::with_token_source(
                     &config.github_api_base,
-                    config.github_token.clone(),
+                    token.clone(),
+                    oss_facade::RateLimiter::uncapped(),
+                )
+            } else {
+                GitHubSearchClient::with_token_source(
+                    &config.github_api_base,
+                    token.clone(),
                     oss_facade::RateLimiter::new(
                         oss_facade::GITHUB_CODE_SEARCH_RPM,
                         std::time::Duration::from_secs(60),
@@ -175,11 +191,15 @@ impl LiveEngine {
                 )
             };
             let github_content = if config.uncapped_limiters {
-                GithubContentClient::with_base(&config.github_api_base, config.github_token.clone())
-            } else {
-                GithubContentClient::with_base_and_limiter(
+                GithubContentClient::with_token_source(
                     &config.github_api_base,
-                    config.github_token.clone(),
+                    token.clone(),
+                    oss_facade::RateLimiter::uncapped(),
+                )
+            } else {
+                GithubContentClient::with_token_source(
+                    &config.github_api_base,
+                    token.clone(),
                     oss_facade::RateLimiter::new(
                         oss_facade::GITHUB_CONTENT_RPM,
                         std::time::Duration::from_secs(60),
@@ -201,7 +221,7 @@ impl LiveEngine {
                 ),
                 deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
                 ranker: Ranker::with_default_config(),
-                github_token: config.github_token,
+                github_token: token,
                 last_status: Mutex::new(HashMap::new()),
                 runtime: None,
             }
@@ -212,10 +232,11 @@ impl LiveEngine {
         }
     }
 
-    /// True when no GITHUB_TOKEN is configured; callers use this to emit a
-    /// startup warning (GitHub code search requires authentication).
+    /// True when neither GITHUB_TOKEN nor GITHUB_TOKEN_COMMAND is configured;
+    /// callers use this to emit a startup warning (GitHub code search
+    /// requires authentication).
     pub fn github_token_absent(&self) -> bool {
-        self.inner.github_token.is_none()
+        !self.inner.github_token.is_configured()
     }
 }
 

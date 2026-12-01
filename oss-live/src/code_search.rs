@@ -122,7 +122,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<Engi
             | PlannedBackend::GrepApp => {}
         }
     }
-    if inner.github_token.is_none()
+    if !inner.github_token.is_configured()
         && statuses.first().is_some_and(|s| s.backend == "github" && s.status == BackendState::Ok)
     {
         statuses[0].detail = Some(

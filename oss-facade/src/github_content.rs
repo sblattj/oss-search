@@ -14,6 +14,7 @@ use crate::cooldown::{skipped_reason, Cooldown};
 use crate::error::{FacadeError, Result};
 use crate::http::{build_url, is_rate_limited, rate_limit_wait, Http, DEFAULT_TIMEOUT};
 use crate::rate::RateLimiter;
+use crate::token::GithubToken;
 
 pub const GITHUB_CONTENT_RPH: u32 = 5000;
 /// Pacer equivalent of [`GITHUB_CONTENT_RPH`]: 5000/hour ≈ 83/minute.
@@ -23,7 +24,7 @@ pub const GITHUB_CONTENT_RPM: u32 = 83;
 pub struct GithubContentClient {
     http: Http,
     base: String,
-    token: Option<String>,
+    token: GithubToken,
     limiter: RateLimiter,
     /// One bucket for every contents/trees request.
     cooldown: Cooldown,
@@ -31,9 +32,9 @@ pub struct GithubContentClient {
 
 impl GithubContentClient {
     pub fn from_env() -> Self {
-        Self::with_base_and_limiter(
+        Self::with_token_source(
             crate::github::GITHUB_API_BASE,
-            std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()),
+            GithubToken::from_env(),
             RateLimiter::new(GITHUB_CONTENT_RPM, std::time::Duration::from_secs(60)),
         )
     }
@@ -47,6 +48,15 @@ impl GithubContentClient {
         token: Option<String>,
         limiter: RateLimiter,
     ) -> Self {
+        Self::with_token_source(base, GithubToken::fixed(token), limiter)
+    }
+
+    /// Construct over a shared, refreshable token source.
+    pub fn with_token_source(
+        base: impl Into<String>,
+        token: GithubToken,
+        limiter: RateLimiter,
+    ) -> Self {
         Self {
             http: Http::with_timeout(DEFAULT_TIMEOUT),
             base: base.into(),
@@ -56,15 +66,31 @@ impl GithubContentClient {
         }
     }
 
-    fn headers(&self) -> Vec<(&'static str, String)> {
+    fn headers(token: Option<&str>) -> Vec<(&'static str, String)> {
         let mut headers: Vec<(&'static str, String)> = vec![
             ("Accept", "application/vnd.github+json".to_string()),
             ("X-GitHub-Api-Version", "2022-11-28".to_string()),
         ];
-        if let Some(token) = &self.token {
+        if let Some(token) = token {
             headers.push(("Authorization", format!("Bearer {token}")));
         }
         headers
+    }
+
+    /// One paced GET. On a 401, refreshes the token source and, if that
+    /// produced a different token, retries exactly once.
+    async fn send(&self, url: &str) -> Result<reqwest::Response> {
+        self.limiter.acquire().await;
+        let sent = self.token.get().await;
+        let resp = self.http.get_once(url, &Self::headers(sent.as_deref())).await?;
+        if resp.status().as_u16() == 401
+            && self.token.refresh_after_unauthorized(sent.as_deref()).await
+        {
+            self.limiter.acquire().await;
+            let fresh = self.token.get().await;
+            return self.http.get_once(url, &Self::headers(fresh.as_deref())).await;
+        }
+        Ok(resp)
     }
 
     /// Error for a call skipped because the contents bucket is cooling down.
@@ -98,8 +124,7 @@ impl GithubContentClient {
         if let Some(e) = self.skipped("tree") {
             return Err(e);
         }
-        self.limiter.acquire().await;
-        let resp = self.http.get_once(&url, &self.headers()).await?;
+        let resp = self.send(&url).await?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -149,8 +174,7 @@ impl GithubContentClient {
         if let Some(e) = self.skipped("contents") {
             return Err(e);
         }
-        self.limiter.acquire().await;
-        let resp = self.http.get_once(&url, &self.headers()).await?;
+        let resp = self.send(&url).await?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }

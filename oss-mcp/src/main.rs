@@ -119,7 +119,9 @@ ENGINE SELECTION
 
 With no arguments, oss-mcp serves MCP over stdio; run it from your agent host
 and it exits when stdin closes. Set GITHUB_TOKEN in the environment for --live
-GitHub code search.";
+GitHub code search, or GITHUB_TOKEN_COMMAND (e.g. `gh auth token`) to read the
+token from a command that is re-run after a 401, so a rotated token needs no
+restart.";
 
 /// Parse the argument vector (argv[1..]) into (live, engine).
 fn parse_args(args: &[String]) -> Result<(bool, Option<String>), String> {
@@ -153,7 +155,9 @@ fn parse_args(args: &[String]) -> Result<(bool, Option<String>), String> {
 }
 
 fn live_engine() -> LiveEngine {
-    if std::env::var("GITHUB_TOKEN").map_or(true, |t| t.is_empty()) {
+    if std::env::var("GITHUB_TOKEN").map_or(true, |t| t.is_empty())
+            && std::env::var("GITHUB_TOKEN_COMMAND").map_or(true, |t| t.trim().is_empty())
+        {
         eprintln!(
             "warning: GITHUB_TOKEN is not set; GitHub code search requires auth and will answer 401 (unauthenticated contents/tree budget is 60/hr)"
         );

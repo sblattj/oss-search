@@ -9,6 +9,7 @@ mod http;
 mod npms;
 mod rate;
 mod sourcegraph;
+mod token;
 mod types;
 
 pub use cooldown::{format_wait, skipped_reason, Cooldown, DEFAULT_COOLDOWN, MAX_COOLDOWN, SHORT_RETRY_MAX};
@@ -30,6 +31,9 @@ pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
 pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
 pub use rate::RateLimiter;
 pub use sourcegraph::{SourcegraphClient, SOURCEGRAPH_BASE, SOURCEGRAPH_DEADLINE};
+pub use token::{
+    GithubToken, GITHUB_TOKEN_COMMAND_ENV, REFRESH_NEGATIVE_TTL, TOKEN_COMMAND_TIMEOUT,
+};
 pub use types::{BackendResponse, Capabilities, Filters, Hit, LineRange, Status};
 
 #[async_trait::async_trait]

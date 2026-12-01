@@ -245,7 +245,9 @@ fn main() {
     }
     let (tool, args) = args_for(&cli.command);
     let engine: Box<dyn SearchEngine> = if cli.live {
-        if std::env::var("GITHUB_TOKEN").map_or(true, |t| t.is_empty()) {
+        if std::env::var("GITHUB_TOKEN").map_or(true, |t| t.is_empty())
+            && std::env::var("GITHUB_TOKEN_COMMAND").map_or(true, |t| t.trim().is_empty())
+        {
             eprintln!(
                 "warning: GITHUB_TOKEN is not set; GitHub code search requires auth and will answer 401 (unauthenticated contents/tree budget is 60/hr)"
             );

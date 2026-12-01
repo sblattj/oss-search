@@ -1298,3 +1298,62 @@ async fn token_absence_is_reported_not_fatal() {
     assert_eq!(gh["status"], json!("ok"));
     assert!(gh["detail"].as_str().unwrap().contains("GITHUB_TOKEN"));
 }
+
+// ------------------------------------------------- token rotation (issue #10)
+
+#[tokio::test]
+async fn rotated_token_heals_through_the_engine_without_restart() {
+    use wiremock::matchers::header;
+    let server = MockServer::start().await;
+    let content = "hello";
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/lib/contents/README.md"))
+        .and(header("Authorization", "Bearer dead-token"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/lib/contents/README.md"))
+        .and(header("Authorization", "Bearer fresh-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "path": "README.md",
+            "size": content.len(),
+            "encoding": "base64",
+            "content": b64_multiline(content),
+        })))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    let engine = tokio::task::spawn_blocking(move || {
+        let mut cfg = LiveEngineConfig::all_at(base);
+        cfg.github_token = Some("dead-token".into());
+        cfg.github_token_command = Some("echo fresh-token".into());
+        LiveEngine::with_config(cfg)
+    })
+    .await
+    .unwrap();
+    assert!(!engine.github_token_absent());
+    let out = call(
+        &engine,
+        "oss_fetch_file",
+        json!({"repo": "acme/lib", "path": "README.md"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["results"][0]["content"], json!("hello"), "{out}");
+}
+
+#[tokio::test]
+async fn token_command_alone_counts_as_configured() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let engine = tokio::task::spawn_blocking(move || {
+        let mut cfg = LiveEngineConfig::all_at(base);
+        cfg.github_token = None;
+        cfg.github_token_command = Some("echo t".into());
+        LiveEngine::with_config(cfg)
+    })
+    .await
+    .unwrap();
+    assert!(!engine.github_token_absent());
+}
