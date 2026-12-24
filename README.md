@@ -47,7 +47,7 @@ Binaries land in `~/.cargo/bin/`.
 `x86_64-unknown-linux-gnu`:
 
 ```sh
-curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.4.0-aarch64-apple-darwin.tar.gz | tar xz
+curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.5.0-aarch64-apple-darwin.tar.gz | tar xz
 ```
 
 From a checkout instead:
@@ -147,10 +147,33 @@ opencode — `opencode.json` at the project root:
 grep.app via its MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms, npms.io);
 without it `oss-mcp` serves an offline stub. `oss_search_repos` draws
 candidates from npms.io (npm packages) and GitHub repository search (any
-language), dedupes them by `owner/name`, and scores both with the same
-per-signal model; a GitHub-only repo has no dependents signal, so it is scored
-on stars, recency, and license. Without `GITHUB_TOKEN` repository search is
-limited to 10 requests/min. Sourcegraph answers anonymously; set
+language) and scores both with the same per-signal model; a GitHub-only repo
+has no dependents signal, so it is scored on stars, recency, and license.
+Without `GITHUB_TOKEN` repository search is limited to 10 requests/min.
+
+How to read an `oss_search_repos` answer:
+
+- **Exact names first.** A project or package named exactly like the search
+  leads and carries `name_match: "exact"` (repo name, `owner/name`, or full
+  package name such as `@scope/name`); a scoped package whose name without the
+  scope matches comes next, as `"scoped"`. A dead namesake does not lead:
+  under 100 packages depend on it, and it is archived, or had no push for two
+  years and has under 1000 stars, or has under ten stars and no dependents.
+  Spell out the owner or scope and it leads anyway. Unknown data never makes a
+  project dead.
+- **One row per repository.** Further npm packages from the same repo are
+  listed in `other_packages` (`response_format: "detailed"`).
+- **`fewer_words`** appears when nothing matched every word. Up to three
+  shorter searches run in a fixed order (without filler words, the first half,
+  the first two words); `used` says which words the results match. Those
+  results are looser matches. Quoted searches, qualifiers, and `NOT`/`OR` are
+  never loosened. A search over GitHub's 256 characters starts with the first
+  shorter one that fits.
+- **`incomplete`** appears, with `partial: true`, when a source failed, hit a
+  limit, or ran out of time, and names it. An empty answer with `incomplete`
+  does not mean there is nothing. One call takes at most 30 s.
+
+The CLI prints the last two as `note:` lines on stderr too. Sourcegraph answers anonymously; set
 `SOURCEGRAPH_TOKEN` for higher rate limits.
 
 A long-running server whose GitHub token gets rotated (a refreshed `gh` login,
@@ -174,7 +197,7 @@ Structured JSON fields are canonical (arrays = OR, across fields = AND, `-` pref
 The repo ships its own evidence: `data/e2e/E2E-REPORT.md` (9/9 gate through the release binaries), golden-set eval (`data/e2e/eval/EVAL.md`), and the hot-set latency table (`data/e2e/hotset/LATENCY.md`).
 
 ```sh
-cargo test --workspace   # 432 tests
+cargo test --workspace   # 529 tests
 ```
 
 ## Workspace layout

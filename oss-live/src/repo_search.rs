@@ -36,7 +36,9 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::shorter_search::shorter_searches;
 use crate::status;
-use crate::util::{activity, days_since, license_class, repo_from_link, star_tier};
+use crate::util::{
+    activity, days_since, is_known_forge, license_class, repo_from_link, star_tier,
+};
 use crate::Inner;
 
 /// ecosyste.ms registry slug for npm (the live registry name).
@@ -44,6 +46,8 @@ const NPM_REGISTRY: &str = "npmjs.org";
 /// Cap on ecosyste.ms enrichment candidates per search (2 lookups each),
 /// staying far below the 5000/hour budget.
 const MAX_ENRICHED: usize = 12;
+/// GitHub rejects a longer search text (qualifiers not counted) with a 422.
+const GITHUB_MAX_CHARS: usize = 256;
 
 /// How a row's name relates to the search as typed (never to a shortened one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,6 +74,10 @@ struct CandidateRow {
     repo: Option<(String, String)>,
     sources: Vec<&'static str>,
     rank: Option<RankResult>,
+    /// Past the lookup cap: nobody asked for its dependents and stars.
+    skipped: bool,
+    /// The package lookup failed, so its dependents are unknown, not zero.
+    package_unknown: bool,
 }
 
 /// GitHub language qualifier for the npm-flavoured aliases this tool accepts.
@@ -168,18 +176,23 @@ fn package_match(package: &str, wanted: &str) -> NameMatch {
 }
 
 /// A namesake nobody uses any more must not win on its name alone. Plainly
-/// dead: almost no packages depend on it, and it is archived, or had no push
-/// for two years, or has under ten stars and no dependents at all. Without any
-/// metadata there is no telling, so it is not called dead.
+/// dead: under 100 packages depend on it, and it is archived, or had no push
+/// for two years and has under 1000 stars, or has under ten stars and no
+/// dependents at all. Only known values count: a failed lookup never makes a
+/// project look dead.
 fn is_dead_namesake(row: &CandidateRow) -> bool {
-    if row.package_meta.is_none() && row.repo_meta.is_none() {
-        return false;
-    }
-    let s = signals_for(row);
-    s.dependents_count < 100
-        && (s.archived
-            || s.last_push_days_ago.is_some_and(|d| d > 730)
-            || (s.dependents_count == 0 && s.stars < 10))
+    let dependents = match row.package_meta.as_ref().and_then(|p| p.dependent_packages_count) {
+        Some(n) => n,
+        None if row.package_unknown => return false,
+        None => 0,
+    };
+    let Some(repo) = &row.repo_meta else { return false };
+    let stars_under = |n: u64| repo.stargazers_count.is_some_and(|s| s < n);
+    let days = repo.pushed_at.as_deref().and_then(days_since);
+    dependents < 100
+        && (repo.archived == Some(true)
+            || (days.is_some_and(|d| d > 730) && stars_under(1000))
+            || (dependents == 0 && stars_under(10)))
 }
 
 fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
@@ -187,7 +200,13 @@ fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     for package in row.package.iter().chain(&row.other_packages) {
         best = best.min(package_match(package, wanted));
     }
-    if let Some((_, full)) = &row.repo {
+    // A scoped namesake needs data to win: there can be dozens of them.
+    if best == NameMatch::Scoped && row.package_meta.is_none() {
+        best = NameMatch::None;
+    }
+    // On an unknown host the link may be any web page, not a repository.
+    let is_repo = |host: &str| is_known_forge(host) || row.repo_meta.is_some();
+    if let Some((_, full)) = row.repo.as_ref().filter(|(host, _)| is_repo(host)) {
         let full = full.to_lowercase();
         if full == wanted || full.rsplit('/').next() == Some(wanted) {
             best = NameMatch::Exact;
@@ -195,7 +214,8 @@ fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     }
     // Owner or scope spelled out: there is only one such project, dead or not.
     let spelled_out = wanted.contains('/') && best == NameMatch::Exact;
-    if best != NameMatch::None && !spelled_out && is_dead_namesake(row) {
+    let unchecked = row.skipped && row.package_meta.is_none() && row.repo_meta.is_none();
+    if best != NameMatch::None && !spelled_out && (unchecked || is_dead_namesake(row)) {
         return NameMatch::None;
     }
     best
@@ -239,8 +259,23 @@ fn github_text(query: &str) -> String {
         .join(" ")
 }
 
-/// Position in the answer: `off:N`, or `off:N:words:K` when the results came
-/// from the K-th shorter search, so the next page asks for the same words.
+/// Short fingerprint of everything that decides which rows a search gives, so
+/// a cursor for shortened words only works with the search it came from.
+fn fingerprint(params: &SearchReposParams) -> String {
+    let text = format!(
+        "{}\n{:?}\n{:?}\n{:?}\n{:?}",
+        params.query, params.language, params.min_stars, params.topic, params.sort
+    );
+    // FNV-1a: the same in every build, unlike the std hasher.
+    let hash = text
+        .bytes()
+        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("{hash:08x}")
+}
+
+/// Position in the answer: `off:N`, or `off:N:words:K:F` when the results came
+/// from the K-th shorter search (F = [`fingerprint`]), so the next page asks
+/// for the same words.
 fn parse_cursor(
     params: &SearchReposParams,
     steps: &[String],
@@ -249,7 +284,10 @@ fn parse_cursor(
     let (plain, step) = match params.cursor.as_deref().and_then(|c| c.split_once(":words:")) {
         Some((plain, step)) => (
             Some(plain.to_string()),
-            step.parse().ok().filter(|k| (1..=steps.len()).contains(k)),
+            step.split_once(':')
+                .filter(|(_, print)| *print == fingerprint(params))
+                .and_then(|(k, _)| k.parse().ok())
+                .filter(|k| (1..=steps.len()).contains(k)),
         ),
         None => (params.cursor.clone(), Some(0)),
     };
@@ -273,9 +311,47 @@ fn parse_cursor(
 /// One search over all sources, ranked and filtered.
 struct Found {
     rows: Vec<CandidateRow>,
-    upstream_has_more: bool,
     partial: bool,
     statuses: Vec<BackendStatus>,
+}
+
+/// Answers of ecosyste.ms kept for one call: the retries often meet the same
+/// packages and repositories again.
+#[derive(Default)]
+struct Lookups {
+    packages: HashMap<String, Option<EcosystemsPackageMeta>>,
+    repos: HashMap<String, Result<Option<EcosystemsRepoMeta>, ()>>,
+}
+
+fn fits_github(words: &str) -> bool {
+    github_text(words).chars().count() <= GITHUB_MAX_CHARS
+}
+
+fn quoted(words: &[String]) -> String {
+    words.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")
+}
+
+/// Say what was searched when the answer is not for the search as typed.
+fn fewer_words(sent: &[String], found: &Found, too_long: bool) -> FewerWords {
+    let why = if too_long {
+        format!("The search is longer than the {GITHUB_MAX_CHARS} characters GitHub accepts, so it was not sent whole.")
+    } else {
+        "Nothing matched all the words.".to_string()
+    };
+    let last = sent.last().cloned().unwrap_or_default();
+    let (used, note) = if !found.rows.is_empty() {
+        let note = format!("{why} These are looser matches, found with only: `{last}`.");
+        (Some(last), note)
+    } else if found.partial {
+        let mut note = format!("{why} The shorter search `{last}` did not get a full answer.");
+        if sent.len() > 1 {
+            note += &format!(" These found nothing: {}.", quoted(&sent[..sent.len() - 1]));
+        }
+        (None, note)
+    } else {
+        (None, format!("{why} These shorter searches found nothing: {}.", quoted(sent)))
+    };
+    FewerWords { used, tried: sent.to_vec(), note }
 }
 
 pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
@@ -285,10 +361,18 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     let deadline = Instant::now() + inner.repo_search_deadline;
 
     // Step 0 is the search as typed; a cursor stays on the step it came from.
+    // A text GitHub would reject starts at the first shorter search that fits.
+    let too_long = !fits_github(&params.query) && steps.iter().any(|s| fits_github(s));
+    let first = if first == 0 && too_long {
+        1 + steps.iter().position(|s| fits_github(s)).unwrap_or(0)
+    } else {
+        first
+    };
     let mut step = first;
+    let mut lookups = Lookups::default();
     let mut found = loop {
         let words = if step == 0 { &params.query } else { &steps[step - 1] };
-        let found = search_once(inner, params, words, deadline).await;
+        let found = search_once(inner, params, words, deadline, &mut lookups).await;
         let answered_nothing = found.rows.is_empty() && !found.partial;
         if !answered_nothing || params.cursor.is_some() || step == steps.len() {
             break found;
@@ -296,28 +380,8 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         step += 1;
     };
 
-    let fewer_words = (step > 0).then(|| {
-        let tried = steps[..step].to_vec();
-        if found.rows.is_empty() {
-            FewerWords {
-                used: None,
-                note: format!(
-                    "Nothing matched all the words, nor these shorter searches: {}.",
-                    tried.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")
-                ),
-                tried,
-            }
-        } else {
-            let used = tried[step - 1].clone();
-            FewerWords {
-                note: format!(
-                    "Nothing matched all the words. These are looser matches, found with only: `{used}`."
-                ),
-                used: Some(used),
-                tried,
-            }
-        }
-    });
+    let fewer_words =
+        (step > 0).then(|| fewer_words(&steps[first.max(1) - 1..step], &found, too_long));
 
     // Page over the final ordered list.
     let total = found.rows.len();
@@ -328,7 +392,13 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         .iter()
         .map(|r| row_json(r, name_match(r, &wanted)))
         .collect();
-    let has_more = end < total || found.upstream_has_more;
+    // Only rows this call can really page to; more matches upstream are noted
+    // in the source's status.
+    let has_more = end < total;
+    let end_cursor = match step {
+        0 => format!("off:{end}"),
+        k => format!("off:{end}:words:{k}:{}", fingerprint(params)),
+    };
     let statuses = std::mem::take(&mut found.statuses);
     inner.record("oss_search_repos", statuses.clone());
     Ok(EngineOutput {
@@ -336,10 +406,8 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         total: total as u64,
         has_more,
         partial: found.partial,
-        next_cursor: has_more.then(|| match step {
-            0 => format!("off:{end}"),
-            k => format!("off:{end}:words:{k}"),
-        }),
+        next_cursor: has_more.then(|| end_cursor.clone()),
+        end_cursor: Some(end_cursor),
         fewer_words,
         statuses: Some(statuses),
     })
@@ -350,6 +418,7 @@ async fn search_once(
     params: &SearchReposParams,
     words: &str,
     deadline: Instant,
+    lookups: &mut Lookups,
 ) -> Found {
     let timed_out = || {
         format!(
@@ -376,7 +445,13 @@ async fn search_once(
     let gh_words = github_text(words);
     let (npms_resp, gh_resp) = tokio::join!(
         timeout_at(deadline, inner.npms.search_code(words, &npms_filters)),
-        timeout_at(deadline, inner.github.search_repos(&gh_words, &gh_filters)),
+        async {
+            if fits_github(words) {
+                Some(timeout_at(deadline, inner.github.search_repos(&gh_words, &gh_filters)).await)
+            } else {
+                None
+            }
+        },
     );
 
     let npms_down = |reason: String| (Vec::new(), false, status::unavailable("npms.io", reason), true);
@@ -414,9 +489,12 @@ async fn search_once(
 
     let gh_down = |reason: String| (Vec::new(), false, status::unavailable("github", reason), true);
     let (gh_hits, gh_has_more, gh_status, gh_failed) = match gh_resp {
-        Err(_) => gh_down(timed_out()),
-        Ok(Err(e)) => gh_down(e.to_string()),
-        Ok(Ok(resp)) => match resp.status {
+        None => gh_down(format!(
+            "not asked: the search is longer than the {GITHUB_MAX_CHARS} characters it accepts, use fewer words"
+        )),
+        Some(Err(_)) => gh_down(timed_out()),
+        Some(Ok(Err(e))) => gh_down(e.to_string()),
+        Some(Ok(Ok(resp))) => match resp.status {
             oss_facade::Status::Unavailable { reason } => gh_down(reason),
             oss_facade::Status::Degraded { reason } => (
                 resp.hits,
@@ -435,6 +513,8 @@ async fn search_once(
         },
     };
 
+    let npms_status = note_more(npms_status, npms_has_more);
+    let gh_status = note_more(gh_status, gh_has_more);
     npms_hits.retain(|h| h.repo.as_deref().is_some_and(|n| !n.is_empty()));
     let wanted = params.query.trim().to_lowercase();
 
@@ -442,8 +522,7 @@ async fn search_once(
     // one per repository. `failed` counts packages with a failed lookup.
     let (mut looked_up, mut failed, mut package_failed) = (0usize, 0usize, 0usize);
     let mut first_error: Option<String> = None;
-    let mut packages: HashMap<String, Option<EcosystemsPackageMeta>> = HashMap::new();
-    let mut repos: HashMap<String, Result<Option<EcosystemsRepoMeta>, ()>> = HashMap::new();
+    let Lookups { packages, repos } = lookups;
 
     // npms.io does not index every package. A full scoped name is specific
     // enough to ask the registry data for it directly.
@@ -484,7 +563,13 @@ async fn search_once(
     // leave them without the data that tells a live project from a dead one.
     let mut order: Vec<usize> = (0..npms_hits.len()).collect();
     order.sort_by_key(|&i| package_match(npms_hits[i].repo.as_deref().unwrap_or(""), &wanted));
-    order.truncate(MAX_ENRICHED);
+    // Filters and sorts on stars, language or age need the data of every row
+    // (at most 25); the fitness order can live with the first ones.
+    let needs_all =
+        params.min_stars.is_some() || params.language.is_some() || params.sort != SortMode::Fitness;
+    if !needs_all {
+        order.truncate(MAX_ENRICHED);
+    }
     let mut rows: Vec<CandidateRow> = Vec::new();
     for (i, hit) in npms_hits.iter().enumerate() {
         rows.push(CandidateRow {
@@ -505,32 +590,35 @@ async fn search_once(
                 vec!["npms.io"]
             },
             rank: None,
+            skipped: !order.contains(&i),
+            package_unknown: false,
         });
     }
     for &i in &order {
         let hit = &npms_hits[i];
         let name = hit.repo.clone().unwrap_or_default();
         looked_up += 1;
-        let mut this_failed = false;
+        let (mut this_failed, mut package_unknown) = (false, false);
         let mut fail = |reason: String| {
             this_failed = true;
             first_error.get_or_insert(reason);
         };
-        let package_meta = match packages.remove(&name) {
-            Some(known) => known,
+        let package_meta = match packages.get(&name) {
+            Some(known) => known.clone(),
             None => {
-                match timeout_at(deadline, inner.ecosystems.package_metadata(NPM_REGISTRY, &name)).await {
-                    Ok(Ok(meta)) => meta,
-                    Ok(Err(e)) => {
-                        fail(e.to_string());
-                        package_failed += 1;
-                        None
-                    }
-                    Err(_) => {
-                        fail(timed_out());
-                        package_failed += 1;
-                        None
-                    }
+                let answer =
+                    timeout_at(deadline, inner.ecosystems.package_metadata(NPM_REGISTRY, &name)).await;
+                if let Ok(Ok(meta)) = answer {
+                    packages.insert(name.clone(), meta.clone());
+                    meta
+                } else {
+                    fail(match answer {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => timed_out(),
+                    });
+                    package_failed += 1;
+                    package_unknown = true;
+                    None
                 }
             }
         };
@@ -568,6 +656,16 @@ async fn search_once(
         }
         row.package_meta = package_meta;
         row.repo_meta = repo_meta;
+        row.package_unknown = package_unknown;
+    }
+    // Rows past the cap get what is already known about their repository, so a
+    // renamed one still meets its other packages under one name.
+    for row in rows.iter_mut().filter(|r| r.skipped) {
+        let known = row.repo.as_ref().and_then(|r| repos.get(&repo_key(r)));
+        if let Some(Ok(Some(meta))) = known {
+            row.repo = repo_of(None, Some(meta), None).or(row.repo.take());
+            row.repo_meta = Some(meta.clone());
+        }
     }
     let why = first_error.unwrap_or_default();
     let eco_status = if npms_failed && gh_failed && gh_hits.is_empty() && looked_up == 0 {
@@ -622,16 +720,29 @@ async fn search_once(
             repo: Some(repo),
             sources: vec!["github"],
             rank: None,
+            skipped: false,
+            package_unknown: false,
         });
     }
 
     rank_and_filter(inner, params, &wanted, &mut rows);
     Found {
         rows,
-        upstream_has_more: npms_has_more || gh_has_more,
         partial: npms_failed || gh_failed || failed > 0,
         statuses: vec![npms_status, gh_status, eco_status],
     }
+}
+
+/// Only the first page of each source is ranked; say so when there was more.
+fn note_more(mut status: BackendStatus, more: bool) -> BackendStatus {
+    if more {
+        let note = "has more matches than were ranked; narrow the search or raise limit to see others";
+        status.detail = Some(match status.detail.take() {
+            Some(d) => format!("{d}; {note}"),
+            None => note.to_string(),
+        });
+    }
+    status
 }
 
 /// Fold packages published from one repository into one row. The package that
@@ -773,7 +884,12 @@ fn row_json(row: &CandidateRow, name_match: NameMatch) -> Value {
         .repo_meta
         .as_ref()
         .and_then(|m| m.full_name.clone())
-        .or_else(|| row.repo.as_ref().map(|(_, path)| path.clone()));
+        .or_else(|| {
+            row.repo
+                .as_ref()
+                .filter(|(host, _)| is_known_forge(host))
+                .map(|(_, path)| path.clone())
+        });
     let license = row
         .npm_license
         .clone()

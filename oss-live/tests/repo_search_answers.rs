@@ -223,13 +223,16 @@ async fn a_failed_source_is_not_taken_for_nothing_found() {
     npms(&server, &[]).await;
     Mock::given(method("GET"))
         .and(path("/search/repositories"))
-        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        // Not a 429: the client's own cooldown would hide a second request.
+        .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
 
     let out = search(&server, json!({"query": "zorblat file format parser"})).await;
 
-    assert_eq!(github_queries(&server).await.len(), 1, "no retry into a rate limit");
+    let mut sent = github_queries(&server).await;
+    sent.dedup(); // the HTTP client repeats a 500 by itself
+    assert_eq!(sent, ["zorblat file format parser"], "no shorter search after a failure");
     assert_eq!(out["partial"], json!(true));
     let text = out["incomplete"].as_str().expect("incomplete is spelled out");
     assert!(text.contains("github"), "{text}");
@@ -446,6 +449,8 @@ async fn a_source_failing_during_a_retry_is_reported() {
     assert_eq!(out["partial"], json!(true));
     assert!(out["incomplete"].as_str().unwrap().contains("github"));
     assert_eq!(out["fewer_words"]["tried"], json!(["zorblat parser"]));
+    let note = out["fewer_words"]["note"].as_str().unwrap();
+    assert!(note.contains("did not get a full answer") && !note.contains("found nothing"), "{note}");
 }
 
 #[tokio::test]
@@ -480,11 +485,334 @@ async fn a_cursor_from_another_query_is_refused() {
         call_tool(
             &engine,
             "oss_search_repos",
-            Some(json!({"query": "zorblat", "cursor": "off:1:words:2"})),
+            Some(json!({"query": "zorblat", "cursor": "off:1:words:1:00000000"})),
         )
         .unwrap_err()
     })
     .await
     .unwrap();
     assert_eq!(err.code(), "invalid_value");
+}
+
+// ------------------------------------------------------- 5. only known facts
+
+/// `gh_repo` last pushed on `pushed`.
+fn gh_repo_pushed(full_name: &str, stars: u64, pushed: &str) -> Value {
+    let mut repo = gh_repo(full_name, stars, false);
+    repo["pushed_at"] = json!(pushed);
+    repo
+}
+
+/// Repository metadata with a push date and language.
+async fn repo_meta_with(server: &MockServer, full_name: &str, stars: u64, pushed: &str, lang: &str) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repositories/lookup"))
+        .and(query_param("url", format!("https://github.com/{full_name}")))
+        .respond_with(ok(json!({
+            "full_name": full_name,
+            "stargazers_count": stars,
+            "pushed_at": pushed,
+            "archived": false,
+            "language": lang,
+            "html_url": format!("https://github.com/{full_name}")
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn requests_to(server: &MockServer, prefix: &str) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path().starts_with(prefix)).count()
+}
+
+const OLD: &str = "2020-01-01T00:00:00Z";
+const NEW: &str = "2999-01-01T00:00:00Z";
+
+/// `n` packages `prefix0..`, each from its own repo with the given data.
+async fn many_packages(server: &MockServer, n: usize, stars: u64, lang: &str) {
+    let names: Vec<(String, String)> = (0..n)
+        .map(|i| (format!("zorb-{i}"), format!("https://github.com/acme/zorb-{i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = names.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    npms(server, &refs).await;
+    for (name, repo) in &names {
+        package(server, name, 5, repo).await;
+        repo_meta_with(server, &format!("acme/{name}"), stars, NEW, lang).await;
+    }
+}
+
+#[tokio::test]
+async fn namesakes_past_the_lookup_cap_do_not_win_unchecked() {
+    let server = MockServer::start().await;
+    let names: Vec<(String, String)> = (0..19)
+        .map(|i| (format!("@s{i}/zorblat"), format!("https://github.com/s{i}/mono")))
+        .collect();
+    let refs: Vec<(&str, &str)> = names.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    npms(&server, &refs).await;
+    for (i, (name, repo)) in names.iter().enumerate() {
+        package(&server, name, 0, repo).await;
+        repo_meta(&server, &format!("s{i}/mono"), 1).await;
+    }
+    github(&server, "zorblat", vec![gh_repo("big/real", 90_000, false)]).await;
+
+    let out = search(&server, json!({"query": "zorblat"})).await;
+
+    assert_eq!(repos(&out)[0], "big/real");
+    let marked = out["results"].as_array().unwrap().iter().filter(|r| r.get("name_match").is_some());
+    assert_eq!(marked.count(), 0, "nobody checked these: {out}");
+}
+
+/// Who leads for `zorblat`: the exact GitHub repo, or `x/zorblat-tutorial`?
+async fn leads_against_a_tutorial(repo: Value, query: &str) -> String {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, query, vec![repo, gh_repo("x/zorblat-tutorial", 900, false)]).await;
+    repos(&search(&server, json!({"query": query})).await)[0].clone()
+}
+
+#[tokio::test]
+async fn a_quiet_but_popular_exact_name_is_not_dead() {
+    let popular = gh_repo_pushed("acme/zorblat", 30_000, OLD);
+    assert_eq!(leads_against_a_tutorial(popular, "zorblat").await, "acme/zorblat");
+}
+
+#[tokio::test]
+async fn dead_namesakes_do_not_lead_unless_spelled_out() {
+    let stale = gh_repo_pushed("acme/zorblat", 90, OLD);
+    let tiny = gh_repo("acme/zorblat", 3, false);
+    for dead in [stale, tiny] {
+        assert_eq!(leads_against_a_tutorial(dead.clone(), "zorblat").await, "x/zorblat-tutorial");
+        assert_eq!(leads_against_a_tutorial(dead, "acme/zorblat").await, "acme/zorblat");
+    }
+}
+
+/// `zorblat` (old, 90 stars) next to a livelier `zorblat-helper`.
+async fn old_package(dependents: u64, failing: Option<&str>) -> Value {
+    let server = MockServer::start().await;
+    npms(
+        &server,
+        &[
+            ("zorblat", "https://github.com/acme/zorb-mono"),
+            ("zorblat-helper", "https://github.com/x/helper"),
+        ],
+    )
+    .await;
+    github_otherwise_empty(&server).await;
+    if let Some(p) = failing {
+        let mut mock = Mock::given(method("GET")).and(path(p));
+        if p.ends_with("lookup") {
+            mock = mock.and(query_param("url", "https://github.com/acme/zorb-mono"));
+        }
+        mock.respond_with(ResponseTemplate::new(500)).with_priority(1).mount(&server).await;
+    }
+    package(&server, "zorblat", dependents, "https://github.com/acme/zorb-mono").await;
+    package(&server, "zorblat-helper", 50, "https://github.com/x/helper").await;
+    repo_meta_with(&server, "acme/zorb-mono", 90, OLD, "JavaScript").await;
+    repo_meta(&server, "x/helper", 900).await;
+    search(&server, json!({"query": "zorblat"})).await
+}
+
+#[tokio::test]
+async fn an_old_package_many_depend_on_is_not_dead() {
+    assert_eq!(repos(&old_package(5_000, None).await)[0], "acme/zorb-mono");
+    assert_eq!(repos(&old_package(5, None).await)[0], "x/helper", "control: few dependents");
+}
+
+#[tokio::test]
+async fn a_failed_lookup_never_makes_a_project_look_dead() {
+    for failing in [
+        "/api/v1/registries/npmjs.org/packages/zorblat",
+        "/api/v1/repositories/lookup",
+    ] {
+        let out = old_package(0, Some(failing)).await;
+        assert_eq!(repos(&out)[0], "acme/zorb-mono", "{failing}");
+        assert_eq!(out["partial"], json!(true), "{failing}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_direct_lookup_of_a_scoped_name_is_reported() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github_otherwise_empty(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/registries/npmjs.org/packages/@acme%2Fzorblat"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let out = search(&server, json!({"query": "@acme/zorblat"})).await;
+    assert_eq!(out["partial"], json!(true));
+    assert!(out["incomplete"].as_str().unwrap().contains("ecosyste.ms"));
+}
+
+#[tokio::test]
+async fn a_self_hosted_repository_keeps_its_data() {
+    let server = MockServer::start().await;
+    let link = "https://git.zorb.example/acme/zorblat";
+    npms(&server, &[("zorblat", link)]).await;
+    package(&server, "zorblat", 0, link).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repositories/lookup"))
+        .and(query_param("url", link))
+        .respond_with(ok(json!({
+            "full_name": "acme/zorblat", "stargazers_count": 7000, "pushed_at": NEW, "html_url": link
+        })))
+        .mount(&server)
+        .await;
+    github_otherwise_empty(&server).await;
+
+    let out = search(&server, json!({"query": "zorblat"})).await;
+
+    assert_eq!(out["results"][0]["stars"], json!(7000));
+    assert_eq!(out["results"][0]["url"], json!(link));
+    assert_eq!(out["results"][0]["name_match"], json!("exact"));
+}
+
+#[tokio::test]
+async fn a_web_page_link_is_not_taken_for_an_exact_repo_name() {
+    let server = MockServer::start().await;
+    npms(&server, &[("quux", "https://shop.example/products/zorblat")]).await;
+    github_otherwise_empty(&server).await;
+    let out = search(&server, json!({"query": "zorblat"})).await;
+    assert_eq!(repos(&out), ["quux"]);
+    assert!(out["results"][0].get("name_match").is_none(), "{out}");
+}
+
+// ----------------------------------------------------- 6. requests and paging
+
+#[tokio::test]
+async fn retries_do_not_look_up_the_same_package_twice() {
+    let server = MockServer::start().await;
+    many_packages(&server, 12, 50, "JavaScript").await;
+    github_otherwise_empty(&server).await;
+
+    let query = "zorblat agent for quux web testing with natural language";
+    let out = search(&server, json!({"query": query, "language": "rust"})).await;
+
+    assert_eq!(repos(&out).len(), 0);
+    assert_eq!(github_queries(&server).await.len(), 4);
+    assert_eq!(requests_to(&server, "/api/v1/registries").await, 12);
+    assert_eq!(requests_to(&server, "/api/v1/repositories").await, 12);
+}
+
+#[tokio::test]
+async fn a_star_filter_checks_every_candidate() {
+    let server = MockServer::start().await;
+    many_packages(&server, 20, 5_000, "JavaScript").await;
+    github_otherwise_empty(&server).await;
+    let args = json!({"query": "zorb kit", "min_stars": 100, "limit": 30});
+    assert_eq!(repos(&search(&server, args).await).len(), 20);
+}
+
+#[tokio::test]
+async fn a_search_too_long_for_github_starts_with_one_that_fits() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "zorblat parser", vec![gh_repo("acme/zorb", 90, false)]).await;
+    github_otherwise_empty(&server).await;
+    let query = format!("zorblat parser {}", "reading very long descriptions ".repeat(20));
+
+    let out = search(&server, json!({"query": query})).await;
+
+    assert_eq!(repos(&out), ["acme/zorb"]);
+    assert_eq!(out["fewer_words"]["used"], json!("zorblat parser"));
+    assert!(out["fewer_words"]["note"].as_str().unwrap().contains("longer than"));
+    assert_eq!(out["partial"], json!(false));
+    assert!(github_queries(&server).await.iter().all(|q| q.chars().count() <= 256));
+
+    let quoted = format!("\"{}\"", "zorblat ".repeat(40));
+    let out = search(&server, json!({"query": quoted})).await;
+    assert_eq!(out["partial"], json!(true));
+    assert!(out["incomplete"].as_str().unwrap().contains("use fewer words"), "{out}");
+}
+
+/// Follow the cursors to the end (at most 10 pages).
+async fn all_pages(server: &MockServer, limit: u64) -> Vec<String> {
+    let (mut seen, mut cursor) = (Vec::new(), Value::Null);
+    for _ in 0..10 {
+        let out = search(server, json!({"query": "zorb kit", "limit": limit, "cursor": cursor})).await;
+        seen.extend(repos(&out));
+        cursor = out["next_cursor"].clone();
+        assert_eq!(out["has_more"], json!(!cursor.is_null()));
+        if cursor.is_null() {
+            return seen;
+        }
+    }
+    panic!("paging never ended: {seen:?}");
+}
+
+#[tokio::test]
+async fn paging_ends_and_says_when_a_source_had_more() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let items: Vec<Value> = (0..10).map(|i| gh_repo(&format!("a/r{i}"), 10 + i, false)).collect();
+    Mock::given(method("GET"))
+        .and(path("/search/repositories"))
+        .respond_with(ok(json!({"total_count": 500, "incomplete_results": false, "items": items})))
+        .mount(&server)
+        .await;
+    assert_eq!(all_pages(&server, 5).await.len(), 10);
+    let out = search(&server, json!({"query": "zorb kit", "limit": 5})).await;
+    assert!(out["backend_status"].to_string().contains("more matches than were ranked"), "{out}");
+}
+
+#[tokio::test]
+async fn rows_dropped_by_the_size_cap_are_on_the_next_page() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let items = (0..30)
+        .map(|i| {
+            let mut repo = gh_repo(&format!("some-owner/some-repo-{i:02}"), 100 + i, false);
+            repo["description"] = json!("d".repeat(500));
+            repo
+        })
+        .collect();
+    github(&server, "zorb kit", items).await;
+    for limit in [25, 30] {
+        let mut seen = all_pages(&server, limit).await;
+        assert_eq!(seen.len(), 30, "limit {limit}: none twice");
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 30, "limit {limit}: none skipped");
+    }
+}
+
+#[tokio::test]
+async fn a_renamed_repo_past_the_cap_joins_its_row() {
+    let server = MockServer::start().await;
+    let mut names: Vec<(String, String)> = (0..12)
+        .map(|i| (format!("zorb-{i}"), format!("https://github.com/acme/zorb-{i}")))
+        .collect();
+    names[0].1 = "https://github.com/old/mono".into();
+    names.push(("zorb-z".into(), "https://github.com/old/mono".into()));
+    let refs: Vec<(&str, &str)> = names.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    npms(&server, &refs).await;
+    for (name, repo) in &names {
+        package(&server, name, 5, repo).await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repositories/lookup"))
+        .and(query_param("url", "https://github.com/old/mono"))
+        .respond_with(ok(json!({
+            "full_name": "new/mono", "stargazers_count": 70, "pushed_at": NEW,
+            "html_url": "https://github.com/new/mono"
+        })))
+        .mount(&server)
+        .await;
+    github_otherwise_empty(&server).await;
+    let out = search(&server, json!({"query": "zorb kit", "limit": 30})).await;
+    let mono: Vec<String> = repos(&out).into_iter().filter(|r| r.contains("mono")).collect();
+    assert_eq!(mono, ["new/mono"]);
+}
+
+#[tokio::test]
+async fn a_non_ascii_error_body_does_not_panic() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/search"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(format!("a{}", "\u{e9}".repeat(200))))
+        .mount(&server)
+        .await;
+    github_otherwise_empty(&server).await;
+    assert_eq!(search(&server, json!({"query": "zorb"})).await["partial"], json!(true));
 }

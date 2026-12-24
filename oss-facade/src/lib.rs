@@ -12,6 +12,11 @@ mod sourcegraph;
 mod token;
 mod types;
 
+/// The start of an error body for a message, cut between characters.
+pub(crate) fn error_snippet(body: &str) -> String {
+    body.chars().take(200).collect()
+}
+
 pub use cooldown::{format_wait, skipped_reason, Cooldown, DEFAULT_COOLDOWN, MAX_COOLDOWN, SHORT_RETRY_MAX};
 pub use deps_dev::{DepsAdvisory, DepsDevClient, DepsVersionDetails, DepsVersionInfo, DEPS_DEV_BASE};
 pub use ecosystems::{

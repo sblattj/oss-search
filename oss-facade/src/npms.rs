@@ -64,7 +64,7 @@ impl NpmsClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(FacadeError::Npms(format!(
                 "package score request failed with status {status}: {}",
-                &body[..body.len().min(200)]
+                crate::error_snippet(&body)
             )));
         }
         let raw: RawPackageScore = resp
@@ -289,7 +289,7 @@ impl BackendClient for NpmsClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(FacadeError::Npms(format!(
                 "search failed with status {status}: {}",
-                &body[..body.len().min(200)]
+                crate::error_snippet(&body)
             )));
         }
         let parsed: RawSearchResponse = resp

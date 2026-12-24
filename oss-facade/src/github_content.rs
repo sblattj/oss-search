@@ -216,7 +216,7 @@ impl GithubContentClient {
         let limited = is_rate_limited(status, resp.headers());
         let wait = rate_limit_wait(resp.headers());
         let body = resp.text().await.unwrap_or_default();
-        let detail = &body[..body.len().min(200)];
+        let detail = crate::error_snippet(&body);
         if status.as_u16() == 401 {
             return FacadeError::GitHub(format!(
                 "{what} request unauthorized (401): GITHUB_TOKEN is missing or invalid"

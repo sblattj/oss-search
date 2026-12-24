@@ -9,7 +9,7 @@ pub fn guide_document() -> Value {
     json!({
         "engine": "live",
         "which_tool_when": [
-            "oss_search_repos: discovery — 'does a tool for X exist?' (npm + GitHub repo search in any language, enriched via ecosyste.ms, ranked with per-signal contributions)",
+            "oss_search_repos: discovery — 'does a tool for X exist?' (npm + GitHub repo search in any language, enriched via ecosyste.ms, ranked with per-signal contributions; exact names first). fewer_words in the answer = nothing matched every word, rows are looser matches; incomplete = a source failed, so an empty answer proves nothing",
             "oss_search_code: vetting — 'who actually implements idiom X?' (github + grep.app + sourcegraph code search, merged with per-backend attribution)",
             "oss_repo_profile: one-repo brief (ecosyste.ms + deps.dev merged)",
             "oss_repo_tree: file map via the GitHub trees API before guessing any path",

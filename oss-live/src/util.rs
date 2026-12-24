@@ -77,35 +77,54 @@ pub fn split_repo(repo: &str) -> Option<(&str, &str)> {
     Some((owner, name))
 }
 
+/// Hosts whose project links are always repositories.
+pub fn is_known_forge(host: &str) -> bool {
+    matches!(host, "github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org")
+}
+
 /// The repository a link points to, as a canonical `(host, owner/name)`.
 /// Accepts the forms package manifests use: `git+https://...`, `git@host:a/b`,
-/// `github:a/b`, a trailing `.git`, `/tree/<branch>/...`, `#readme`. `None` for
-/// links that are not a repository on a known forge.
+/// `github:a/b`, bare `a/b` (GitHub), a trailing `.git`, `/tree/<branch>/...`,
+/// `#readme`. Links on other hosts keep their whole path; they may be a
+/// self-hosted forge or any web page, see [`is_known_forge`].
 pub fn repo_from_link(link: &str) -> Option<(String, String)> {
     let link = link.trim();
     let link = link.strip_prefix("git+").unwrap_or(link);
+    let link = link.split(['#', '?']).next()?;
     let rest = match link.split_once("://") {
         Some((_, rest)) => rest.to_string(),
         None => match link.split_once(':') {
             Some(("github", path)) => format!("github.com/{path}"),
+            Some(("gitlab", path)) => format!("gitlab.com/{path}"),
+            Some(("bitbucket", path)) => format!("bitbucket.org/{path}"),
             Some((host, path)) => format!("{host}/{path}"),
+            None if split_repo(link).is_some_and(|(owner, _)| !owner.contains('.')) => {
+                format!("github.com/{link}")
+            }
             None => link.to_string(),
         },
     };
-    let rest = rest.split(['#', '?']).next()?;
     let (host, path) = rest.split_once('/')?;
     let host = host.rsplit('@').next()?.to_ascii_lowercase();
+    // `ssh://git@host:owner/name` puts the owner where a port would be.
+    let (host, path) = match host.split_once(':') {
+        Some((name, port)) if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) => {
+            (name.to_string(), format!("{port}/{path}"))
+        }
+        Some((name, _)) if is_known_forge(name) => (name.to_string(), path.to_string()),
+        _ => (host, path.to_string()),
+    };
     let host = host.strip_prefix("www.").unwrap_or(&host);
-    if !matches!(host, "github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org") {
+    if !host.contains('.') || matches!(host, "npmjs.com" | "npmjs.org") {
         return None;
     }
     let path = path.trim_matches('/');
-    // GitLab groups nest, so its project path ends at `/-/`; the others are
-    // always exactly owner/name.
-    let path = if host == "gitlab.com" {
-        path.split("/-/").next()?.to_string()
-    } else {
+    // GitLab groups nest, so a project path there ends at `/-/`; on GitHub,
+    // Bitbucket and Codeberg it is always exactly owner/name.
+    let path = if is_known_forge(host) && host != "gitlab.com" {
         path.split('/').take(2).collect::<Vec<_>>().join("/")
+    } else {
+        path.split("/-/").next()?.to_string()
     };
     let path = path.strip_suffix(".git").unwrap_or(&path);
     let (owner, name) = path.split_once('/')?;
@@ -178,6 +197,9 @@ mod tests {
             "git@github.com:acme/zorb.git",
             "git://github.com/acme/zorb",
             "github:acme/zorb",
+            "acme/zorb",
+            "git+ssh://git@github.com:acme/zorb.git",
+            "ssh://git@github.com:22/acme/zorb.git",
             "https://github.com/acme/zorb/tree/main/packages/b",
             "https://github.com/acme/zorb#readme",
         ] {
@@ -191,10 +213,15 @@ mod tests {
             repo_from_link("https://gitlab.com/group/sub/zorb/-/tree/main"),
             Some(("gitlab.com".to_string(), "group/sub/zorb".to_string()))
         );
+        assert_eq!(
+            repo_from_link("https://git.zorb.example/group/sub/zorb.git"),
+            Some(("git.zorb.example".to_string(), "group/sub/zorb".to_string()))
+        );
         for link in [
             "https://www.npmjs.com/package/zorb",
             "https://github.com/acme",
-            "https://example.com/a/b",
+            "https://example.com/a",
+            "https://localhost/a/b",
             "",
         ] {
             assert_eq!(repo_from_link(link), None, "{link}");

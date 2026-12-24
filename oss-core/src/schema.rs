@@ -21,11 +21,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "oss_search_repos",
-            description: "Find open-source repositories by topic, name, or description. Returns a ranked shortlist with pre-computed fitness evidence (stars, license class, last release, archived flag, one-line what-it-is, one-line the-catch) — not a link dump. Lead with this for 'is there a tool for X' questions; use oss_search_code when the capability is an implementation detail no README advertises.",
+            description: "Find open-source repositories by topic, name, or description. Returns a ranked shortlist with pre-computed fitness evidence (stars, license class, last release, archived flag, one-line what-it-is, one-line the-catch) — not a link dump. Lead with this for 'is there a tool for X' questions; use oss_search_code when the capability is an implementation detail no README advertises. A project named exactly like the query comes first (name_match). If fewer_words is present, nothing matched every word and the rows are looser matches for fewer_words.used only. If incomplete is present, a source failed: do not conclude that nothing exists.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Topic or name search. Multi-phrasings allowed, ';' separated — unioned like two sweeps." },
+                    "query": { "type": "string", "description": "Topic or name search; 2-4 distinctive words work best. Exact names, owner/name and @scope/name all work. Alternative phrasings can be ';' separated: when nothing matches the whole text, each is tried on its own." },
                     "topic": { "type": "string", "description": "Exact topic tag (kebab-case), e.g. 'temporal-io'." },
                     "language": { "type": "string", "description": "Language constraint filter, e.g. 'TypeScript'." },
                     "min_stars": { "type": "integer", "minimum": 0 },

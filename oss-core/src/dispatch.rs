@@ -89,8 +89,30 @@ fn incomplete_text(statuses: &[BackendStatus]) -> String {
         failed.join("; ")
     };
     format!(
-        "This answer is incomplete, matches may be missing. Failed or cut short: {who}. Try again later before concluding something does not exist."
+        "This answer is incomplete, matches may be missing. Failed or cut short: {who}. Try again, or look another way, before concluding something does not exist."
     )
+}
+
+/// Cap the answer; when that drops rows, point the cursor at the first dropped
+/// one instead of past the page. A single row too big to show is skipped, or
+/// paging would never get past it.
+fn cap_and_move_cursor(mut envelope: Envelope<Value>, end_cursor: Option<String>) -> Envelope<Value> {
+    if envelope.serialized_len() <= BYTE_CAP {
+        return envelope;
+    }
+    let before = envelope.results.len();
+    envelope.next_cursor = envelope.next_cursor.or(end_cursor);
+    let mut envelope = envelope.enforce_byte_budget(BYTE_CAP);
+    let dropped = before - envelope.results.len().max(1).min(before);
+    envelope.next_cursor = envelope.next_cursor.map(|cursor| {
+        let Some(rest) = cursor.strip_prefix("off:") else { return cursor };
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        match rest[..digits].parse::<usize>() {
+            Ok(end) => format!("off:{}{}", end.saturating_sub(dropped), &rest[digits..]),
+            Err(_) => cursor,
+        }
+    });
+    envelope
 }
 
 fn finish(
@@ -106,6 +128,7 @@ fn finish(
         has_more,
         partial,
         next_cursor,
+        end_cursor,
         fewer_words,
         statuses,
     } = out;
@@ -149,7 +172,7 @@ fn finish(
         note,
         next_cursor,
     };
-    let envelope = envelope.enforce_byte_budget(BYTE_CAP);
+    let envelope = cap_and_move_cursor(envelope, end_cursor);
     Ok(serde_json::to_value(&envelope).unwrap_or(Value::Null))
 }
 

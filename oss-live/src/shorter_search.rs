@@ -43,13 +43,14 @@ pub(crate) fn shorter_searches(query: &str) -> Vec<String> {
     // `;` separates phrasings of the same question: each one is a shorter
     // search the caller already wrote.
     if query.contains(';') {
-        return query
-            .split(';')
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && *p != query.trim())
-            .take(MAX_SHORTER)
-            .map(str::to_string)
-            .collect();
+        let mut phrasings: Vec<String> = Vec::new();
+        for phrasing in query.split(';').map(str::trim) {
+            if !phrasing.is_empty() && !phrasings.iter().any(|p| p == phrasing) {
+                phrasings.push(phrasing.to_string());
+            }
+        }
+        phrasings.truncate(MAX_SHORTER);
+        return phrasings;
     }
     let all: Vec<&str> = query.split_whitespace().collect();
     let mut core: Vec<&str> = all
@@ -99,6 +100,11 @@ mod tests {
     #[test]
     fn a_search_of_only_filler_keeps_its_words() {
         assert_eq!(shorter_searches("file format tools"), ["file format"]);
+    }
+
+    #[test]
+    fn repeated_phrasings_are_tried_once() {
+        assert_eq!(shorter_searches("zorb a; zorb a;; quux b"), ["zorb a", "quux b"]);
     }
 
     #[test]

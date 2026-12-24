@@ -96,7 +96,7 @@ impl EcosystemsClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(FacadeError::Ecosystems(format!(
                 "repository lookup failed with status {status}: {}",
-                &body[..body.len().min(200)]
+                crate::error_snippet(&body)
             )));
         }
         resp.json()
@@ -161,7 +161,7 @@ impl EcosystemsClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(FacadeError::Ecosystems(format!(
                 "{what} request failed with status {status}: {}",
-                &body[..body.len().min(200)]
+                crate::error_snippet(&body)
             )));
         }
         resp.json()

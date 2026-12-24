@@ -605,14 +605,14 @@ impl BackendClient for GitHubSearchClient {
                 let body = resp.text().await.unwrap_or_default();
                 return Err(FacadeError::GitHub(format!(
                     "403: {}",
-                    &body[..body.len().min(200)]
+                    crate::error_snippet(&body)
                 )));
             }
             if status.as_u16() == 422 {
                 let body = resp.text().await.unwrap_or_default();
                 return Err(FacadeError::GitHub(format!(
                     "422 validation failed: {}",
-                    &body[..body.len().min(200)]
+                    crate::error_snippet(&body)
                 )));
             }
             if status.is_server_error() && attempt < MAX_ATTEMPTS {
@@ -629,7 +629,7 @@ impl BackendClient for GitHubSearchClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(FacadeError::GitHub(format!(
                 "unexpected status {status}: {}",
-                &body[..body.len().min(200)]
+                crate::error_snippet(&body)
             )));
         }
     }
