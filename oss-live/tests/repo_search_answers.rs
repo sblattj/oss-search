@@ -721,8 +721,8 @@ async fn a_search_too_long_for_github_starts_with_one_that_fits() {
     assert_eq!(out["partial"], json!(false));
     assert!(github_queries(&server).await.iter().all(|q| q.chars().count() <= 256));
 
-    let quoted = format!("\"{}\"", "zorblat ".repeat(40));
-    let out = search(&server, json!({"query": quoted})).await;
+    // One word, so there is nothing to drop.
+    let out = search(&server, json!({"query": "z".repeat(300)})).await;
     assert_eq!(out["partial"], json!(true));
     assert!(out["incomplete"].as_str().unwrap().contains("use fewer words"), "{out}");
 }
@@ -816,4 +816,106 @@ async fn a_non_ascii_error_body_does_not_panic() {
         .await;
     github_otherwise_empty(&server).await;
     assert_eq!(search(&server, json!({"query": "zorb"})).await["partial"], json!(true));
+}
+
+/// Measured against GitHub itself: it takes 28 six-letter words (195
+/// characters) or 42 three-letter ones (167), and refuses one word more.
+#[tokio::test]
+async fn short_words_reach_the_github_limit_sooner() {
+    for (word, longest) in [("zorbla", 28), ("zor", 42)] {
+        for (words, sent_whole) in [(longest, true), (longest + 1, false)] {
+            let server = MockServer::start().await;
+            npms(&server, &[]).await;
+            github_otherwise_empty(&server).await;
+            let query = vec![word; words].join(" ");
+            search(&server, json!({"query": query})).await;
+            assert_eq!(github_queries(&server).await.contains(&query), sent_whole, "{words} x {word}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn qualifiers_do_not_count_towards_the_length() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let repos_asked: Vec<String> = (0..14).map(|i| format!("repo:some-owner/project-{i:02}")).collect();
+    let query = format!("parser {}", repos_asked.join(" "));
+    assert!(query.len() > 256);
+    github(&server, &query, vec![gh_repo("some-owner/project-01", 90, false)]).await;
+    let out = search(&server, json!({"query": query})).await;
+    assert_eq!(repos(&out), ["some-owner/project-01"]);
+    assert_eq!(out["partial"], json!(false));
+}
+
+#[tokio::test]
+async fn npms_down_never_makes_a_project_look_dead() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/search"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let quiet = gh_repo_pushed("acme/zorblat", 800, OLD);
+    github(&server, "zorblat", vec![quiet, gh_repo("x/zorblat-tutorial", 900, false)]).await;
+    let out = search(&server, json!({"query": "zorblat"})).await;
+    assert_eq!(repos(&out)[0], "acme/zorblat");
+    assert_eq!(out["results"][0]["name_match"], json!("exact"));
+    assert!(out["incomplete"].as_str().unwrap().contains("npms.io"));
+}
+
+/// GitHub code search only serves whole pages, so a cursor inside a page
+/// would show the rows before it twice.
+struct CodePages(usize);
+impl wiremock::Respond for CodePages {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let number = |key: &str| -> usize {
+            request.url.query_pairs().find(|(k, _)| k == key).unwrap().1.parse().unwrap()
+        };
+        let (size, page) = (number("per_page"), number("page"));
+        let items: Vec<Value> = ((page - 1) * size..(page * size).min(self.0))
+            .map(|i| {
+                let file = format!("{i:03}/{}", "deep-directory/".repeat(14));
+                json!({
+                    "name": "x",
+                    "path": file,
+                    "html_url": format!("https://github.com/a/b/blob/main/{file}"),
+                    "repository": {"full_name": "a/b"},
+                    "score": 1.0,
+                    "text_matches": [{"fragment": "spawn_worker \"q\" ".repeat(20), "matches": [], "property": "content"}]
+                })
+            })
+            .collect();
+        ok(json!({"total_count": self.0, "incomplete_results": false, "items": items}))
+    }
+}
+
+#[tokio::test]
+async fn code_search_pages_never_repeat_rows() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/search/code")).respond_with(CodePages(60)).mount(&server).await;
+    let (mut seen, mut cursor, mut capped) = (Vec::new(), Value::Null, false);
+    for _ in 0..5 {
+        let (config, args) = (
+            LiveEngineConfig::all_at(server.uri()),
+            json!({"probes": ["spawn_worker"], "mode": "snippets", "limit": 30, "cursor": cursor}),
+        );
+        let out = tokio::task::spawn_blocking(move || {
+            call_tool(&LiveEngine::with_config(config), "oss_search_code", Some(args)).unwrap()
+        })
+        .await
+        .unwrap();
+        capped |= out["truncated"] == json!(true);
+        for row in out["results"].as_array().unwrap() {
+            seen.push(row["path"].as_str().unwrap()[..3].to_string());
+        }
+        cursor = out["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert!(capped && seen.len() > 30, "the cap was hit and a second page read");
+    let shown = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), shown, "rows shown twice");
 }

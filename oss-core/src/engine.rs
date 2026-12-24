@@ -15,7 +15,8 @@ pub struct EngineOutput {
     pub partial: bool,
     pub next_cursor: Option<String>,
     /// Cursor just past the last row of this page, also when it is the last
-    /// one: rows dropped by the size cap are then still reachable.
+    /// one: rows dropped by the size cap are then still reachable. Set it only
+    /// when the offset counts rows and any offset can be resumed from.
     pub end_cursor: Option<String>,
     /// Set when nothing matched every word and shorter searches were tried.
     pub fewer_words: Option<FewerWords>,

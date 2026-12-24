@@ -12,7 +12,7 @@ The newest heading's version must match the `[workspace.package]` version and
 ### Added
 
 - oss_search_repos: when nothing matches every word, up to three shorter searches run in a fixed order, and the new `fewer_words` field says which words the results match. Quoted searches, qualifiers and `NOT`/`OR` are never loosened, and a failed source never triggers a retry.
-- oss_search_repos: a project or package named exactly like the search comes first, scoped npm names included, and is marked `name_match`. Dead namesakes do not count, and unknown data never makes a project dead. A full `@scope/name` that npms.io does not index is looked up directly.
+- oss_search_repos: a project or package named exactly like the search comes first, scoped npm names included, and is marked `name_match`. Dead namesakes do not count, and data missing because a source failed never makes a project dead. A full `@scope/name` that npms.io does not index is looked up directly.
 - Every tool: `incomplete` names the sources that failed whenever `partial` is true. The CLI also prints it to stderr.
 - oss_search_repos: one call takes at most 30 s, retries included (`LiveEngineConfig::repo_search_deadline`).
 
@@ -20,10 +20,10 @@ The newest heading's version must match the `[workspace.package]` version and
 
 - oss_search_repos: several npm packages from one repository no longer take several rows; the others are listed in `other_packages`.
 - oss_search_repos: when every ecosyste.ms lookup failed, or a repository lookup did, the answer still claimed to be complete.
-- oss_search_repos: a search starting with `@`, or longer than 256 characters, made GitHub reject the request (422).
+- oss_search_repos: a search starting with `@`, or longer than GitHub accepts (about 170 to 250 characters of plain words), made GitHub reject the request (422).
 - oss_search_repos: paging ends when the rows do (`has_more` used to stay true with empty pages). When a source had more matches than were ranked, its status says so.
 - oss_search_repos: `min_stars`, `language` and the star and update sorts check every candidate; those past the 12th used to be dropped or sorted last as if they had no stars.
-- Rows dropped by the 25 KB cap are on the next page instead of being skipped.
+- oss_search_repos: rows dropped by the 25 KB cap are on the next page instead of being skipped.
 - An error body with non-ASCII text no longer panics.
 
 ### Changed

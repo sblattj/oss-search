@@ -34,7 +34,7 @@ use oss_rank::{Candidate, CandidateSource, RankResult, RepoSignals};
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
-use crate::shorter_search::shorter_searches;
+use crate::shorter_search::{is_deliberate, shorter_searches};
 use crate::status;
 use crate::util::{
     activity, days_since, is_known_forge, license_class, repo_from_link, star_tier,
@@ -46,7 +46,7 @@ const NPM_REGISTRY: &str = "npmjs.org";
 /// Cap on ecosyste.ms enrichment candidates per search (2 lookups each),
 /// staying far below the 5000/hour budget.
 const MAX_ENRICHED: usize = 12;
-/// GitHub rejects a longer search text (qualifiers not counted) with a 422.
+/// GitHub answers 422 to a longer search; see `fits_github` for what counts.
 const GITHUB_MAX_CHARS: usize = 256;
 
 /// How a row's name relates to the search as typed (never to a shortened one).
@@ -178,8 +178,8 @@ fn package_match(package: &str, wanted: &str) -> NameMatch {
 /// A namesake nobody uses any more must not win on its name alone. Plainly
 /// dead: under 100 packages depend on it, and it is archived, or had no push
 /// for two years and has under 1000 stars, or has under ten stars and no
-/// dependents at all. Only known values count: a failed lookup never makes a
-/// project look dead.
+/// dependents at all. A project no source has a package for has no dependents.
+/// Only known values count: a failed source never makes a project look dead.
 fn is_dead_namesake(row: &CandidateRow) -> bool {
     let dependents = match row.package_meta.as_ref().and_then(|p| p.dependent_packages_count) {
         Some(n) => n,
@@ -319,8 +319,19 @@ struct Lookups {
     repos: HashMap<String, Result<Option<EcosystemsRepoMeta>, ()>>,
 }
 
+/// Would GitHub take this search? Measured on 2026-12-24: a plain search costs
+/// its characters plus two for every word (one word alone costs only its
+/// characters), so many short words hit the limit at 170 characters.
+/// Qualifiers are free, and quotes and operators count differently; those
+/// searches cannot be shortened anyway, so GitHub is left to judge them.
 fn fits_github(words: &str) -> bool {
-    github_text(words).chars().count() <= GITHUB_MAX_CHARS
+    if is_deliberate(words) {
+        return true;
+    }
+    let text = github_text(words);
+    let count = text.split(' ').count();
+    let extra = if count > 1 { 2 * count } else { 0 };
+    text.chars().count() + extra <= GITHUB_MAX_CHARS
 }
 
 fn quoted(words: &[String]) -> String {
@@ -330,7 +341,7 @@ fn quoted(words: &[String]) -> String {
 /// Say what was searched when the answer is not for the search as typed.
 fn fewer_words(sent: &[String], found: &Found, too_long: bool) -> FewerWords {
     let why = if too_long {
-        format!("The search is longer than the {GITHUB_MAX_CHARS} characters GitHub accepts, so it was not sent whole.")
+        "The search is longer than GitHub accepts, so it was not sent whole.".to_string()
     } else {
         "Nothing matched all the words.".to_string()
     };
@@ -485,9 +496,7 @@ async fn search_once(
 
     let gh_down = |reason: String| (Vec::new(), false, status::unavailable("github", reason), true);
     let (gh_hits, gh_has_more, gh_status, gh_failed) = match gh_resp {
-        None => gh_down(format!(
-            "not asked: the search is longer than the {GITHUB_MAX_CHARS} characters it accepts, use fewer words"
-        )),
+        None => gh_down("not asked: the search is longer than it accepts, use fewer words".to_string()),
         Some(Err(_)) => gh_down(timed_out()),
         Some(Ok(Err(e))) => gh_down(e.to_string()),
         Some(Ok(Ok(resp))) => match resp.status {
@@ -717,7 +726,8 @@ async fn search_once(
             sources: vec!["github"],
             rank: None,
             skipped: false,
-            package_unknown: false,
+            // With npms.io down nobody knows whether it has a package.
+            package_unknown: npms_failed,
         });
     }
 
@@ -732,7 +742,7 @@ async fn search_once(
 /// Only the first page of each source is ranked; say so when there was more.
 fn note_more(mut status: BackendStatus, more: bool) -> BackendStatus {
     if more {
-        let note = "has more matches than were ranked; narrow the search or raise limit to see others";
+        let note = "has more matches than were ranked; narrow the search to see others";
         status.detail = Some(match status.detail.take() {
             Some(d) => format!("{d}; {note}"),
             None => note.to_string(),

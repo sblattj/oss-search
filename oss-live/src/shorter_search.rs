@@ -25,7 +25,7 @@ const FILLER: &[&str] = &[
 
 /// Quotes, qualifiers and boolean operators mean the caller chose the match
 /// rules; loosening them would answer a different question.
-fn is_deliberate(query: &str) -> bool {
+pub(crate) fn is_deliberate(query: &str) -> bool {
     query.contains('"')
         || query.split_whitespace().any(|w| {
             matches!(w, "NOT" | "AND" | "OR")

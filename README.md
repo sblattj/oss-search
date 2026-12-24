@@ -159,16 +159,17 @@ How to read an `oss_search_repos` answer:
   scope matches comes next, as `"scoped"`. A dead namesake does not lead:
   under 100 packages depend on it, and it is archived, or had no push for two
   years and has under 1000 stars, or has under ten stars and no dependents.
-  Spell out the owner or scope and it leads anyway. Unknown data never makes a
-  project dead.
+  Spell out the owner or scope and it leads anyway. A project without an npm
+  package counts as having no dependents, but data missing because a source
+  failed never makes a project dead.
 - **One row per repository.** Further npm packages from the same repo are
   listed in `other_packages` (`response_format: "detailed"`).
 - **`fewer_words`** appears when nothing matched every word. Up to three
   shorter searches run in a fixed order (without filler words, the first half,
   the first two words); `used` says which words the results match. Those
   results are looser matches. Quoted searches, qualifiers, and `NOT`/`OR` are
-  never loosened. A search over GitHub's 256 characters starts with the first
-  shorter one that fits.
+  never loosened. A search longer than GitHub accepts (256, counting two extra
+  for every word) starts with the first shorter one that fits.
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
   limit, or ran out of time, and names it. An empty answer with `incomplete`
   does not mean there is nothing. One call takes at most 30 s.
@@ -197,7 +198,7 @@ Structured JSON fields are canonical (arrays = OR, across fields = AND, `-` pref
 The repo ships its own evidence: `data/e2e/E2E-REPORT.md` (9/9 gate through the release binaries), golden-set eval (`data/e2e/eval/EVAL.md`), and the hot-set latency table (`data/e2e/hotset/LATENCY.md`).
 
 ```sh
-cargo test --workspace   # 529 tests
+cargo test --workspace   # 533 tests
 ```
 
 ## Workspace layout

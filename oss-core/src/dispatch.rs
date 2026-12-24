@@ -94,14 +94,16 @@ fn incomplete_text(statuses: &[BackendStatus]) -> String {
 }
 
 /// Cap the answer; when that drops rows, point the cursor at the first dropped
-/// one instead of past the page. A single row too big to show is skipped, or
+/// one instead of past the page. Only for engines that set `end_cursor`: their
+/// offset counts rows. Code search pages in whole upstream pages, where a
+/// cursor inside a page would repeat rows. A single row too big to show is skipped, or
 /// paging would never get past it.
 fn cap_and_move_cursor(mut envelope: Envelope<Value>, end_cursor: Option<String>) -> Envelope<Value> {
-    if envelope.serialized_len() <= BYTE_CAP {
-        return envelope;
-    }
+    let Some(end_cursor) = end_cursor.filter(|_| envelope.serialized_len() > BYTE_CAP) else {
+        return envelope.enforce_byte_budget(BYTE_CAP);
+    };
     let before = envelope.results.len();
-    envelope.next_cursor = envelope.next_cursor.or(end_cursor);
+    envelope.next_cursor.get_or_insert(end_cursor);
     let mut envelope = envelope.enforce_byte_budget(BYTE_CAP);
     let dropped = before - envelope.results.len().max(1).min(before);
     envelope.next_cursor = envelope.next_cursor.map(|cursor| {
