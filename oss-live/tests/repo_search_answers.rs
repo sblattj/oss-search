@@ -919,3 +919,27 @@ async fn code_search_pages_never_repeat_rows() {
     seen.dedup();
     assert_eq!(seen.len(), shown, "rows shown twice");
 }
+
+#[tokio::test]
+async fn a_failed_lookup_of_one_package_does_not_make_its_project_dead() {
+    let server = MockServer::start().await;
+    let link = "https://github.com/acme/zorblat";
+    npms(
+        &server,
+        &[("zorb-core", link), ("zorb-cli", link), ("zorblat-helper", "https://github.com/x/helper")],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/registries/npmjs.org/packages/zorb-core"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    package(&server, "zorb-cli", 3, link).await;
+    package(&server, "zorblat-helper", 50, "https://github.com/x/helper").await;
+    repo_meta_with(&server, "acme/zorblat", 800, OLD, "JavaScript").await;
+    repo_meta(&server, "x/helper", 900).await;
+    github_otherwise_empty(&server).await;
+    let out = search(&server, json!({"query": "zorblat"})).await;
+    assert_eq!(repos(&out)[0], "acme/zorblat", "zorb-core may have thousands of dependents");
+    assert_eq!(out["partial"], json!(true));
+}

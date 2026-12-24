@@ -182,17 +182,16 @@ fn package_match(package: &str, wanted: &str) -> NameMatch {
 /// Only known values count: a failed source never makes a project look dead.
 fn is_dead_namesake(row: &CandidateRow) -> bool {
     let dependents = match row.package_meta.as_ref().and_then(|p| p.dependent_packages_count) {
-        Some(n) => n,
-        None if row.package_unknown => return false,
-        None => 0,
+        Some(n) if n >= 100 => return false,
+        _ if row.package_unknown => return false,
+        known => known.unwrap_or(0),
     };
     let Some(repo) = &row.repo_meta else { return false };
     let stars_under = |n: u64| repo.stargazers_count.is_some_and(|s| s < n);
     let days = repo.pushed_at.as_deref().and_then(days_since);
-    dependents < 100
-        && (repo.archived == Some(true)
-            || (days.is_some_and(|d| d > 730) && stars_under(1000))
-            || (dependents == 0 && stars_under(10)))
+    repo.archived == Some(true)
+        || (days.is_some_and(|d| d > 730) && stars_under(1000))
+        || (dependents == 0 && stars_under(10))
 }
 
 fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
@@ -784,6 +783,7 @@ fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> 
             let mut row = group.remove(lead);
             for other in group {
                 row.other_packages.extend(other.package);
+                row.package_unknown |= other.package_unknown;
                 if row.repo_meta.is_none() {
                     row.repo_meta = other.repo_meta;
                 }

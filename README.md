@@ -198,7 +198,7 @@ Structured JSON fields are canonical (arrays = OR, across fields = AND, `-` pref
 The repo ships its own evidence: `data/e2e/E2E-REPORT.md` (9/9 gate through the release binaries), golden-set eval (`data/e2e/eval/EVAL.md`), and the hot-set latency table (`data/e2e/hotset/LATENCY.md`).
 
 ```sh
-cargo test --workspace   # 533 tests
+cargo test --workspace   # 534 tests
 ```
 
 ## Workspace layout
