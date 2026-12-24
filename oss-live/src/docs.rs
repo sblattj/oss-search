@@ -139,5 +139,6 @@ fn partial_empty() -> EngineOutput {
         has_more: false,
         partial: true,
         next_cursor: None,
+        ..EngineOutput::default()
     }
 }

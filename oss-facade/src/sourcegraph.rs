@@ -235,6 +235,7 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
         .collect::<Vec<_>>()
         .join("\n");
     Some(Hit {
+        repository: None,
         backend: "sourcegraph",
         repo: Some(repo),
         path: Some(path),

@@ -154,6 +154,7 @@ impl BackendClient for GrepAppClient {
             .hits
             .into_iter()
             .map(|h| Hit {
+                repository: None,
                 backend: "grep.app",
                 repo: h.content.repo,
                 path: h.content.path,
@@ -478,6 +479,7 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
     ) {
         let (Some(repo), Some(path)) = (repo, path) else { return };
         hits.push(Hit {
+            repository: None,
             backend: "mcp-grep-app",
             url: url.or_else(|| Some(format!("https://github.com/{repo}/blob/HEAD/{path}"))),
             repo: Some(repo),
@@ -560,6 +562,7 @@ pub fn parse_hits_from_text(text: &str) -> (Vec<Hit>, usize) {
     let flush = |current: &mut Option<Partial>, hits: &mut Vec<Hit>| {
         if let Some(p) = current.take() {
             hits.push(Hit {
+                repository: None,
                 backend: "mcp-grep-app",
                 repo: Some(p.repo),
                 path: Some(p.path),

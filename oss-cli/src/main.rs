@@ -258,6 +258,13 @@ fn main() {
     };
     match call_tool(engine.as_ref(), &tool, Some(args)) {
         Ok(payload) => {
+            // stdout stays pure JSON; a person at a terminal gets the two
+            // things that change how far to trust the answer on stderr too.
+            for text in [&payload["incomplete"], &payload["fewer_words"]["note"]] {
+                if let Some(text) = text.as_str() {
+                    eprintln!("note: {text}");
+                }
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&payload).expect("serialize envelope")

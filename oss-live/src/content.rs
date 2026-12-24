@@ -80,6 +80,7 @@ pub(crate) async fn run_tree(inner: &Inner, params: &RepoTreeParams) -> Result<E
         has_more,
         partial: tree.truncated,
         next_cursor: has_more.then(|| format!("off:{end}")),
+        ..EngineOutput::default()
     })
 }
 
@@ -162,5 +163,6 @@ fn degraded_empty(inner: &Inner, tool: &str, reason: String) -> Result<EngineOut
         has_more: false,
         partial: true,
         next_cursor: None,
+        ..EngineOutput::default()
     })
 }

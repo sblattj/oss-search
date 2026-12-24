@@ -703,6 +703,7 @@ impl SearchEngine for StubEngine {
             has_more,
             partial: false,
             next_cursor: has_more.then(|| make_cursor(end as u64)),
+            ..EngineOutput::default()
         })
     }
 

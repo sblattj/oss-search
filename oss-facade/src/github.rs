@@ -543,6 +543,7 @@ impl BackendClient for GitHubSearchClient {
                             .filter_map(|m| m.fragment.clone())
                             .collect();
                         Hit {
+                            repository: None,
                             backend: "github",
                             repo: item.repository.as_ref().and_then(|r| r.full_name.clone()),
                             path: item.path.clone(),

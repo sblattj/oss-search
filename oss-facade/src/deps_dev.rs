@@ -323,6 +323,7 @@ impl BackendClient for DepsDevClient {
                     snippet.push_str(&format!(" published {published}"));
                 }
                 Hit {
+                    repository: None,
                     backend: "deps.dev",
                     repo: None,
                     path: None,

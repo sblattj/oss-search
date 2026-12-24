@@ -10,7 +10,7 @@ mod stub;
 
 pub use dispatch::{call_tool, BYTE_CAP};
 pub use engine::{EngineOutput, SearchEngine};
-pub use envelope::{BackendState, BackendStatus, Envelope};
+pub use envelope::{BackendState, BackendStatus, Envelope, FewerWords};
 pub use error::ToolError;
 pub use params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, LineRange, RepoProfileParams,

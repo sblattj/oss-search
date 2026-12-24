@@ -303,6 +303,7 @@ impl BackendClient for NpmsClient {
             .results
             .into_iter()
             .map(|r| Hit {
+                repository: r.package.links.as_ref().and_then(|l| l.repository.clone()),
                 backend: "npms.io",
                 repo: r.package.name.clone(),
                 path: None,

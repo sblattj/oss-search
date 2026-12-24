@@ -420,6 +420,7 @@ impl SearchEngine for HotsetEngine {
             has_more,
             partial: false,
             next_cursor: has_more.then(|| format!("off:{}", offset + page_len as u64)),
+            ..EngineOutput::default()
         })
     }
 
@@ -477,6 +478,7 @@ impl SearchEngine for HotsetEngine {
             has_more,
             partial: false,
             next_cursor: has_more.then(|| format!("off:{end}")),
+            ..EngineOutput::default()
         })
     }
 
@@ -561,6 +563,7 @@ impl SearchEngine for HotsetEngine {
             has_more,
             partial: false,
             next_cursor: has_more.then(|| format!("off:{end}")),
+            ..EngineOutput::default()
         })
     }
 
@@ -805,11 +808,18 @@ impl SearchEngine for MergedEngine {
             has_more,
             partial: local.partial || remote.partial,
             next_cursor: has_more.then(|| format!("off:{}", offset + page_len as u64)),
+            ..EngineOutput::default()
         })
     }
 
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
-        self.live.search_repos(params)
+        let mut out = self.live.search_repos(params)?;
+        if let Some(live) = out.statuses.take() {
+            let mut statuses = self.hotset.backend_status("oss_search_repos");
+            statuses.extend(live);
+            out.statuses = Some(statuses);
+        }
+        Ok(out)
     }
 
     fn repo_profile(&self, params: &RepoProfileParams) -> Result<EngineOutput, ToolError> {

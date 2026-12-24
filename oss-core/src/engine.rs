@@ -1,19 +1,24 @@
 use serde_json::Value;
 
-use crate::envelope::BackendStatus;
+use crate::envelope::{BackendStatus, FewerWords};
 use crate::error::ToolError;
 use crate::params::{
     FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams, RepoTreeParams,
     SearchCodeParams, SearchReposParams,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EngineOutput {
     pub results: Vec<Value>,
     pub total: u64,
     pub has_more: bool,
     pub partial: bool,
     pub next_cursor: Option<String>,
+    /// Set when nothing matched every word and shorter searches were tried.
+    pub fewer_words: Option<FewerWords>,
+    /// Backend statuses of this very call. `None` falls back to
+    /// [`SearchEngine::backend_status`], the last recorded ones for the tool.
+    pub statuses: Option<Vec<BackendStatus>>,
 }
 
 impl EngineOutput {
@@ -25,6 +30,7 @@ impl EngineOutput {
             has_more: false,
             partial: false,
             next_cursor: None,
+            ..EngineOutput::default()
         }
     }
 
@@ -35,6 +41,7 @@ impl EngineOutput {
             has_more: next_cursor.is_some(),
             partial: false,
             next_cursor,
+            ..EngineOutput::default()
         }
     }
 }

@@ -155,6 +155,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<Engi
         has_more,
         partial,
         next_cursor: has_more.then(|| format!("off:{}", offset + page_len as u64)),
+        ..EngineOutput::default()
     })
 }
 

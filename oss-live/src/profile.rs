@@ -45,6 +45,7 @@ pub(crate) async fn run(inner: &Inner, params: &RepoProfileParams) -> Result<Eng
                 has_more: false,
                 partial: true,
                 next_cursor: None,
+                ..EngineOutput::default()
             });
         }
     };

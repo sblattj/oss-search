@@ -26,6 +26,8 @@ pub struct Hit {
     pub repo: Option<String>,
     pub path: Option<String>,
     pub url: Option<String>,
+    /// Source repository link, when the backend reports one next to `url`.
+    pub repository: Option<String>,
     pub line_ranges: Vec<LineRange>,
     pub snippet: String,
     pub license: Option<String>,

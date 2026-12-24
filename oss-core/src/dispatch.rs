@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::engine::{EngineOutput, SearchEngine};
-use crate::envelope::Envelope;
+use crate::envelope::{BackendState, BackendStatus, Envelope};
 use crate::error::ToolError;
 use crate::params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams,
@@ -66,6 +66,33 @@ pub fn call_tool(
     }
 }
 
+/// Longest failure detail quoted per source; `backend_status` has it in full.
+const DETAIL_CAP: usize = 160;
+
+/// Say which sources failed, so an empty or short answer is never read as
+/// "there is nothing".
+fn incomplete_text(statuses: &[BackendStatus]) -> String {
+    let failed: Vec<String> = statuses
+        .iter()
+        .filter(|s| s.status != BackendState::Ok)
+        .map(|s| match &s.detail {
+            Some(d) if d.chars().count() > DETAIL_CAP => {
+                format!("{} ({}...)", s.backend, d.chars().take(DETAIL_CAP).collect::<String>())
+            }
+            Some(d) => format!("{} ({d})", s.backend),
+            None => s.backend.clone(),
+        })
+        .collect();
+    let who = if failed.is_empty() {
+        "a source".to_string()
+    } else {
+        failed.join("; ")
+    };
+    format!(
+        "This answer is incomplete, matches may be missing. Failed or cut short: {who}. Try again later before concluding something does not exist."
+    )
+}
+
 fn finish(
     engine: &dyn SearchEngine,
     tool: &str,
@@ -79,6 +106,8 @@ fn finish(
         has_more,
         partial,
         next_cursor,
+        fewer_words,
+        statuses,
     } = out;
     if let Some(fmt) = fmt {
         apply_response_format(&mut results, tool, mode, fmt);
@@ -105,12 +134,16 @@ fn finish(
     } else {
         None
     };
+    let backend_status = statuses.unwrap_or_else(|| engine.backend_status(tool));
+    let incomplete = partial.then(|| incomplete_text(&backend_status));
     let envelope = Envelope {
         results,
         total: Some(total),
         has_more,
         partial,
-        backend_status: engine.backend_status(tool),
+        incomplete,
+        fewer_words,
+        backend_status,
         warnings,
         truncated: false,
         note,

@@ -299,6 +299,7 @@ impl BackendClient for EcosystemsClient {
                 )))?;
             match self.fetch_repo_raw("github.com", owner, repo).await {
                 Ok(Some(meta)) => meta.full_name.map(|full_name| Hit {
+                    repository: None,
                     backend: "ecosyste.ms",
                     repo: Some(full_name),
                     path: None,
@@ -317,6 +318,7 @@ impl BackendClient for EcosystemsClient {
         } else {
             match self.fetch_package_raw("npm", query).await {
                 Ok(Some(p)) => Some(Hit {
+                    repository: None,
                     backend: "ecosyste.ms",
                     repo: p.name.clone(),
                     path: None,

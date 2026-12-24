@@ -1,9 +1,8 @@
 //! `oss_search_repos` over live backends. Candidates come from two sources:
-//! npms.io (npm packages) and GitHub repository search (any language). They
-//! are deduped by `owner/name` (case-insensitive), npm candidates are
-//! enriched via ecosyste.ms (dependents, stars, staleness), and everything is
-//! scored by oss-rank's `Ranker` with the per-signal contribution map on every
-//! row.
+//! npms.io (npm packages) and GitHub repository search (any language). npm
+//! candidates are enriched via ecosyste.ms (dependents, stars, staleness), all
+//! candidates of one repository become one row, and everything is scored by
+//! oss-rank's `Ranker` with the per-signal contribution map on every row.
 //!
 //! How GitHub-only candidates are scored: the GitHub payload supplies stars,
 //! forks, last push, archived and license, so they get real popularity,
@@ -12,39 +11,63 @@
 //! dependency graph here). The ranking model is unchanged; a GitHub-only
 //! repo therefore cannot outrank an equally healthy package that other
 //! packages depend on, which is the intended "load-bearing" bias.
+//!
+//! Exact names (fitness order only) come before that score, see [`NameMatch`].
+//!
+//! When every source answered and nothing matched, up to three shorter
+//! searches follow (see [`crate::shorter_search`]); the answer then names the
+//! words it used. A failed source never triggers a retry: it marks the answer
+//! as incomplete instead. One deadline covers the whole call.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use oss_core::EngineOutput;
 use oss_core::BackendStatus;
+use oss_core::EngineOutput;
+use oss_core::FewerWords;
 use oss_core::ToolError;
 use oss_core::{SearchReposParams, SortMode};
 use oss_facade::{
-    BackendClient, EcosystemsPackageMeta, EcosystemsRepoMeta, Filters, GitHubRepoHit,
+    BackendClient, EcosystemsPackageMeta, EcosystemsRepoMeta, Filters, GitHubRepoHit, Hit,
     RepoSearchFilters, RepoSort,
 };
 use oss_rank::{Candidate, CandidateSource, RankResult, RepoSignals};
 use serde_json::{json, Value};
+use tokio::time::{timeout_at, Instant};
 
+use crate::shorter_search::shorter_searches;
 use crate::status;
-use crate::util::{activity, days_since, license_class, owner_name_from_url, star_tier};
+use crate::util::{activity, days_since, license_class, repo_from_link, star_tier};
 use crate::Inner;
 
 /// ecosyste.ms registry slug for npm (the live registry name).
 const NPM_REGISTRY: &str = "npmjs.org";
-/// Cap on ecosyste.ms enrichment candidates per call (2 lookups each),
+/// Cap on ecosyste.ms enrichment candidates per search (2 lookups each),
 /// staying far below the 5000/hour budget.
 const MAX_ENRICHED: usize = 12;
+
+/// How a row's name relates to the search as typed (never to a shortened one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NameMatch {
+    /// The search is the repo name, `owner/name`, or the full package name.
+    Exact,
+    /// The search is a scoped package's name without its scope.
+    Scoped,
+    None,
+}
 
 struct CandidateRow {
     /// npm package name; `None` for GitHub-only candidates.
     package: Option<String>,
+    /// Further npm packages published from the same repository.
+    other_packages: Vec<String>,
     description: Option<String>,
     npm_url: Option<String>,
     npm_license: Option<String>,
     npms_score: Option<f64>,
     package_meta: Option<EcosystemsPackageMeta>,
     repo_meta: Option<EcosystemsRepoMeta>,
+    /// `(host, owner/name)` of the repository, if any source knows it.
+    repo: Option<(String, String)>,
     sources: Vec<&'static str>,
     rank: Option<RankResult>,
 }
@@ -91,23 +114,91 @@ fn merge_github(meta: Option<EcosystemsRepoMeta>, gh: &GitHubRepoHit) -> Ecosyst
     m
 }
 
-/// Lowercased `owner/name` identifying the row's GitHub repo, if known.
-fn dedupe_key(row: &CandidateRow, npm_hit_url: Option<&str>) -> Option<String> {
-    row.repo_meta
-        .as_ref()
+/// The repository behind a row: what the metadata says now (a moved repo has a
+/// new name there), else the link in the package.
+fn repo_of(
+    package_meta: Option<&EcosystemsPackageMeta>,
+    repo_meta: Option<&EcosystemsRepoMeta>,
+    hit: Option<&Hit>,
+) -> Option<(String, String)> {
+    repo_meta
         .and_then(|m| {
-            m.full_name
-                .clone()
-                .or_else(|| m.repository_url.as_deref().and_then(owner_name_from_url))
+            m.html_url
+                .as_deref()
+                .and_then(repo_from_link)
+                .or_else(|| m.repository_url.as_deref().and_then(repo_from_link))
+                .or_else(|| m.full_name.clone().map(|n| ("github.com".to_string(), n)))
         })
         .or_else(|| {
-            row.package_meta
-                .as_ref()
+            package_meta
                 .and_then(|p| p.repository_url.as_deref())
-                .and_then(owner_name_from_url)
+                .and_then(repo_from_link)
         })
-        .or_else(|| npm_hit_url.and_then(owner_name_from_url))
-        .map(|k| k.to_ascii_lowercase())
+        .or_else(|| hit.and_then(|h| h.repository.as_deref()).and_then(repo_from_link))
+        .or_else(|| hit.and_then(|h| h.url.as_deref()).and_then(repo_from_link))
+}
+
+fn repo_key(repo: &(String, String)) -> String {
+    format!("{}/{}", repo.0, repo.1).to_ascii_lowercase()
+}
+
+/// Is `name` a full scoped npm name, `@scope/name`?
+fn is_scoped_name(name: &str) -> bool {
+    name.strip_prefix('@')
+        .and_then(|n| n.split_once('/'))
+        .is_some_and(|(scope, base)| {
+            !scope.is_empty()
+                && !base.is_empty()
+                && !base.contains('/')
+                && !name.contains(char::is_whitespace)
+        })
+}
+
+/// Compare one npm package name with the search, both lowercase.
+/// `@types/x` only describes `x`, so it never stands in for it.
+fn package_match(package: &str, wanted: &str) -> NameMatch {
+    let package = package.to_lowercase();
+    if package == wanted {
+        return NameMatch::Exact;
+    }
+    match package.strip_prefix('@').and_then(|p| p.split_once('/')) {
+        Some((scope, base)) if base == wanted && scope != "types" => NameMatch::Scoped,
+        _ => NameMatch::None,
+    }
+}
+
+/// A namesake nobody uses any more must not win on its name alone. Plainly
+/// dead: almost no packages depend on it, and it is archived, or had no push
+/// for two years, or has under ten stars and no dependents at all. Without any
+/// metadata there is no telling, so it is not called dead.
+fn is_dead_namesake(row: &CandidateRow) -> bool {
+    if row.package_meta.is_none() && row.repo_meta.is_none() {
+        return false;
+    }
+    let s = signals_for(row);
+    s.dependents_count < 100
+        && (s.archived
+            || s.last_push_days_ago.is_some_and(|d| d > 730)
+            || (s.dependents_count == 0 && s.stars < 10))
+}
+
+fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
+    let mut best = NameMatch::None;
+    for package in row.package.iter().chain(&row.other_packages) {
+        best = best.min(package_match(package, wanted));
+    }
+    if let Some((_, full)) = &row.repo {
+        let full = full.to_lowercase();
+        if full == wanted || full.rsplit('/').next() == Some(wanted) {
+            best = NameMatch::Exact;
+        }
+    }
+    // Owner or scope spelled out: there is only one such project, dead or not.
+    let spelled_out = wanted.contains('/') && best == NameMatch::Exact;
+    if best != NameMatch::None && !spelled_out && is_dead_namesake(row) {
+        return NameMatch::None;
+    }
+    best
 }
 
 fn signals_for(row: &CandidateRow) -> RepoSignals {
@@ -138,66 +229,201 @@ fn signals_for(row: &CandidateRow) -> RepoSignals {
     signals
 }
 
+/// GitHub answers 422 to a search that starts with `@`; the name without it
+/// finds the same projects.
+fn github_text(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|w| w.strip_prefix('@').filter(|r| !r.is_empty()).unwrap_or(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Position in the answer: `off:N`, or `off:N:words:K` when the results came
+/// from the K-th shorter search, so the next page asks for the same words.
+fn parse_cursor(
+    params: &SearchReposParams,
+    steps: &[String],
+    input: &Value,
+) -> Result<(usize, usize), ToolError> {
+    let (plain, step) = match params.cursor.as_deref().and_then(|c| c.split_once(":words:")) {
+        Some((plain, step)) => (
+            Some(plain.to_string()),
+            step.parse().ok().filter(|k| (1..=steps.len()).contains(k)),
+        ),
+        None => (params.cursor.clone(), Some(0)),
+    };
+    let Some(step) = step else {
+        return Err(ToolError::InvalidValue {
+            field: "cursor".into(),
+            message: format!(
+                "cursor `{}` does not belong to this query",
+                params.cursor.clone().unwrap_or_default()
+            ),
+            input: input.clone(),
+            correction:
+                "pass the next_cursor value unmodified, together with the same query it came from"
+                    .into(),
+        });
+    };
+    let offset = crate::code_search::cursor_offset(&plain, input)?;
+    Ok((usize::try_from(offset).unwrap_or(usize::MAX), step))
+}
+
+/// One search over all sources, ranked and filtered.
+struct Found {
+    rows: Vec<CandidateRow>,
+    upstream_has_more: bool,
+    partial: bool,
+    statuses: Vec<BackendStatus>,
+}
+
 pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
+    let steps = shorter_searches(&params.query);
+    let (offset, first) = parse_cursor(params, &steps, &input)?;
+    let deadline = Instant::now() + inner.repo_search_deadline;
+
+    // Step 0 is the search as typed; a cursor stays on the step it came from.
+    let mut step = first;
+    let mut found = loop {
+        let words = if step == 0 { &params.query } else { &steps[step - 1] };
+        let found = search_once(inner, params, words, deadline).await;
+        let answered_nothing = found.rows.is_empty() && !found.partial;
+        if !answered_nothing || params.cursor.is_some() || step == steps.len() {
+            break found;
+        }
+        step += 1;
+    };
+
+    let fewer_words = (step > 0).then(|| {
+        let tried = steps[..step].to_vec();
+        if found.rows.is_empty() {
+            FewerWords {
+                used: None,
+                note: format!(
+                    "Nothing matched all the words, nor these shorter searches: {}.",
+                    tried.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")
+                ),
+                tried,
+            }
+        } else {
+            let used = tried[step - 1].clone();
+            FewerWords {
+                note: format!(
+                    "Nothing matched all the words. These are looser matches, found with only: `{used}`."
+                ),
+                used: Some(used),
+                tried,
+            }
+        }
+    });
+
+    // Page over the final ordered list.
+    let total = found.rows.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(params.limit as usize).min(total);
+    let wanted = params.query.trim().to_lowercase();
+    let page: Vec<Value> = found.rows[start..end]
+        .iter()
+        .map(|r| row_json(r, name_match(r, &wanted)))
+        .collect();
+    let has_more = end < total || found.upstream_has_more;
+    let statuses = std::mem::take(&mut found.statuses);
+    inner.record("oss_search_repos", statuses.clone());
+    Ok(EngineOutput {
+        results: page,
+        total: total as u64,
+        has_more,
+        partial: found.partial,
+        next_cursor: has_more.then(|| match step {
+            0 => format!("off:{end}"),
+            k => format!("off:{end}:words:{k}"),
+        }),
+        fewer_words,
+        statuses: Some(statuses),
+    })
+}
+
+async fn search_once(
+    inner: &Inner,
+    params: &SearchReposParams,
+    words: &str,
+    deadline: Instant,
+) -> Found {
+    let timed_out = || {
+        format!(
+            "no answer within the {} s limit for one repository search",
+            inner.repo_search_deadline.as_secs_f32()
+        )
+    };
     let pool = (params.limit as usize * 2).clamp(10, 25) as u32;
     let npms_filters = Filters {
         limit: Some(pool),
         ..Filters::default()
     };
     let gh_filters = RepoSearchFilters {
-            language: params.language.as_deref().map(github_language),
-            min_stars: params.min_stars,
-            topic: params.topic.clone(),
-            sort: match params.sort {
-                SortMode::Fitness => RepoSort::BestMatch,
-                SortMode::Stars => RepoSort::Stars,
-                SortMode::Updated => RepoSort::Updated,
-            },
-            limit: Some(pool),
+        language: params.language.as_deref().map(github_language),
+        min_stars: params.min_stars,
+        topic: params.topic.clone(),
+        sort: match params.sort {
+            SortMode::Fitness => RepoSort::BestMatch,
+            SortMode::Stars => RepoSort::Stars,
+            SortMode::Updated => RepoSort::Updated,
+        },
+        limit: Some(pool),
     };
-    let npms_fut = inner.npms.search_code(&params.query, &npms_filters);
-    let gh_fut = inner.github.search_repos(&params.query, &gh_filters);
-    let (npms_resp, gh_resp) = tokio::join!(npms_fut, gh_fut);
+    let gh_words = github_text(words);
+    let (npms_resp, gh_resp) = tokio::join!(
+        timeout_at(deadline, inner.npms.search_code(words, &npms_filters)),
+        timeout_at(deadline, inner.github.search_repos(&gh_words, &gh_filters)),
+    );
 
-    let (npms_hits, npms_has_more, npms_status, npms_failed) = match npms_resp {
-        Ok(resp) => match &resp.status {
-            oss_facade::Status::Ok | oss_facade::Status::Degraded { .. } => {
-                let mut npms_detail: Option<String> = None;
-                if params.topic.is_some() {
-                    npms_detail = Some(
-                        "topic filter is not supported by npms.io search; applied to GitHub results only"
-                            .to_string(),
-                    );
-                }
-                if let Some(lang) = &params.language {
-                    npms_detail = Some(format!(
-                        "language filter `{lang}` applied from ecosyste.ms repository metadata where known"
-                    ));
-                }
-                let st = match npms_detail {
-                    Some(d) => status::ok_with("npms.io", d),
-                    None => status::ok("npms.io"),
-                };
-                (resp.hits.clone(), resp.has_more, st, false)
-            }
-            oss_facade::Status::Unavailable { reason } => (
-                Vec::new(),
-                false,
-                status::unavailable("npms.io", reason.clone()),
+    let npms_down = |reason: String| (Vec::new(), false, status::unavailable("npms.io", reason), true);
+    let (mut npms_hits, npms_has_more, npms_status, npms_failed) = match npms_resp {
+        Err(_) => npms_down(timed_out()),
+        Ok(Err(e)) => npms_down(e.to_string()),
+        Ok(Ok(resp)) => match resp.status {
+            oss_facade::Status::Unavailable { reason } => npms_down(reason),
+            oss_facade::Status::Degraded { reason } => (
+                resp.hits,
+                resp.has_more,
+                status::degraded("npms.io", reason),
                 true,
             ),
+            oss_facade::Status::Ok => {
+                let st = if let Some(lang) = &params.language {
+                    status::ok_with(
+                        "npms.io",
+                        format!(
+                            "language filter `{lang}` applied from ecosyste.ms repository metadata where known"
+                        ),
+                    )
+                } else if params.topic.is_some() {
+                    status::ok_with(
+                        "npms.io",
+                        "topic filter is not supported by npms.io search; applied to GitHub results only",
+                    )
+                } else {
+                    status::ok("npms.io")
+                };
+                (resp.hits, resp.has_more, st, false)
+            }
         },
-        Err(e) => (
-            Vec::new(),
-            false,
-            status::unavailable("npms.io", e.to_string()),
-            true,
-        ),
     };
 
+    let gh_down = |reason: String| (Vec::new(), false, status::unavailable("github", reason), true);
     let (gh_hits, gh_has_more, gh_status, gh_failed) = match gh_resp {
-        Ok(resp) => match &resp.status {
+        Err(_) => gh_down(timed_out()),
+        Ok(Err(e)) => gh_down(e.to_string()),
+        Ok(Ok(resp)) => match resp.status {
+            oss_facade::Status::Unavailable { reason } => gh_down(reason),
+            oss_facade::Status::Degraded { reason } => (
+                resp.hits,
+                resp.has_more,
+                status::degraded("github", reason),
+                true,
+            ),
             oss_facade::Status::Ok => {
                 let st = if resp.warnings.is_empty() {
                     status::ok("github")
@@ -206,162 +432,264 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
                 };
                 (resp.hits, resp.has_more, st, false)
             }
-            oss_facade::Status::Degraded { reason } => (
-                resp.hits.clone(),
-                resp.has_more,
-                status::degraded("github", reason.clone()),
-                true,
-            ),
-            oss_facade::Status::Unavailable { reason } => (
-                Vec::new(),
-                false,
-                status::unavailable("github", reason.clone()),
-                true,
-            ),
         },
-        Err(e) => (
-            Vec::new(),
-            false,
-            status::unavailable("github", e.to_string()),
-            true,
-        ),
     };
 
-    if npms_failed && gh_failed && npms_hits.is_empty() && gh_hits.is_empty() {
-        return unavailable_empty(
-            inner,
-            vec![
-                npms_status,
-                gh_status,
-                status::unavailable("ecosyste.ms", "skipped: no candidates to enrich"),
-            ],
-        );
-    }
+    npms_hits.retain(|h| h.repo.as_deref().is_some_and(|n| !n.is_empty()));
+    let wanted = params.query.trim().to_lowercase();
 
-    // Enrich up to MAX_ENRICHED npm candidates via ecosyste.ms (package meta +
-    // repo metadata), sequentially — bounded and far under the hourly budget.
-    // GitHub-only candidates are not enriched: their GitHub payload already
-    // carries the repo signals.
-    let mut enrich_errors = 0usize;
-    let mut enriched: BTreeMap<usize, (Option<EcosystemsPackageMeta>, Option<EcosystemsRepoMeta>)> =
-        BTreeMap::new();
-    for (idx, hit) in npms_hits.iter().enumerate().take(MAX_ENRICHED) {
-        let Some(name) = hit.repo.clone().filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        let pkg = inner.ecosystems.package_metadata(NPM_REGISTRY, &name).await;
-        let repo_url = match &pkg {
-            Ok(Some(p)) => p.repository_url.clone(),
-            _ => hit
-                .url
-                .clone()
-                .filter(|u| owner_name_from_url(u).is_some()),
-        };
-        let repo_meta = match repo_url {
-            Some(url) => inner.ecosystems.repository_lookup(&url).await.ok().flatten(),
-            None => None,
-        };
-        match pkg {
-            Ok(p) => {
-                enriched.insert(idx, (p, repo_meta));
+    // Lookups against ecosyste.ms: sequential, bounded, one per package and
+    // one per repository. `failed` counts packages with a failed lookup.
+    let (mut looked_up, mut failed, mut package_failed) = (0usize, 0usize, 0usize);
+    let mut first_error: Option<String> = None;
+    let mut packages: HashMap<String, Option<EcosystemsPackageMeta>> = HashMap::new();
+    let mut repos: HashMap<String, Result<Option<EcosystemsRepoMeta>, ()>> = HashMap::new();
+
+    // npms.io does not index every package. A full scoped name is specific
+    // enough to ask the registry data for it directly.
+    if is_scoped_name(&wanted)
+        && !npms_hits
+            .iter()
+            .any(|h| h.repo.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&wanted)))
+    {
+        match timeout_at(deadline, inner.ecosystems.package_metadata(NPM_REGISTRY, &wanted)).await {
+            Ok(Ok(Some(meta))) => {
+                npms_hits.push(Hit {
+                    backend: "ecosyste.ms",
+                    repo: Some(wanted.clone()),
+                    path: None,
+                    url: Some(format!("https://www.npmjs.com/package/{wanted}")),
+                    repository: meta.repository_url.clone(),
+                    line_ranges: Vec::new(),
+                    snippet: meta.description.clone().unwrap_or_default(),
+                    license: None,
+                    score: None,
+                });
+                packages.insert(wanted.clone(), Some(meta));
             }
-            Err(_) => {
-                enrich_errors += 1;
-                enriched.insert(idx, (None, repo_meta));
+            Ok(Ok(None)) => {}
+            other => {
+                looked_up += 1;
+                failed += 1;
+                package_failed += 1;
+                first_error = Some(match other {
+                    Ok(Err(e)) => e.to_string(),
+                    _ => timed_out(),
+                });
             }
         }
     }
-    let enrich_total = enriched.len();
-    let eco_status = if enrich_total == 0 {
-        status::ok("ecosyste.ms")
-    } else if enrich_errors == enrich_total {
-        status::unavailable("ecosyste.ms", "all enrichment lookups failed")
-    } else if enrich_errors > 0 {
-        status::degraded(
-            "ecosyste.ms",
-            format!("{enrich_errors} of {enrich_total} enrichment lookup(s) failed"),
-        )
-    } else {
-        status::ok("ecosyste.ms")
-    };
 
-    // npm rows first.
+    // Packages named like the search are looked up first, so the cap cannot
+    // leave them without the data that tells a live project from a dead one.
+    let mut order: Vec<usize> = (0..npms_hits.len()).collect();
+    order.sort_by_key(|&i| package_match(npms_hits[i].repo.as_deref().unwrap_or(""), &wanted));
+    order.truncate(MAX_ENRICHED);
     let mut rows: Vec<CandidateRow> = Vec::new();
-    let mut keys: Vec<Option<String>> = Vec::new();
-    for (idx, hit) in npms_hits.iter().enumerate() {
-        let Some(name) = hit.repo.clone().filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        let (pkg, repo_meta) = enriched.get(&idx).cloned().unwrap_or((None, None));
-        let description = if hit.snippet.is_empty() {
-            None
-        } else {
-            Some(hit.snippet.clone())
-        }
-        .or_else(|| {
-            pkg.as_ref()
-                .and_then(|p| p.description.clone())
-                .or_else(|| repo_meta.as_ref().and_then(|m| m.description.clone()))
-        });
-        let row = CandidateRow {
-            package: Some(name),
-            description,
+    for (i, hit) in npms_hits.iter().enumerate() {
+        rows.push(CandidateRow {
+            package: hit.repo.clone(),
+            other_packages: Vec::new(),
+            description: Some(hit.snippet.clone()).filter(|d| !d.is_empty()),
             npm_url: hit.url.clone(),
             npm_license: hit.license.clone(),
             npms_score: hit.score,
-            package_meta: pkg,
-            repo_meta,
-            sources: vec!["npms.io", "ecosyste.ms"],
+            package_meta: None,
+            repo_meta: None,
+            repo: repo_of(None, None, Some(hit)),
+            sources: if hit.backend != "npms.io" {
+                vec!["ecosyste.ms"]
+            } else if order.contains(&i) {
+                vec!["npms.io", "ecosyste.ms"]
+            } else {
+                vec!["npms.io"]
+            },
             rank: None,
-        };
-        keys.push(dedupe_key(&row, hit.url.as_deref()));
-        rows.push(row);
+        });
     }
+    for &i in &order {
+        let hit = &npms_hits[i];
+        let name = hit.repo.clone().unwrap_or_default();
+        looked_up += 1;
+        let mut this_failed = false;
+        let mut fail = |reason: String| {
+            this_failed = true;
+            first_error.get_or_insert(reason);
+        };
+        let package_meta = match packages.remove(&name) {
+            Some(known) => known,
+            None => {
+                match timeout_at(deadline, inner.ecosystems.package_metadata(NPM_REGISTRY, &name)).await {
+                    Ok(Ok(meta)) => meta,
+                    Ok(Err(e)) => {
+                        fail(e.to_string());
+                        package_failed += 1;
+                        None
+                    }
+                    Err(_) => {
+                        fail(timed_out());
+                        package_failed += 1;
+                        None
+                    }
+                }
+            }
+        };
+        let mut repo_meta = None;
+        if let Some(repo) = repo_of(package_meta.as_ref(), None, Some(hit)) {
+            let key = repo_key(&repo);
+            if !repos.contains_key(&key) {
+                let url = format!("https://{}/{}", repo.0, repo.1);
+                let answer = match timeout_at(deadline, inner.ecosystems.repository_lookup(&url)).await {
+                    Ok(Ok(meta)) => Ok(meta),
+                    Ok(Err(e)) => {
+                        first_error.get_or_insert(e.to_string());
+                        Err(())
+                    }
+                    Err(_) => {
+                        first_error.get_or_insert_with(timed_out);
+                        Err(())
+                    }
+                };
+                repos.insert(key.clone(), answer);
+            }
+            match &repos[&key] {
+                Ok(meta) => repo_meta = meta.clone(),
+                Err(()) => this_failed = true,
+            }
+        }
+        failed += usize::from(this_failed);
+        let row = &mut rows[i];
+        row.repo = repo_of(package_meta.as_ref(), repo_meta.as_ref(), Some(hit));
+        if row.description.is_none() {
+            row.description = package_meta
+                .as_ref()
+                .and_then(|p| p.description.clone())
+                .or_else(|| repo_meta.as_ref().and_then(|m| m.description.clone()));
+        }
+        row.package_meta = package_meta;
+        row.repo_meta = repo_meta;
+    }
+    let why = first_error.unwrap_or_default();
+    let eco_status = if npms_failed && gh_failed && gh_hits.is_empty() && looked_up == 0 {
+        status::unavailable("ecosyste.ms", "skipped: no candidates to enrich")
+    } else if failed == 0 && npms_hits.len() > order.len() {
+        status::ok_with(
+            "ecosyste.ms",
+            format!(
+                "looked up {} of {} npm packages; the others are ranked without dependents and stars",
+                order.len(),
+                npms_hits.len()
+            ),
+        )
+    } else if failed == 0 {
+        status::ok("ecosyste.ms")
+    } else if package_failed == looked_up {
+        status::unavailable("ecosyste.ms", format!("all enrichment lookups failed: {why}"))
+    } else {
+        status::degraded(
+            "ecosyste.ms",
+            format!("{failed} of {looked_up} enrichment lookup(s) failed: {why}"),
+        )
+    };
 
-    // Merge GitHub hits: a repo already present as an npm candidate (same
-    // owner/name, case-insensitive) gains the GitHub source and fresh
-    // signals; anything else becomes a GitHub-only candidate.
+    let mut rows = one_row_per_repo(rows, &wanted);
+
+    // Merge GitHub hits: a repo already present as an npm candidate gains the
+    // GitHub source and fresh signals; anything else becomes a GitHub-only
+    // candidate.
     for gh in &gh_hits {
-        let key = gh.full_name.to_ascii_lowercase();
-        if let Some(i) = keys.iter().position(|k| k.as_deref() == Some(key.as_str())) {
-            let row = &mut rows[i];
+        let repo = ("github.com".to_string(), gh.full_name.clone());
+        let key = repo_key(&repo);
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.repo.as_ref().is_some_and(|r| repo_key(r) == key))
+        {
             row.repo_meta = Some(merge_github(row.repo_meta.take(), gh));
             if !row.sources.contains(&"github") {
                 row.sources.push("github");
             }
             continue;
         }
-        keys.push(Some(key));
         rows.push(CandidateRow {
             package: None,
+            other_packages: Vec::new(),
             description: gh.description.clone(),
             npm_url: None,
             npm_license: None,
             npms_score: None,
             package_meta: None,
             repo_meta: Some(merge_github(None, gh)),
+            repo: Some(repo),
             sources: vec!["github"],
             rank: None,
         });
     }
 
+    rank_and_filter(inner, params, &wanted, &mut rows);
+    Found {
+        rows,
+        upstream_has_more: npms_has_more || gh_has_more,
+        partial: npms_failed || gh_failed || failed > 0,
+        statuses: vec![npms_status, gh_status, eco_status],
+    }
+}
+
+/// Fold packages published from one repository into one row. The package that
+/// speaks for the repo is the one named like the search, else the one most
+/// others depend on, else the first; the rest are listed on the row. Signals
+/// are not summed: they stay those of the package shown.
+fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> {
+    let mut groups: Vec<Vec<CandidateRow>> = Vec::new();
+    let mut by_repo: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        match row.repo.as_ref().map(repo_key) {
+            Some(key) => match by_repo.get(&key) {
+                Some(&g) => groups[g].push(row),
+                None => {
+                    by_repo.insert(key, groups.len());
+                    groups.push(vec![row]);
+                }
+            },
+            None => groups.push(vec![row]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|mut group| {
+            let lead = (0..group.len())
+                .min_by_key(|&i| {
+                    (
+                        package_match(group[i].package.as_deref().unwrap_or(""), wanted),
+                        std::cmp::Reverse(signals_for(&group[i]).dependents_count),
+                    )
+                })
+                .unwrap_or(0);
+            let mut row = group.remove(lead);
+            for other in group {
+                row.other_packages.extend(other.package);
+                if row.repo_meta.is_none() {
+                    row.repo_meta = other.repo_meta;
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+fn rank_and_filter(
+    inner: &Inner,
+    params: &SearchReposParams,
+    wanted: &str,
+    rows: &mut Vec<CandidateRow>,
+) {
     // Score each row with the ranker (centrality 0: no dependency graph here
     // — the contribution map shows that honestly), then order by fitness.
-    for row in &mut rows {
+    for row in rows.iter_mut() {
         let repo_url = row
             .repo_meta
             .as_ref()
             .and_then(|m| m.repository_url.clone())
-            .or_else(|| {
-                row.package_meta
-                    .as_ref()
-                    .and_then(|p| p.repository_url.clone())
-            })
-            .or_else(|| {
-                row.npm_url
-                    .clone()
-                    .filter(|u| owner_name_from_url(u).is_some())
-            })
+            .or_else(|| row.repo.as_ref().map(|(host, path)| format!("https://{host}/{path}")))
             .unwrap_or_else(|| {
                 format!(
                     "https://www.npmjs.com/package/{}",
@@ -381,9 +709,8 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     });
 
     // Filters applied truthfully where the data supports them.
-    let mut filtered: Vec<&CandidateRow> = rows.iter().collect();
     if let Some(min) = params.min_stars {
-        filtered.retain(|r| {
+        rows.retain(|r| {
             r.repo_meta
                 .as_ref()
                 .and_then(|m| m.stargazers_count)
@@ -395,7 +722,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         let lang = lang.to_ascii_lowercase();
         let npm_langs = ["javascript", "js", "typescript", "ts", "node", "nodejs", "npm"];
         if !npm_langs.contains(&lang.as_str()) {
-            filtered.retain(|r| {
+            rows.retain(|r| {
                 r.repo_meta
                     .as_ref()
                     .and_then(|m| m.language.clone())
@@ -404,8 +731,9 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         }
     }
     match params.sort {
-        SortMode::Fitness => {}
-        SortMode::Stars => filtered.sort_by_key(|r| {
+        // Stable: within exact, scoped and other names the score decides.
+        SortMode::Fitness => rows.sort_by_key(|r| name_match(r, wanted)),
+        SortMode::Stars => rows.sort_by_key(|r| {
             std::cmp::Reverse(
                 r.repo_meta
                     .as_ref()
@@ -413,35 +741,16 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
                     .unwrap_or(0),
             )
         }),
-        SortMode::Updated => filtered.sort_by_key(|r| {
+        SortMode::Updated => rows.sort_by_key(|r| {
             r.repo_meta
                 .as_ref()
                 .and_then(|m| m.pushed_at.as_deref().and_then(days_since))
                 .unwrap_or(u32::MAX)
         }),
     }
-
-    // Page over the final ordered list.
-    let offset = crate::code_search::cursor_offset(&params.cursor, &input)?;
-    let total = filtered.len() as u64;
-    let end = ((offset + params.limit) as usize).min(filtered.len());
-    let page: Vec<Value> = filtered[offset as usize..end]
-        .iter()
-        .map(|r| row_json(r))
-        .collect();
-    let has_more = end < filtered.len() || npms_has_more || gh_has_more;
-
-    inner.record("oss_search_repos", vec![npms_status, gh_status, eco_status]);
-    Ok(EngineOutput {
-        results: page,
-        total,
-        has_more,
-        partial: (enrich_errors > 0 && enrich_errors < enrich_total) || npms_failed || gh_failed,
-        next_cursor: has_more.then(|| format!("off:{end}")),
-    })
 }
 
-fn row_json(row: &CandidateRow) -> Value {
+fn row_json(row: &CandidateRow, name_match: NameMatch) -> Value {
     // rows and ranked come from the same candidate list, so every row has a
     // rank; the fallback only exists for structural safety.
     let rank = row.rank.clone().unwrap_or(RankResult {
@@ -464,12 +773,7 @@ fn row_json(row: &CandidateRow) -> Value {
         .repo_meta
         .as_ref()
         .and_then(|m| m.full_name.clone())
-        .or_else(|| {
-            row.repo_meta
-                .as_ref()
-                .and_then(|m| m.repository_url.as_deref())
-                .and_then(owner_name_from_url)
-        });
+        .or_else(|| row.repo.as_ref().map(|(_, path)| path.clone()));
     let license = row
         .npm_license
         .clone()
@@ -480,7 +784,7 @@ fn row_json(row: &CandidateRow) -> Value {
         })
         .or_else(|| row.repo_meta.as_ref().and_then(|m| m.license.clone()))
         .map(|l| l.to_ascii_uppercase());
-    json!({
+    let mut out = json!({
         "repo": repo_name.clone().or_else(|| row.package.clone()),
         "package": row.package,
         "what": row.description,
@@ -501,18 +805,17 @@ fn row_json(row: &CandidateRow) -> Value {
             .repo_meta
             .as_ref()
             .and_then(|m| m.html_url.clone().or_else(|| m.repository_url.clone()))
+            .or_else(|| row.repo.as_ref().map(|(host, path)| format!("https://{host}/{path}")))
             .or_else(|| row.npm_url.clone()),
         "sources": row.sources,
-    })
-}
-
-fn unavailable_empty(inner: &Inner, statuses: Vec<BackendStatus>) -> Result<EngineOutput, ToolError> {
-    inner.record("oss_search_repos", statuses);
-    Ok(EngineOutput {
-        results: Vec::new(),
-        total: 0,
-        has_more: false,
-        partial: true,
-        next_cursor: None,
-    })
+    });
+    match name_match {
+        NameMatch::Exact => out["name_match"] = json!("exact"),
+        NameMatch::Scoped => out["name_match"] = json!("scoped"),
+        NameMatch::None => {}
+    }
+    if !row.other_packages.is_empty() {
+        out["other_packages"] = json!(row.other_packages);
+    }
+    out
 }

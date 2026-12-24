@@ -26,6 +26,18 @@ impl BackendStatus {
     }
 }
 
+/// The shorter searches tried after the full one matched nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FewerWords {
+    /// The words the results matched; absent when nothing matched at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<String>,
+    /// Every shorter search sent, in order.
+    pub tried: Vec<String>,
+    /// The same in one sentence, for a reader who only sees text.
+    pub note: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Envelope<T> {
     pub results: Vec<T>,
@@ -33,6 +45,12 @@ pub struct Envelope<T> {
     pub total: Option<u64>,
     pub has_more: bool,
     pub partial: bool,
+    /// Which sources failed, in words. Present exactly when `partial` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
+    /// Present only when the results do not match every word searched for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fewer_words: Option<FewerWords>,
     pub backend_status: Vec<BackendStatus>,
     pub warnings: Vec<String>,
     pub truncated: bool,
@@ -58,6 +76,8 @@ impl<T: Serialize + Clone> Envelope<T> {
                 total: Some(total),
                 has_more: true,
                 partial: self.partial,
+                incomplete: self.incomplete.clone(),
+                fewer_words: self.fewer_words.clone(),
                 backend_status: self.backend_status.clone(),
                 warnings: self.warnings.clone(),
                 truncated: true,
@@ -109,6 +129,8 @@ mod tests {
             total: Some(sizes.len() as u64),
             has_more: false,
             partial: false,
+            incomplete: None,
+            fewer_words: None,
             backend_status: vec![BackendStatus::ok("stub")],
             warnings: vec![],
             truncated: false,
@@ -171,6 +193,22 @@ mod tests {
         };
         assert!(bigger.serialized_len() > 25_000);
         assert!(env.serialized_len() <= 25_000);
+    }
+
+    #[test]
+    fn capping_keeps_the_incomplete_and_fewer_words_notices() {
+        let mut env = env_with_sizes(&[9_000; 5]);
+        env.partial = true;
+        env.incomplete = Some("github failed".into());
+        env.fewer_words = Some(FewerWords {
+            used: Some("zorb".into()),
+            tried: vec!["zorb".into()],
+            note: "looser".into(),
+        });
+        let out = env.enforce_byte_budget(25_000);
+        assert!(out.truncated && !out.results.is_empty());
+        assert_eq!(out.incomplete.as_deref(), Some("github failed"));
+        assert_eq!(out.fewer_words.unwrap().used.as_deref(), Some("zorb"));
     }
 
     #[test]

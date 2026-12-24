@@ -77,20 +77,42 @@ pub fn split_repo(repo: &str) -> Option<(&str, &str)> {
     Some((owner, name))
 }
 
-/// `https://github.com/owner/repo` -> `owner/repo` (handles `.git` and
-/// trailing slashes).
-pub fn owner_name_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let after_host = without_git.split("://").nth(1).unwrap_or(without_git);
-    let mut segs = after_host.split('/');
-    let _host = segs.next()?;
-    let owner = segs.next()?;
-    let repo = segs.next()?;
-    if owner.is_empty() || repo.is_empty() || segs.next().is_some() {
+/// The repository a link points to, as a canonical `(host, owner/name)`.
+/// Accepts the forms package manifests use: `git+https://...`, `git@host:a/b`,
+/// `github:a/b`, a trailing `.git`, `/tree/<branch>/...`, `#readme`. `None` for
+/// links that are not a repository on a known forge.
+pub fn repo_from_link(link: &str) -> Option<(String, String)> {
+    let link = link.trim();
+    let link = link.strip_prefix("git+").unwrap_or(link);
+    let rest = match link.split_once("://") {
+        Some((_, rest)) => rest.to_string(),
+        None => match link.split_once(':') {
+            Some(("github", path)) => format!("github.com/{path}"),
+            Some((host, path)) => format!("{host}/{path}"),
+            None => link.to_string(),
+        },
+    };
+    let rest = rest.split(['#', '?']).next()?;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.rsplit('@').next()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if !matches!(host, "github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org") {
         return None;
     }
-    Some(format!("{owner}/{repo}"))
+    let path = path.trim_matches('/');
+    // GitLab groups nest, so its project path ends at `/-/`; the others are
+    // always exactly owner/name.
+    let path = if host == "gitlab.com" {
+        path.split("/-/").next()?.to_string()
+    } else {
+        path.split('/').take(2).collect::<Vec<_>>().join("/")
+    };
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    let (owner, name) = path.split_once('/')?;
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), path.to_string()))
 }
 
 /// A probe like `/foo[Cc]lose/` is a regex probe; the slashes delimit.
@@ -146,18 +168,37 @@ mod tests {
     }
 
     #[test]
-    fn owner_name_from_url_variants() {
+    fn repo_from_link_variants() {
+        for link in [
+            "https://github.com/acme/zorb",
+            "https://github.com/acme/zorb/",
+            "https://www.github.com/acme/zorb.git",
+            "git+https://github.com/acme/zorb.git",
+            "git+ssh://git@github.com/acme/zorb.git",
+            "git@github.com:acme/zorb.git",
+            "git://github.com/acme/zorb",
+            "github:acme/zorb",
+            "https://github.com/acme/zorb/tree/main/packages/b",
+            "https://github.com/acme/zorb#readme",
+        ] {
+            assert_eq!(
+                repo_from_link(link),
+                Some(("github.com".to_string(), "acme/zorb".to_string())),
+                "{link}"
+            );
+        }
         assert_eq!(
-            owner_name_from_url("https://github.com/expressjs/express"),
-            Some("expressjs/express".to_string())
+            repo_from_link("https://gitlab.com/group/sub/zorb/-/tree/main"),
+            Some(("gitlab.com".to_string(), "group/sub/zorb".to_string()))
         );
-        assert_eq!(
-            owner_name_from_url("https://github.com/expressjs/express.git"),
-            Some("expressjs/express".to_string())
-        );
-        assert_eq!(owner_name_from_url("git://github.com/a/b/"), Some("a/b".to_string()));
-        assert_eq!(owner_name_from_url("https://github.com/a"), None);
-        assert_eq!(owner_name_from_url("https://example.com/x/y/z"), None);
+        for link in [
+            "https://www.npmjs.com/package/zorb",
+            "https://github.com/acme",
+            "https://example.com/a/b",
+            "",
+        ] {
+            assert_eq!(repo_from_link(link), None, "{link}");
+        }
     }
 
     #[test]

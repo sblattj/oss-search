@@ -26,6 +26,7 @@ mod guide;
 pub mod hotset;
 mod profile;
 mod repo_search;
+mod shorter_search;
 mod status;
 mod util;
 
@@ -68,7 +69,14 @@ pub struct LiveEngineConfig {
     pub sourcegraph_token: Option<String>,
     /// Skip client-side rate-limit pacing (tests only: uncapped pacers).
     pub uncapped_limiters: bool,
+    /// Total time one `oss_search_repos` call may take, retries included.
+    /// Sources still unanswered by then are reported as timed out.
+    pub repo_search_deadline: std::time::Duration,
 }
+
+/// Default for [`LiveEngineConfig::repo_search_deadline`]: room for one search
+/// and three shorter ones at GitHub's unauthenticated pace of 10 a minute.
+pub const REPO_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Default for LiveEngineConfig {
     fn default() -> Self {
@@ -86,6 +94,7 @@ impl Default for LiveEngineConfig {
                 .filter(|t| !t.trim().is_empty()),
             sourcegraph_token: std::env::var("SOURCEGRAPH_TOKEN").ok().filter(|t| !t.is_empty()),
             uncapped_limiters: false,
+            repo_search_deadline: REPO_SEARCH_DEADLINE,
         }
     }
 }
@@ -106,6 +115,7 @@ impl LiveEngineConfig {
             github_token_command: None,
             sourcegraph_token: None,
             uncapped_limiters: true,
+            repo_search_deadline: REPO_SEARCH_DEADLINE,
         }
     }
 }
@@ -119,6 +129,7 @@ pub(crate) struct Inner {
     pub ecosystems: EcosystemsClient,
     pub deps_dev: DepsDevClient,
     pub ranker: Ranker,
+    pub repo_search_deadline: std::time::Duration,
     pub github_token: oss_facade::GithubToken,
     pub last_status: Mutex<HashMap<String, Vec<BackendStatus>>>,
     /// The engine's private runtime. Dropping a runtime blocks (joins its
@@ -221,6 +232,7 @@ impl LiveEngine {
                 ),
                 deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
                 ranker: Ranker::with_default_config(),
+                repo_search_deadline: config.repo_search_deadline,
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),
                 runtime: None,
