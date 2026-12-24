@@ -485,7 +485,7 @@ async fn a_cursor_from_another_query_is_refused() {
         call_tool(
             &engine,
             "oss_search_repos",
-            Some(json!({"query": "zorblat", "cursor": "off:1:words:1:00000000"})),
+            Some(json!({"query": "zorblat file format parser", "cursor": "off:1:words:1:00000000"})),
         )
         .unwrap_err()
     })
@@ -544,9 +544,10 @@ async fn many_packages(server: &MockServer, n: usize, stars: u64, lang: &str) {
 #[tokio::test]
 async fn namesakes_past_the_lookup_cap_do_not_win_unchecked() {
     let server = MockServer::start().await;
-    let names: Vec<(String, String)> = (0..19)
+    let mut names: Vec<(String, String)> = (0..19)
         .map(|i| (format!("@s{i}/zorblat"), format!("https://github.com/s{i}/mono")))
         .collect();
+    names.push(("quux".into(), "https://github.com/s99/zorblat".into()));
     let refs: Vec<(&str, &str)> = names.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     npms(&server, &refs).await;
     for (i, (name, repo)) in names.iter().enumerate() {

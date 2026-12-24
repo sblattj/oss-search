@@ -200,10 +200,6 @@ fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     for package in row.package.iter().chain(&row.other_packages) {
         best = best.min(package_match(package, wanted));
     }
-    // A scoped namesake needs data to win: there can be dozens of them.
-    if best == NameMatch::Scoped && row.package_meta.is_none() {
-        best = NameMatch::None;
-    }
     // On an unknown host the link may be any web page, not a repository.
     let is_repo = |host: &str| is_known_forge(host) || row.repo_meta.is_some();
     if let Some((_, full)) = row.repo.as_ref().filter(|(host, _)| is_repo(host)) {
