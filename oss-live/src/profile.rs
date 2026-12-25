@@ -3,7 +3,7 @@
 //! package matches the repo name).
 
 use oss_core::EngineOutput;
-use oss_core::BackendStatus;
+use oss_core::{BackendState, BackendStatus};
 use oss_core::ToolError;
 use oss_core::RepoProfileParams;
 use oss_facade::{DepsVersionInfo, FacadeError};
@@ -97,6 +97,7 @@ pub(crate) async fn run(inner: &Inner, params: &RepoProfileParams) -> Result<Eng
         "deps_dev": deps_dev_value,
         "sources": ["ecosyste.ms", "deps.dev"],
     });
+    let mut eco_status = status::ok("ecosyste.ms");
     if params.deep_docs {
         let deep = match inner
             .ecosystems
@@ -113,18 +114,21 @@ pub(crate) async fn run(inner: &Inner, params: &RepoProfileParams) -> Result<Eng
                     "https://packages.ecosyste.ms/api/v1/registries/npmjs.org/packages/{name}"
                 ),
             }),
-            _ => json!(format!(
+            Ok(None) => json!(format!(
                 "no ecosyste.ms package record for `{name}`; deep docs unavailable"
             )),
+            Err(e) => {
+                eco_status = status::degraded("ecosyste.ms", format!("package lookup failed: {e}"));
+                json!("ecosyste.ms package lookup failed; deep docs unavailable")
+            }
         };
         row["deep_docs"] = deep;
     }
 
-    inner.record(
-        "oss_repo_profile",
-        vec![status::ok("ecosyste.ms"), deps_status],
-    );
-    Ok(EngineOutput::complete(vec![row]))
+    let statuses = vec![eco_status, deps_status];
+    let partial = statuses.iter().any(|s| s.status != BackendState::Ok);
+    inner.record("oss_repo_profile", statuses);
+    Ok(EngineOutput { partial, ..EngineOutput::complete(vec![row]) })
 }
 
 fn deps_json(versions: &[DepsVersionInfo]) -> Value {

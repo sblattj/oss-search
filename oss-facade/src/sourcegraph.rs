@@ -100,6 +100,11 @@ struct SgProgress {
 #[serde(default)]
 struct SgSkipped {
     reason: String,
+    title: String,
+    /// `warn` when part of Sourcegraph did not answer (`backend-missing`,
+    /// `shard-timeout`); `info` for result limits and for what it leaves out
+    /// by default (forks, archived repos).
+    severity: String,
 }
 
 /// Build the Sourcegraph query string. `count` is the match cap.
@@ -254,6 +259,8 @@ struct StreamState {
     error: Option<String>,
     warnings: Vec<String>,
     match_limit: bool,
+    /// What the latest progress event says did not answer.
+    not_searched: Option<String>,
 }
 
 impl StreamState {
@@ -278,6 +285,11 @@ impl StreamState {
                     if p.skipped.iter().any(|s| s.reason.ends_with("limit")) {
                         self.match_limit = true;
                     }
+                    self.not_searched = p
+                        .skipped
+                        .iter()
+                        .find(|s| s.severity == "warn")
+                        .map(|s| format!("{} ({})", s.title, s.reason));
                 }
             }
             "alert" => self
@@ -406,7 +418,14 @@ impl BackendClient for SourcegraphClient {
                 return Ok(finish(state, offset, limit, count, Some(reason), start));
             }
         }
-        let error = state.error.take().map(|e| format!("Sourcegraph reported an error: {e}"));
+        let error = state
+            .error
+            .take()
+            .map(|e| format!("Sourcegraph reported an error: {e}"))
+            .or_else(|| {
+                let what = state.not_searched.take()?;
+                Some(format!("Sourcegraph searched only partly: {what}"))
+            });
         Ok(finish(state, offset, limit, count, error, start))
     }
 

@@ -47,7 +47,7 @@ Binaries land in `~/.cargo/bin/`.
 `x86_64-unknown-linux-gnu`:
 
 ```sh
-curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.5.0-aarch64-apple-darwin.tar.gz | tar xz
+curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.5.1-aarch64-apple-darwin.tar.gz | tar xz
 ```
 
 From a checkout instead:
@@ -173,6 +173,7 @@ How to read an `oss_search_repos` answer:
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
   limit, or ran out of time, and names it. An empty answer with `incomplete`
   does not mean there is nothing. One call takes at most 30 s.
+  Having no local index is not a failure; one that cannot be read is.
 
 The CLI prints the last two as `note:` lines on stderr too. Sourcegraph answers anonymously; set
 `SOURCEGRAPH_TOKEN` for higher rate limits.
@@ -198,7 +199,7 @@ Structured JSON fields are canonical (arrays = OR, across fields = AND, `-` pref
 The repo ships its own evidence: `data/e2e/E2E-REPORT.md` (9/9 gate through the release binaries), golden-set eval (`data/e2e/eval/EVAL.md`), and the hot-set latency table (`data/e2e/hotset/LATENCY.md`).
 
 ```sh
-cargo test --workspace   # 534 tests
+cargo test --workspace   # 546 tests
 ```
 
 ## Workspace layout

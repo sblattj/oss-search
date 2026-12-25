@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use oss_core::{SearchEngine, StubEngine};
-use oss_live::hotset::{HotsetEngine, MergedEngine};
+use oss_live::hotset::{BrokenIndexEngine, HotsetEngine, MergedEngine};
 use oss_live::LiveEngine;
 use oss_mcp::version::VERSION;
 use oss_mcp::{choose_engine, parse_engine_flag, EngineChoice};
@@ -188,9 +188,13 @@ fn main() {
 
     // Hot-set auto-detection (only after the invocation guards): attempt a
     // load only when the index directory exists, and fall back with a
-    // warning when a present index fails to load.
+    // warning when a present index fails to load. Code search answers repeat
+    // that warning, unless --engine says not to use the index anyway.
     let hotset_dir = oss_live::hotset::default_index_dir();
-    let hotset = if hotset_dir.exists() {
+    let mut broken_index = None;
+    // An error here (no permission, say) means it cannot be read, not that it
+    // is absent.
+    let hotset = if hotset_dir.try_exists().unwrap_or(true) {
         match HotsetEngine::open(&hotset_dir) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -198,6 +202,7 @@ fn main() {
                     "oss-mcp: warning: hot-set at {} failed to load ({e}); serving without it",
                     hotset_dir.display()
                 );
+                broken_index = engine_flag.is_none().then_some(e);
                 None
             }
         }
@@ -212,7 +217,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let handler = match choice {
+    let mut handler = match choice {
         EngineChoice::Stub => OssServer {
             engine: Arc::new(StubEngine::new()),
         },
@@ -242,6 +247,9 @@ fn main() {
             }
         }
     };
+    if let Some(reason) = broken_index {
+        handler.engine = Arc::new(BrokenIndexEngine::new(handler.engine, reason));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

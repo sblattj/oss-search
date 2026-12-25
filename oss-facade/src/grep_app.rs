@@ -544,6 +544,12 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
     hits
 }
 
+/// Whether this is grep.app's "nothing matched" answer. Its first line must be
+/// exactly that: any wording we do not know stays a failure.
+fn found_nothing(text: &str) -> bool {
+    text.lines().next().map(str::trim) == Some("No results found for your query.")
+}
+
 pub fn parse_hits_from_text(text: &str) -> (Vec<Hit>, usize) {
     if text.lines().any(|l| l.starts_with("Repository: ")) {
         return (parse_repository_blocks(text), 0);
@@ -663,6 +669,21 @@ impl BackendClient for McpGrepAppClient {
             Err(e) => return Err(e),
         };
         match outcome {
+            // Finding nothing is an answer. grep.app marks it `isError` when
+            // the query has several words, and sends plain text otherwise.
+            ToolsCallOutcome::IsError(text) | ToolsCallOutcome::Text(text)
+                if found_nothing(&text) =>
+            {
+                Ok(BackendResponse {
+                    hits: Vec::new(),
+                    total: None,
+                    has_more: false,
+                    partial: false,
+                    status: Status::Ok,
+                    warnings: Vec::new(),
+                    elapsed: start.elapsed(),
+                })
+            }
             ToolsCallOutcome::IsError(text) => Ok(BackendResponse::unavailable(
                 format!(
                     "mcp.grep.app searchGitHub returned an error: {}",
@@ -673,7 +694,9 @@ impl BackendClient for McpGrepAppClient {
             ToolsCallOutcome::Text(text) => {
                 let (hits, unparsed) = parse_hits_from_text(&text);
                 let mut warnings = Vec::new();
-                if unparsed > 0 && hits.is_empty() {
+                // Not the "nothing matched" answer, yet no hit in it: a shape
+                // we do not know, never a silent "no results".
+                if hits.is_empty() {
                     return Ok(BackendResponse {
                         status: Status::Degraded {
                             reason: format!(

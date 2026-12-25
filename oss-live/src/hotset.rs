@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use oss_core::{
     BackendStatus, CodeSearchMode, EngineOutput, SearchEngine, ToolError, DEFAULT_CONTEXT_LINES,
@@ -724,6 +725,60 @@ impl MergedEngine {
 
     pub fn hotset(&self) -> &HotsetEngine {
         &self.hotset
+    }
+}
+
+/// Any engine, when an index exists but could not be read. Code search is the
+/// only tool that loses matches by it (the others read the remote copy), so
+/// its answers say the index failed and why.
+pub struct BrokenIndexEngine {
+    inner: Arc<dyn SearchEngine>,
+    reason: String,
+}
+
+impl BrokenIndexEngine {
+    pub fn new(inner: Arc<dyn SearchEngine>, reason: impl Into<String>) -> Self {
+        Self { inner, reason: reason.into() }
+    }
+}
+
+impl SearchEngine for BrokenIndexEngine {
+    fn backend_status(&self, tool: &str) -> Vec<BackendStatus> {
+        let mut statuses = self.inner.backend_status(tool);
+        if tool == "oss_search_code" {
+            let detail = format!("the index exists but could not be read: {}", self.reason);
+            statuses.insert(0, crate::status::unavailable(LOCAL_INDEX_BACKEND, detail));
+        }
+        statuses
+    }
+
+    fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
+        let out = self.inner.search_code(params)?;
+        Ok(EngineOutput { partial: true, ..out })
+    }
+
+    fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
+        self.inner.search_repos(params)
+    }
+
+    fn repo_profile(&self, params: &RepoProfileParams) -> Result<EngineOutput, ToolError> {
+        self.inner.repo_profile(params)
+    }
+
+    fn repo_tree(&self, params: &RepoTreeParams) -> Result<EngineOutput, ToolError> {
+        self.inner.repo_tree(params)
+    }
+
+    fn fetch_file(&self, params: &FetchFileParams) -> Result<EngineOutput, ToolError> {
+        self.inner.fetch_file(params)
+    }
+
+    fn fetch_docs(&self, params: &FetchDocsParams) -> Result<EngineOutput, ToolError> {
+        self.inner.fetch_docs(params)
+    }
+
+    fn guide(&self, params: &GuideParams) -> Result<EngineOutput, ToolError> {
+        self.inner.guide(params)
     }
 }
 

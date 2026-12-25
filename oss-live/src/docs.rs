@@ -2,7 +2,7 @@
 //! repository publishes a readme (and where), the GitHub contents API
 //! fetches its bytes, and the pattern is matched against the real lines with
 //! a `Source:` breadcrumb. When no docs source exists the status says
-//! Unavailable and the results stay empty — content is never faked.
+//! so and the results stay empty: content is never faked.
 
 use oss_core::EngineOutput;
 use oss_core::ToolError;
@@ -45,26 +45,34 @@ pub(crate) async fn run(inner: &Inner, params: &FetchDocsParams) -> Result<Engin
         }
     };
 
-    let Some(readme_path) = meta.metadata.files.readme.clone() else {
-        inner.record(
-            "oss_fetch_docs",
-            vec![
-                status::ok("ecosyste.ms"),
-                status::unavailable(
-                    "github-contents",
-                    format!("{} publishes no readme path in ecosyste.ms metadata", params.repo),
-                ),
-            ],
-        );
-        return Ok(partial_empty());
+    // Without a listed README, ask GitHub for it: the listing may lag.
+    let listed = meta.metadata.files.readme.clone();
+    let found = match &listed {
+        Some(path) => inner.github_content.file_contents(owner, name, path, None).await,
+        None => inner.github_content.readme(owner, name).await,
+    };
+    let readme_path = match (&listed, &found) {
+        (Some(path), _) => path.clone(),
+        (None, Ok(Some(file))) => file.path.clone(),
+        _ => String::new(),
     };
 
-    let file = match inner
-        .github_content
-        .file_contents(owner, name, &readme_path, None)
-        .await
-    {
+    let file = match found {
         Ok(Some(file)) => file,
+        // Both agree there is none: a full answer, not a failed source.
+        Ok(None) if listed.is_none() => {
+            inner.record(
+                "oss_fetch_docs",
+                vec![
+                    status::ok("ecosyste.ms"),
+                    status::ok_with(
+                        "github-contents",
+                        format!("{} has no README: ecosyste.ms lists none and GitHub finds none", params.repo),
+                    ),
+                ],
+            );
+            return Ok(EngineOutput::complete(Vec::new()));
+        }
         Ok(None) => {
             inner.record(
                 "oss_fetch_docs",

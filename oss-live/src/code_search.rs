@@ -98,29 +98,18 @@ pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<Engi
         absorb(&mut merged, "sourcegraph", probe_idx, &params.probes, resp);
     }
 
-    // 5. Truthful statuses: consulted backends first; backends the plan
-    //    selected but this engine cannot dispatch are reported, not hidden.
+    // 5. Truthful statuses for the backends consulted. The plan may also name
+    //    the local index: having none is normal for this engine, not a failure,
+    //    so it is not listed (see `hotset::BrokenIndexEngine` for a broken one).
     let mut statuses = vec![
         status::aggregate("github", github_resps.iter().collect::<Vec<_>>().as_slice()),
         status::aggregate("grep.app", grep_resps.iter().collect::<Vec<_>>().as_slice()),
     ];
-    let consulted = if sourcegraph_planned { 3 } else { 2 };
     if sourcegraph_planned {
         statuses.push(status::aggregate(
             "sourcegraph",
             sg_resps.iter().collect::<Vec<_>>().as_slice(),
         ));
-    }
-    for backend in planned {
-        match backend {
-            PlannedBackend::LocalIndex => statuses.push(status::unavailable(
-                "local_index",
-                "live engine has no local index; the stub engine serves the hot-set corpus",
-            )),
-            PlannedBackend::Sourcegraph
-            | PlannedBackend::GitHub
-            | PlannedBackend::GrepApp => {}
-        }
     }
     if !inner.github_token.is_configured()
         && statuses.first().is_some_and(|s| s.backend == "github" && s.status == BackendState::Ok)
@@ -129,10 +118,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<Engi
             "GITHUB_TOKEN not set: GitHub code search requires auth and will answer 401".to_string(),
         );
     }
-    // partial reflects only backends the engine actually consulted failing;
-    // undispatchable planned backends (the local index) are recorded as
-    // statuses but do not mark the result partial.
-    let partial = statuses[..consulted]
+    let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
     let backend_has_more = github_resps.iter().any(|r| r.has_more)

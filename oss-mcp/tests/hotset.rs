@@ -322,3 +322,35 @@ fn explicit_engine_hotset_without_index_exits_with_usage_error() {
         "stderr must name the build command:\n{stderr}"
     );
 }
+
+fn code_search_over(home: &std::path::Path, args: &[&str]) -> Value {
+    let calls = vec![("oss_search_code", json!({"probes": ["special_closes"]}))];
+    let responses = session(home, args, &init_requests(&calls));
+    envelope_of(&by_id(&responses, "call:oss_search_code"), "oss_search_code")
+}
+
+/// An index that exists but cannot be read is a failed source: its matches
+/// are missing from the answer, so the answer says so and says why.
+#[test]
+fn broken_index_is_reported_in_code_search_answers() {
+    let home = hotset_home();
+    std::fs::write(home.path().join("index/manifest.json"), "{ not json").unwrap();
+    let out = code_search_over(home.path(), &[]);
+    assert_eq!(out["partial"], true, "{out}");
+    let text = out["incomplete"].as_str().unwrap();
+    assert!(text.contains("local_index") && text.contains("manifest.json"), "{text}");
+    let rows = out["results"].as_array().unwrap();
+    assert!(!rows.is_empty(), "the other sources still answer: {out}");
+}
+
+#[test]
+fn no_index_or_an_index_nobody_asked_for_is_not_reported() {
+    let out = code_search_over(empty_home().path(), &[]);
+    assert_eq!(out["partial"], false, "{out}");
+    assert!(!out.to_string().contains("local_index"), "{out}");
+
+    let home = hotset_home();
+    std::fs::write(home.path().join("index/manifest.json"), "{ not json").unwrap();
+    let out = code_search_over(home.path(), &["--engine", "stub"]);
+    assert_eq!(out["partial"], false, "{out}");
+}

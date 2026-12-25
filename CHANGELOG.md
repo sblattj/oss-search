@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.5.1] - 2026-12-24
+
+An answer names a source as failed only when it failed, and names every one that did (#14).
+
+### Fixed
+
+- oss_search_code: grep.app finding nothing no longer counts as a failed source. Any other answer without results still does, now also an empty one.
+- oss_search_code: having no local index is no longer listed as an error or named as a failed source.
+- oss_search_code: an index that exists but cannot be read is now named in the answer, with the reason. It used to be only a line on stderr. `--engine stub` and `--engine live` do not use the index and do not mention it.
+- oss_search_code: when Sourcegraph says part of it did not answer, the answer is marked incomplete.
+- oss_fetch_docs: a repository without a README is a complete answer. When ecosyste.ms lists none, GitHub is asked for it first, so one it missed is found.
+- oss_repo_profile: when deps.dev or the package lookup fails, the answer says so instead of claiming to be complete.
+
+### Added
+
+- Library API: `oss_live::hotset::BrokenIndexEngine`.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

@@ -170,7 +170,18 @@ impl GithubContentClient {
         let params: Vec<(&str, String)> = ref_
             .map(|r| vec![("ref", r.to_string())])
             .unwrap_or_default();
-        let url = build_url(&self.base, &api_path, &params)?;
+        self.contents(path, build_url(&self.base, &api_path, &params)?).await
+    }
+
+    /// Read the README GitHub shows for a repo, whatever its file name.
+    /// `Ok(None)` = it has none.
+    pub async fn readme(&self, owner: &str, repo: &str) -> Result<Option<GhFileContent>> {
+        let api_path = format!("/repos/{owner}/{repo}/readme");
+        self.contents("README", build_url(&self.base, &api_path, &[])?).await
+    }
+
+    /// One contents answer; `path` is used when the answer names none.
+    async fn contents(&self, path: &str, url: String) -> Result<Option<GhFileContent>> {
         if let Some(e) = self.skipped("contents") {
             return Err(e);
         }
