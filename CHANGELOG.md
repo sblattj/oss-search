@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.5.3] - 2026-12-24
+
+A very long argument cannot push an answer over the size limit (#17).
+
+### Fixed
+
+- Every tool: a very long argument that is quoted back in a warning, a source's status or an error is shortened, so the answer stays under 25,000 bytes. A 30,000 character `language` in oss_search_repos used to give an answer of over 30,000 bytes.
+- Every tool: when an error would still be too long, `input_echo` is left out. The message and the correction stay.
+
+### Added
+
+- Library API: `oss_core::shorten`.
+
 ## [0.5.2] - 2026-12-24
 
 Every row left out of an answer for size can be reached with `next_cursor` (#12).
