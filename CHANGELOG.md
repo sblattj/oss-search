@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.5.2] - 2026-12-24
+
+Every row left out of an answer for size can be reached with `next_cursor` (#12).
+
+### Fixed
+
+- oss_search_code: rows dropped by the 25,000 byte limit come on the next page. They used to be skipped, or `has_more` was true without a cursor.
+- oss_search_code: following the cursors shows every row once and ends. Sources without pages used to repeat their rows on each page, and a search with more Sourcegraph matches than it gives never ended.
+- oss_search_code: `mode=repos` lists a repository once over all pages. Its counts cover the matches read up to that page.
+- oss_search_code: the answer says when there are more matches than paging can reach: GitHub gives 1,000 per search, which several probes now share, and Sourcegraph 100.
+- oss_search_code: the best matches come first in `mode=snippets`, also from the local index, whose best repositories now come first too.
+- oss_search_code: when one probe or source fails, the others still page to their end, and every page names what is missing. GitHub running out of time and giving part of its matches is told too.
+- oss_fetch_file, oss_fetch_docs: an answer cut at the size limit no longer says `has_more` without a way to get more. It has `truncated` and a note on asking for less.
+- oss_repo_tree: folders are labelled `tree` and submodules `commit`. Everything used to be `blob`, or had no type when it came from the local index.
+- oss_repo_tree: when GitHub cuts the list of a very large repository, the answer says that the missing entries cannot be listed here, instead of suggesting `path_prefix`.
+- Every tool: a single row over the size limit is named in `note` and passed.
+- Every live tool: a long network error is shortened in `backend_status`, so it cannot push an answer over the size limit.
+
+### Added
+
+- oss_repo_tree: `cursor` (CLI: `repo-tree --cursor`). Pass `next_cursor` back to list every entry.
+
+### Changed
+
+- oss_search_code: the next page is cut from the answers already fetched, kept in memory for 10 minutes, so it no longer asks every source again. The note says "at least" while later pages can add to `total`.
+- oss_search_repos, oss_search_code, oss_repo_tree: `limit` 0 is refused, since such a page never moves on.
+- Library API: `EngineOutput::paged` is replaced by `EngineOutput::window`; `EngineOutput` and `Envelope` have `total_grows`; `RepoTreeParams` has a `cursor` field.
+
 ## [0.5.1] - 2026-12-24
 
 An answer names a source as failed only when it failed, and names every one that did (#14).

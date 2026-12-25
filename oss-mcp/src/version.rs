@@ -6,7 +6,7 @@
 //! stale constant or changelog.
 
 /// Version of the `oss-mcp` binary, reported in MCP `serverInfo`.
-pub const VERSION: &str = "0.5.1";
+pub const VERSION: &str = "0.5.2";
 
 #[cfg(test)]
 mod tests {

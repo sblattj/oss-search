@@ -183,7 +183,7 @@ fn finish(
     let shown = results.len() as u64;
     let note = if has_more {
         Some(format!(
-            "showing {shown} of {} — pass the next_cursor value back as cursor to page",
+            "showing {shown} of {}; pass the next_cursor value back as cursor to page",
             total_text(total, total_grows)
         ))
     } else {

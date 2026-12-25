@@ -75,7 +75,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "oss_repo_tree",
-            description: "Whole-repo file list in ONE call, path-filtered. ALWAYS call this before fetching any file whose path you are guessing — a 404 from a guessed path proves nothing. Each entry has a type: blob (file), tree (folder) or commit (submodule). total counts every matching entry; up to `limit` come per call, and next_cursor passed back as cursor gives the next ones until has_more is false.",
+            description: "Whole-repo file list in ONE call, path-filtered. ALWAYS call this before fetching any file whose path you are guessing: a 404 from a guessed path proves nothing. Each entry has a type: blob (file), tree (folder) or commit (submodule). total counts every matching entry; up to `limit` come per call, and next_cursor passed back as cursor gives the next ones until has_more is false.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
