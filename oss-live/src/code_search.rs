@@ -10,6 +10,12 @@
 //! mode=repos, the repositories) of the groups before it. GitHub serves 1,000
 //! matches of one search; several probes share those ten pages.
 //!
+//! Within a group the best matches of every probe and source come first.
+//!
+//! A probe or source that fails is left out of the rest of the walk, and the
+//! cursor names it (`without:g2@1`): the other rows keep their places, and
+//! every later page still says what is missing.
+//!
 //! Requests: the answers are remembered for the next page, so a call makes at
 //! most one request per probe and source. Without that memory (a new process)
 //! a later group needs the GitHub pages before it to know which rows were
@@ -21,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oss_core::{BackendState, BackendStatus, EngineOutput, ToolError};
-use oss_core::{cursor_offset, malformed_cursor};
+use oss_core::malformed_cursor;
 use oss_core::{CodeSearchMode, SearchCodeParams};
 use oss_facade::{BackendClient, BackendResponse, Filters, Status};
 use oss_query::{Backend as PlannedBackend, Query, QueryError};
@@ -52,63 +58,133 @@ fn pages_overlap(params: &SearchCodeParams) -> bool {
     params.mode == CodeSearchMode::Repos || params.probes.len() > 1
 }
 
+/// One question to a source: (source, probe, GitHub page). The other sources
+/// have one page.
+type Ask = (Source, usize, u64);
+
+/// In the order in which equally good matches are listed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Github,
+    GrepApp,
+    Sourcegraph,
+}
+
+impl Source {
+    const ALL: [Source; 3] = [Source::Github, Source::GrepApp, Source::Sourcegraph];
+
+    fn name(self) -> &'static str {
+        match self {
+            Source::Github => "github",
+            Source::GrepApp => "grep.app",
+            Source::Sourcegraph => "sourcegraph",
+        }
+    }
+
+    fn letter(self) -> char {
+        match self {
+            Source::Github => 'g',
+            Source::GrepApp => 'a',
+            Source::Sourcegraph => 's',
+        }
+    }
+}
+
+/// What this walk goes on without: the first group whose answer failed.
+type Missing = BTreeMap<(Source, usize), u64>;
+
 /// `off:N` in the first group, `off:N:group:G:after:R` in a later one, where R
-/// is the number of rows in the groups before it.
+/// is the number of rows in the groups before it. `:without:g2@1,a1@1` follows
+/// when GitHub failed for probe 2, and grep.app for probe 1, in group 1.
 pub(crate) struct Cursor {
     row: u64,
     pub group: u64,
     rows_before: u64,
+    missing: Missing,
 }
 
 impl Cursor {
     pub fn parse(params: &SearchCodeParams) -> Result<Self, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
-        let text = params.cursor.as_deref().unwrap_or_default();
-        let Some((plain, later)) = text.split_once(":group:") else {
-            return Ok(Cursor { row: cursor_offset(&params.cursor, &input)?, group: 1, rows_before: 0 });
+        let Some(text) = params.cursor.as_deref() else {
+            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new() });
         };
-        later
-            .split_once(":after:")
-            .and_then(|(group, before)| Some((group.parse().ok()?, before.parse().ok()?)))
-            .filter(|(group, _)| (2..=groups(params)).contains(group))
-            .map(|(group, rows_before)| {
-                let row = cursor_offset(&Some(plain.to_string()), &input)?;
-                Ok(Cursor { row, group, rows_before })
-            })
-            .unwrap_or_else(|| Err(malformed_cursor(text, &input)))
+        Self::read(text, params).ok_or_else(|| malformed_cursor(text, &input))
     }
 
-    fn at(row: u64, group: u64, rows_before: u64) -> String {
-        if group == 1 {
-            format!("off:{row}")
-        } else {
-            format!("off:{row}:group:{group}:after:{rows_before}")
+    fn read(text: &str, params: &SearchCodeParams) -> Option<Self> {
+        let (place, without) = match text.split_once(":without:") {
+            Some((place, without)) => (place, Some(without)),
+            None => (text, None),
+        };
+        let (row, group, rows_before) = match place.split_once(":group:") {
+            None => (place, 1, 0),
+            Some((row, later)) => {
+                let (group, before) = later.split_once(":after:")?;
+                let group = digits(group).filter(|g| (2..=groups(params)).contains(g))?;
+                (row, group, digits(before)?)
+            }
+        };
+        let row = digits(row.strip_prefix("off:")?)?;
+        let mut missing = Missing::new();
+        for item in without.into_iter().flat_map(|w| w.split(',')) {
+            let source = Source::ALL.into_iter().find(|s| item.starts_with(s.letter()))?;
+            let (probe, since) = item[1..].split_once('@')?;
+            let probe = digits(probe).filter(|p| (1..=params.probes.len() as u64).contains(p))?;
+            let last = if source == Source::Github { group } else { 1 };
+            let since = digits(since).filter(|g| (1..=last).contains(g))?;
+            missing.insert((source, probe as usize - 1), since);
         }
+        Some(Cursor { row, group, rows_before, missing })
     }
+
+    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing) -> String {
+        let mut text = format!("off:{row}");
+        if group > 1 {
+            text += &format!(":group:{group}:after:{rows_before}");
+        }
+        for (i, ((source, probe), since)) in missing.iter().enumerate() {
+            text += if i == 0 { ":without:" } else { "," };
+            text += &format!("{}{}@{since}", source.letter(), probe + 1);
+        }
+        text
+    }
+}
+
+fn digits(text: &str) -> Option<u64> {
+    text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse().ok())?
 }
 
 /// All rows of one group, in a fixed order.
 pub(crate) struct Group {
     pub rows: Vec<Value>,
     /// There is another group after this one.
-    pub more: bool,
-    pub partial: bool,
+    more: bool,
+    /// An answer this page is built on failed: it has no rows, and the same
+    /// cursor asks again.
+    refused: bool,
+    missing: Missing,
+    partial: bool,
     pub statuses: Vec<BackendStatus>,
 }
 
 impl Group {
-    pub fn page(self, cursor: &Cursor, limit: u64) -> EngineOutput {
+    pub fn page(mut self, cursor: &Cursor, limit: u64) -> EngineOutput {
+        if self.refused {
+            self.rows.clear();
+        }
         let page = EngineOutput::window(&self.rows, cursor.row, limit, Value::clone);
         let end = cursor.row.min(page.total) + page.results.len() as u64;
-        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before);
+        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing);
         let total = cursor.rows_before.saturating_add(page.total);
         let next_cursor = if page.has_more {
             Some(end_cursor.clone())
         } else {
-            self.more.then(|| Cursor::at(0, cursor.group + 1, total))
+            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing))
         };
         EngineOutput {
             total,
+            total_grows: self.more,
             has_more: next_cursor.is_some(),
             partial: self.partial,
             next_cursor,
@@ -119,15 +195,12 @@ impl Group {
     }
 }
 
-type Answers = Arc<Vec<BackendResponse>>;
-
 /// What the sources said to one search, so its next page is cut from the same
-/// rows without asking again.
-#[derive(Default, Clone)]
-struct Answered {
-    github: BTreeMap<u64, Answers>,
-    /// grep.app and, when planned, Sourcegraph.
-    others: Option<(Answers, Option<Answers>)>,
+/// rows without asking again. A failed answer is kept for its reason only.
+type Answered = BTreeMap<Ask, Arc<BackendResponse>>;
+
+fn failed(resp: &BackendResponse) -> bool {
+    resp.status != Status::Ok && resp.hits.is_empty()
 }
 
 /// The last few searches, newest at the back.
@@ -216,72 +289,63 @@ pub(crate) async fn group(
         .and_then(|_| inner.code_answers.lock().ok()?.take(&search))
         .unwrap_or_default();
     let first = if pages_overlap(params) { 1 } else { cursor.group };
-    let missing: Vec<u64> =
-        (first..=cursor.group).filter(|page| !answered.github.contains_key(page)).collect();
-    let known_others = answered.others.clone();
-    let (fetched, (grep_resps, sg_resps)) = tokio::join!(
-        async {
-            let mut fetched = Vec::new();
-            for page in missing {
-                let filters =
-                    Filters { offset: Some(((page - 1) * GROUP_SIZE) as u32), ..filters.clone() };
-                let resps = run_all_probes(&inner.github, &probe_queries, &filters).await;
-                let failed = !all_ok(&resps);
-                fetched.push((page, Arc::new(resps)));
-                if failed {
-                    break;
-                }
-            }
-            fetched
-        },
-        async {
-            if let Some(known) = known_others {
-                return known;
-            }
-            let (grep, sg) = tokio::join!(
-                run_all_probes(&inner.grep_app, &probe_queries, &filters),
-                async {
-                    if sourcegraph_planned {
-                        Some(run_all_probes(&inner.sourcegraph, &probe_queries, &filters).await)
-                    } else {
-                        None
-                    }
-                },
-            );
-            (Arc::new(grep), sg.map(Arc::new))
-        },
+    let probes = 0..probe_queries.len();
+    let mut missing = cursor.missing.clone();
+    let is_missing = |missing: &Missing, (source, probe, page): Ask| {
+        missing.get(&(source, probe)).is_some_and(|since| page >= *since)
+    };
+    let to_ask = |source: Source, pages: std::ops::RangeInclusive<u64>| -> Vec<Ask> {
+        pages
+            .flat_map(|page| probes.clone().map(move |probe| (source, probe, page)))
+            .filter(|ask| !is_missing(&cursor.missing, *ask))
+            .filter(|ask| answered.get(ask).is_none_or(|resp| failed(resp)))
+            .collect()
+    };
+    let sourcegraph =
+        if sourcegraph_planned { to_ask(Source::Sourcegraph, 1..=1) } else { Vec::new() };
+    let (github, grep, sourcegraph) = tokio::join!(
+        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters),
+        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters),
+        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters),
     );
-    // GitHub refused a page a later group needs: show nothing of it and do not
-    // remember it, so the same cursor asks again and no row is passed over.
-    let mut github_resps = answered.github.get(&cursor.group).cloned().unwrap_or_default();
-    let mut refused = false;
-    for (page, resps) in fetched {
-        refused = cursor.group > 1 && !all_ok(&resps);
-        if !refused {
-            answered.github.insert(page, resps.clone());
-        }
-        github_resps = resps;
-    }
-    answered.others = Some((grep_resps.clone(), sg_resps.clone()));
 
-    // 4. Merge with per-backend attribution (dedup on repo+path). A later
+    // 4. A failed answer. On the first page of its group nothing was shown
+    //    without it yet: go on without that probe. Anywhere else the rows
+    //    would shift, so show none and let the same cursor ask again; the same
+    //    when a later group has nothing else to show.
+    let mut failures: BTreeMap<Ask, Arc<BackendResponse>> = BTreeMap::new();
+    for (ask, resp) in github.into_iter().chain(grep).chain(sourcegraph) {
+        let resp = Arc::new(resp);
+        if failed(&resp) {
+            failures.insert(ask, resp);
+        } else {
+            answered.insert(ask, resp);
+        }
+    }
+    let has_rows = probes.clone().any(|probe| {
+        answered.get(&(Source::Github, probe, cursor.group)).is_some_and(|r| !failed(r) && !r.hits.is_empty())
+    });
+    let refused = failures.keys().any(|(_, _, page)| cursor.row > 0 || *page < cursor.group)
+        || (!failures.is_empty() && cursor.group > 1 && !has_rows);
+    if !refused {
+        for ((source, probe, page), resp) in &failures {
+            missing.insert((*source, *probe), *page);
+            answered.insert((*source, *probe, *page), resp.clone());
+        }
+    }
+
+    // 5. Merge with per-backend attribution (dedup on repo+path). A later
     //    group is GitHub's page without the files of the groups before it.
-    let mut merged: BTreeMap<(String, String), MergedHit> = BTreeMap::new();
-    let mut before: BTreeMap<(String, String), MergedHit> = BTreeMap::new();
-    let others = if cursor.group == 1 { &mut merged } else { &mut before };
-    for (backend, resps) in [("grep.app", Some(&grep_resps)), ("sourcegraph", sg_resps.as_ref())] {
-        for (probe_idx, resp) in resps.into_iter().flat_map(|r| r.iter()).enumerate() {
-            absorb(others, backend, probe_idx, &params.probes, resp);
+    let mut merged = Merged::new();
+    let mut before = Merged::new();
+    for ((source, probe, page), resp) in &answered {
+        if is_missing(&missing, (*source, *probe, *page)) || *page > cursor.group {
+            continue;
         }
+        let into = if *page == cursor.group { &mut merged } else { &mut before };
+        absorb(into, *source, *probe, &params.probes, resp);
     }
-    for resps in answered.github.range(..cursor.group).map(|(_, resps)| resps) {
-        for (probe_idx, resp) in resps.iter().enumerate() {
-            absorb(&mut before, "github", probe_idx, &params.probes, resp);
-        }
-    }
-    for (probe_idx, resp) in github_resps.iter().enumerate() {
-        absorb(&mut merged, "github", probe_idx, &params.probes, resp);
-    }
+    let matched = !merged.is_empty();
     match params.mode {
         CodeSearchMode::Snippets => merged.retain(|key, _| !before.contains_key(key)),
         CodeSearchMode::Repos => {
@@ -289,62 +353,96 @@ pub(crate) async fn group(
             merged.retain(|(repo, _), _| !shown.contains(repo));
         }
     }
-    if refused {
-        merged.clear();
-    }
-    if let Ok(mut recent) = inner.code_answers.lock() {
-        recent.put(search, answered);
-    }
+    let all_shown_before = matched && merged.is_empty();
 
-    // 5. Truthful statuses for the backends consulted. The plan may also name
+    // 6. Truthful statuses for the backends consulted. The plan may also name
     //    the local index: having none is normal for this engine, not a failure,
     //    so it is not listed (see `hotset::BrokenIndexEngine` for a broken one).
-    let mut statuses = vec![
-        status::aggregate("github", github_resps.iter().collect::<Vec<_>>().as_slice()),
-        status::aggregate("grep.app", grep_resps.iter().collect::<Vec<_>>().as_slice()),
-    ];
-    if let Some(sg_resps) = &sg_resps {
-        statuses.push(status::aggregate(
-            "sourcegraph",
-            sg_resps.iter().collect::<Vec<_>>().as_slice(),
-        ));
-    }
+    let answers = |source: Source| -> Vec<Arc<BackendResponse>> {
+        let page = if source == Source::Github { cursor.group } else { 1 };
+        let one = |probe: usize| {
+            if let Some((_, resp)) = failures.iter().find(|((s, p, _), _)| (*s, *p) == (source, probe)) {
+                return resp.clone();
+            }
+            let page = missing.get(&(source, probe)).copied().unwrap_or(page);
+            answered.get(&(source, probe, page)).cloned().unwrap_or_else(|| {
+                let reason = "failed on an earlier page of this walk";
+                Arc::new(BackendResponse::unavailable(reason, Duration::ZERO))
+            })
+        };
+        probes.clone().map(one).collect()
+    };
     // GitHub's own count, as far as it serves it.
-    let github_total = github_resps.iter().filter_map(|r| r.total).max().unwrap_or(0);
-    for status in statuses.iter_mut().filter(|s| s.status == BackendState::Ok) {
-        status.detail = match status.backend.as_str() {
-            "github" if !inner.github_token.is_configured() => Some(
-                "GITHUB_TOKEN not set: GitHub code search requires auth and will answer 401".to_string(),
-            ),
-            "github" => github_left_out(params, github_total),
-            "sourcegraph" if sg_resps.iter().any(|r| r.iter().any(|r| r.has_more)) => Some(format!(
+    let github_total = answers(Source::Github).iter().filter_map(|r| r.total).max().unwrap_or(0);
+    let more = !refused
+        && cursor.group < groups(params)
+        && github_total > cursor.group * GROUP_SIZE;
+    let mut statuses = Vec::new();
+    for source in Source::ALL {
+        if source == Source::Sourcegraph && !sourcegraph_planned {
+            continue;
+        }
+        let resps = answers(source);
+        let mut status =
+            status::aggregate(source.name(), &resps.iter().map(|r| &**r).collect::<Vec<_>>());
+        let mut say = Vec::new();
+        match source {
+            Source::Github => {
+                if status.status == BackendState::Ok && !inner.github_token.is_configured() {
+                    say.push(
+                        "GITHUB_TOKEN not set: GitHub code search requires auth and will answer 401".to_string(),
+                    );
+                }
+                if resps.iter().any(|r| r.partial) {
+                    if status.status == BackendState::Ok {
+                        status.status = BackendState::Degraded;
+                    }
+                    say.push("GitHub ran out of time and gave only part of its matches".to_string());
+                }
+                say.extend(github_left_out(params, github_total));
+                if all_shown_before && more {
+                    say.push("every match of this page is in a row already shown; later pages can still bring new ones".to_string());
+                }
+            }
+            Source::Sourcegraph if resps.iter().any(|r| r.has_more) => say.push(format!(
                 "stopped at its limit of {GROUP_SIZE} matches and has no pages; narrow with repo_filter, path or language to see others"
             )),
-            _ => None,
-        };
+            _ => {}
+        }
+        if refused && failures.keys().any(|(s, _, _)| *s == source) {
+            say.push("no rows shown: pass the same cursor again".to_string());
+        }
+        let without: Vec<&str> = missing
+            .keys()
+            .filter(|(s, _)| *s == source)
+            .filter_map(|(_, probe)| params.probes.get(*probe).map(String::as_str))
+            .collect();
+        if !without.is_empty() {
+            say.push(format!(
+                "left out of the rest of this walk: {}; search again without a cursor to ask again",
+                without.join(", ")
+            ));
+        }
+        let detail: Vec<String> = status.detail.take().into_iter().chain(say).collect();
+        status.detail = (!detail.is_empty()).then(|| detail.join("; "));
+        statuses.push(status);
     }
     let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
+    if let Ok(mut recent) = inner.code_answers.lock() {
+        recent.put(search, answered);
+    }
 
-    // 6. Shape rows by mode.
+    // 7. Shape rows by mode, the best matches first.
+    let mut hits: Vec<MergedHit> = merged.into_values().collect();
+    hits.sort_by_key(|hit| hit.place);
     let rows: Vec<Value> = match params.mode {
-        CodeSearchMode::Repos => repo_rows(&merged, params.probes.len()),
-        CodeSearchMode::Snippets => snippet_rows(&merged),
+        CodeSearchMode::Repos => repo_rows(&hits, params.probes.len()),
+        CodeSearchMode::Snippets => snippet_rows(&hits),
     };
     inner.record("oss_search_code", statuses.clone());
-    Ok(Group {
-        rows,
-        more: !refused
-            && cursor.group < groups(params)
-            && github_total > cursor.group * GROUP_SIZE,
-        partial,
-        statuses,
-    })
-}
-
-fn all_ok(resps: &[BackendResponse]) -> bool {
-    resps.iter().all(|r| r.status == Status::Ok)
+    Ok(Group { rows, more, refused, missing, partial, statuses })
 }
 
 /// What paging will not reach of GitHub's matches, and how to get at it.
@@ -359,7 +457,12 @@ fn github_left_out(params: &SearchCodeParams, total: u64) -> Option<String> {
     })
 }
 
+/// By repository and path.
+type Merged = BTreeMap<(String, String), MergedHit>;
+
 struct MergedHit {
+    /// Its best place in an answer, then source and probe: the row order.
+    place: (usize, Source, usize),
     repo: String,
     path: String,
     url: Option<String>,
@@ -369,25 +472,33 @@ struct MergedHit {
     probes: BTreeSet<String>,
 }
 
-async fn run_all_probes<C: BackendClient>(
+/// Asks one after the other. After a failed page the pages behind it are of no
+/// use, so they are not asked for.
+async fn ask_all<C: BackendClient>(
     client: &C,
+    asks: Vec<Ask>,
     probes: &[(String, Query)],
     filters: &Filters,
-) -> Vec<BackendResponse> {
-    let mut out = Vec::with_capacity(probes.len());
-    for (pattern, _) in probes {
-        let resp = match client.search_code(pattern, filters).await {
+) -> Vec<(Ask, BackendResponse)> {
+    let mut out: Vec<(Ask, BackendResponse)> = Vec::with_capacity(asks.len());
+    for ask in asks {
+        let (_, probe, page) = ask;
+        if out.iter().any(|((_, _, before), resp)| *before < page && failed(resp)) {
+            break;
+        }
+        let filters = Filters { offset: Some(((page - 1) * GROUP_SIZE) as u32), ..filters.clone() };
+        let resp = match client.search_code(&probes[probe].0, &filters).await {
             Ok(resp) => resp,
-            Err(e) => BackendResponse::unavailable(e.to_string(), std::time::Duration::ZERO),
+            Err(e) => BackendResponse::unavailable(e.to_string(), Duration::ZERO),
         };
-        out.push(resp);
+        out.push((ask, resp));
     }
     out
 }
 
 fn absorb(
-    merged: &mut BTreeMap<(String, String), MergedHit>,
-    backend: &'static str,
+    merged: &mut Merged,
+    source: Source,
     probe_idx: usize,
     probes: &[String],
     resp: &BackendResponse,
@@ -396,7 +507,9 @@ fn absorb(
         .get(probe_idx)
         .cloned()
         .unwrap_or_else(|| probe_idx.to_string());
-    for hit in &resp.hits {
+    let backend = source.name();
+    for (rank, hit) in resp.hits.iter().enumerate() {
+        let place = (rank, source, probe_idx);
         let repo = hit.repo.clone().unwrap_or_default();
         let path = hit.path.clone().unwrap_or_default();
         if repo.is_empty() && path.is_empty() {
@@ -404,6 +517,7 @@ fn absorb(
         }
         let key = (repo, path);
         if let Some(existing) = merged.get_mut(&key) {
+            existing.place = existing.place.min(place);
             existing.backends.insert(backend);
             existing.probes.insert(probe.clone());
             if existing.url.is_none() {
@@ -424,6 +538,7 @@ fn absorb(
             merged.insert(
                 (repo.clone(), path.clone()),
                 MergedHit {
+                    place,
                     repo,
                     path,
                     url: hit.url.clone(),
@@ -437,9 +552,9 @@ fn absorb(
     }
 }
 
-fn repo_rows(merged: &BTreeMap<(String, String), MergedHit>, total_probes: usize) -> Vec<Value> {
+fn repo_rows(merged: &[MergedHit], total_probes: usize) -> Vec<Value> {
     let mut per_repo: BTreeMap<String, Vec<&MergedHit>> = BTreeMap::new();
-    for hit in merged.values() {
+    for hit in merged {
         per_repo.entry(hit.repo.clone()).or_default().push(hit);
     }
     let mut rows: Vec<(usize, usize, String, Value)> = per_repo
@@ -485,9 +600,9 @@ fn repo_rows(merged: &BTreeMap<(String, String), MergedHit>, total_probes: usize
     rows.into_iter().map(|(_, _, _, row)| row).collect()
 }
 
-fn snippet_rows(merged: &BTreeMap<(String, String), MergedHit>) -> Vec<Value> {
+fn snippet_rows(merged: &[MergedHit]) -> Vec<Value> {
     merged
-        .values()
+        .iter()
         .map(|hit| {
             json!({
                 "repo": hit.repo,

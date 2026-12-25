@@ -647,7 +647,7 @@ impl SearchEngine for StubEngine {
             let pattern = glob.trim_start_matches('*');
             paths.retain(|p| p.split('/').next_back().map(|n| n.ends_with(pattern)).unwrap_or(false));
         }
-        Ok(EngineOutput::window(&paths, offset, params.limit, |p| json!({ "path": p })))
+        Ok(EngineOutput::window(&paths, offset, params.limit, |p| json!({ "path": p, "type": "blob" })))
     }
 
     fn fetch_file(&self, params: &FetchFileParams) -> Result<EngineOutput, ToolError> {

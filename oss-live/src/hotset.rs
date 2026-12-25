@@ -190,6 +190,8 @@ impl HotsetEngine {
 }
 
 struct FileHit {
+    /// Its best place in the index's own ranking, then the probe: the row order.
+    place: (usize, usize),
     repo: String,
     path: String,
     matches: Vec<LineMatch>,
@@ -221,11 +223,11 @@ fn readme_digest(content: &str) -> String {
 }
 
 fn repo_rollup_rows(
-    merged: &BTreeMap<(String, String), FileHit>,
+    merged: &[FileHit],
     total_probes: usize,
 ) -> Vec<Value> {
     let mut per_repo: BTreeMap<String, Vec<&FileHit>> = BTreeMap::new();
-    for hit in merged.values() {
+    for hit in merged {
         per_repo.entry(hit.repo.clone()).or_default().push(hit);
     }
     per_repo
@@ -260,8 +262,29 @@ fn repo_rollup_rows(
         .collect()
 }
 
+fn snippet_rows(hits: &[FileHit]) -> Vec<Value> {
+    hits.iter()
+        .filter_map(|hit| {
+            let first = hit.matches.first()?;
+            Some(json!({
+                "repo": hit.repo,
+                "path": hit.path,
+                "locator": hit.path,
+                "start_line": 0,
+                "end_line": 0,
+                "match_line": first.line_no,
+                "probe": hit.probes.iter().next().cloned().unwrap_or_default(),
+                "lines": [],
+                "backends": [LOCAL_INDEX_BACKEND],
+                "url": format!("https://github.com/{}/blob/main/{}", hit.repo, hit.path),
+            }))
+        })
+        .collect()
+}
+
 impl HotsetEngine {
-    /// Every matching row, in the same order on every call.
+    /// Every matching row, in the same order on every call. Snippet rows still
+    /// lack their text: `fill_snippets` reads the files of the rows shown.
     fn code_rows(&self, params: &SearchCodeParams) -> Result<(Vec<Value>, BackendStatus), ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
 
@@ -309,7 +332,7 @@ impl HotsetEngine {
         // character classes).
         let mut left_out = false;
         let mut merged: BTreeMap<(String, String), FileHit> = BTreeMap::new();
-        for (pattern, is_regex) in &probes {
+        for (probe, (pattern, is_regex)) in probes.iter().enumerate() {
             let outcome = if *is_regex {
                 self.index.search_regex(pattern, &filters, MAX_PROBE_RESULTS)
             } else {
@@ -319,15 +342,18 @@ impl HotsetEngine {
                 message: format!("local index search failed: {e}"),
             })?;
             left_out |= outcome.truncated;
-            for r in outcome.results {
+            for (rank, r) in outcome.results.into_iter().enumerate() {
+                let place = (rank, probe);
                 let entry = merged
                     .entry((r.repo.clone(), r.path.clone()))
                     .or_insert_with(|| FileHit {
+                        place,
                         repo: r.repo.clone(),
                         path: r.path.clone(),
                         matches: Vec::new(),
                         probes: BTreeSet::new(),
                     });
+                entry.place = entry.place.min(place);
                 entry.probes.insert(pattern.clone());
                 if entry.matches.is_empty() {
                     entry.matches = r.matches.clone();
@@ -335,27 +361,21 @@ impl HotsetEngine {
             }
         }
 
-        let mut all_rows: Vec<Value> = match params.mode {
+        let mut hits: Vec<FileHit> = merged.into_values().collect();
+        hits.sort_by_key(|hit| hit.place);
+        let all_rows: Vec<Value> = match params.mode {
             CodeSearchMode::Repos => {
-                let mut rows = repo_rollup_rows(&merged, params.probes.len());
-                rows.sort_by(|a, b| {
-                    let breadth_a = a["probe_breadth"].as_u64().unwrap_or(0);
-                    let breadth_b = b["probe_breadth"].as_u64().unwrap_or(0);
-                    breadth_b.cmp(&breadth_a).then_with(|| {
-                        let files_a = a["hit_files"].as_u64().unwrap_or(0);
-                        let files_b = b["hit_files"].as_u64().unwrap_or(0);
-                        files_b.cmp(&files_a)
-                    })
-                });
+                let mut rows = repo_rollup_rows(&hits, params.probes.len());
+                let rank = |row: &Value| {
+                    let count = |key: &str| row[key].as_u64().unwrap_or(0);
+                    (count("probe_breadth"), count("hit_files"))
+                };
+                // Stable, so equals stay in the order of their names.
+                rows.sort_by_key(|row| std::cmp::Reverse(rank(row)));
                 rows
             }
-            CodeSearchMode::Snippets => self.snippet_rows(&merged),
+            CodeSearchMode::Snippets => snippet_rows(&hits),
         };
-        if matches!(params.mode, CodeSearchMode::Repos) {
-            all_rows.sort_by(|a, b| {
-                a["repo"].as_str().unwrap_or("").cmp(b["repo"].as_str().unwrap_or(""))
-            });
-        }
 
         let mut status = self.status_ok();
         if left_out {
@@ -366,44 +386,24 @@ impl HotsetEngine {
         Ok((all_rows, status))
     }
 
-    fn snippet_rows(&self, merged: &BTreeMap<(String, String), FileHit>) -> Vec<Value> {
-        let mut rows = Vec::new();
-        for hit in merged.values() {
-            let Some(first) = hit.matches.first() else {
+    /// Reads the matching lines into the local rows of a page.
+    fn fill_snippets(&self, page: &mut [Value]) {
+        for row in page {
+            let (Some(repo), Some(path), Some(line)) =
+                (row["repo"].as_str(), row["path"].as_str(), row["match_line"].as_u64())
+            else {
                 continue;
             };
-            let (lines, locator, start_line, end_line) =
-                match self.find_doc(&hit.repo, &hit.path) {
-                    Some(meta) => match self.read_doc(meta) {
-                        Ok(content) => {
-                            let file_lines: Vec<String> =
-                                content.lines().map(|l| l.to_string()).collect();
-                            let snip = format_snippet(
-                                &hit.path,
-                                &file_lines,
-                                first.line_no as u64,
-                                DEFAULT_CONTEXT_LINES,
-                            );
-                            (snip.lines, snip.locator, snip.start_line, snip.end_line)
-                        }
-                        Err(_) => (Vec::new(), hit.path.clone(), 0, 0),
-                    },
-                    None => (Vec::new(), hit.path.clone(), 0, 0),
-                };
-            rows.push(json!({
-                "repo": hit.repo,
-                "path": hit.path,
-                "locator": locator,
-                "start_line": start_line,
-                "end_line": end_line,
-                "match_line": first.line_no,
-                "probe": hit.probes.iter().next().cloned().unwrap_or_default(),
-                "lines": lines,
-                "backends": [LOCAL_INDEX_BACKEND],
-                "url": format!("https://github.com/{}/blob/main/{}", hit.repo, hit.path),
-            }));
+            let Some(Ok(content)) = self.find_doc(repo, path).map(|meta| self.read_doc(meta)) else {
+                continue;
+            };
+            let file_lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+            let snip = format_snippet(path, &file_lines, line, DEFAULT_CONTEXT_LINES);
+            row["lines"] = json!(snip.lines);
+            row["locator"] = json!(snip.locator);
+            row["start_line"] = json!(snip.start_line);
+            row["end_line"] = json!(snip.end_line);
         }
-        rows
     }
 }
 
@@ -416,10 +416,10 @@ impl SearchEngine for HotsetEngine {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
         let offset = cursor_offset(&params.cursor, &input)?;
         let (rows, status) = self.code_rows(params)?;
-        Ok(EngineOutput {
-            statuses: Some(vec![status]),
-            ..EngineOutput::window(&rows, offset, params.limit, Value::clone)
-        })
+        let mut out = EngineOutput::window(&rows, offset, params.limit, Value::clone);
+        self.fill_snippets(&mut out.results);
+        out.statuses = Some(vec![status]);
+        Ok(out)
     }
 
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
@@ -537,7 +537,7 @@ impl SearchEngine for HotsetEngine {
                     .is_some_and(|name| name.ends_with(pattern))
             });
         }
-        Ok(EngineOutput::window(&paths, offset, params.limit, |p| json!({ "path": p })))
+        Ok(EngineOutput::window(&paths, offset, params.limit, |p| json!({ "path": p, "type": "blob" })))
     }
 
     fn fetch_file(&self, params: &FetchFileParams) -> Result<EngineOutput, ToolError> {
@@ -839,7 +839,9 @@ impl SearchEngine for MergedEngine {
         }
         group.rows = merge_local_remote(local, group.rows, params.mode);
         group.statuses.insert(0, local_status);
-        Ok(group.page(&cursor, params.limit))
+        let mut out = group.page(&cursor, params.limit);
+        self.hotset.fill_snippets(&mut out.results);
+        Ok(out)
     }
 
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
@@ -994,7 +996,7 @@ mod tests {
         assert!(row["sample_evidence"]
             .as_str()
             .unwrap()
-            .contains("README.md:2"));
+            .contains("src/lib.rs:1"));
         let status = &out["backend_status"][0];
         assert_eq!(status["backend"], "local_index");
         assert_eq!(status["status"], "ok");

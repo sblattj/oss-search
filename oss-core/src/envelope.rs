@@ -43,6 +43,9 @@ pub struct Envelope<T> {
     pub results: Vec<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// Later pages can add to `total`; said in `note`.
+    #[serde(skip)]
+    pub total_grows: bool,
     pub has_more: bool,
     pub partial: bool,
     /// Which sources failed, in words. Present exactly when `partial` is true.
@@ -74,7 +77,8 @@ impl<T: Serialize + Clone> Envelope<T> {
             let probe = Envelope {
                 results: self.results[..k].to_vec(),
                 total: Some(total),
-                has_more: true,
+                total_grows: self.total_grows,
+                has_more: self.next_cursor.is_some(),
                 partial: self.partial,
                 incomplete: self.incomplete.clone(),
                 fewer_words: self.fewer_words.clone(),
@@ -86,13 +90,14 @@ impl<T: Serialize + Clone> Envelope<T> {
             };
             probe.serialized_len() <= cap
         };
+        let of = total_text(total, self.total_grows);
         let rest = if self.next_cursor.is_some() {
             "pass next_cursor back as cursor for the rest, or narrow the query"
         } else {
             "ask for less at a time (a narrower pattern or line_range) to see the rest"
         };
         let note_for = |k: usize| -> String {
-            format!("payload capped at {cap} bytes; showing {k} of {total} results. To go on, {rest}")
+            format!("payload capped at {cap} bytes; showing {k} of {of} results. To go on, {rest}")
         };
         let mut lo = 0usize;
         let mut hi = self.results.len();
@@ -106,7 +111,9 @@ impl<T: Serialize + Clone> Envelope<T> {
         }
         self.results.truncate(lo);
         self.truncated = true;
-        self.has_more = true;
+        // Without a cursor there is no next page to promise: `truncated` and the
+        // note say that rows are missing.
+        self.has_more = self.next_cursor.is_some();
         self.note = Some(note_for(lo));
         if self.serialized_len() > cap {
             self.warnings.clear();
@@ -116,6 +123,10 @@ impl<T: Serialize + Clone> Envelope<T> {
         }
         self
     }
+}
+
+pub(crate) fn total_text(total: u64, grows: bool) -> String {
+    if grows { format!("at least {total}") } else { total.to_string() }
 }
 
 #[cfg(test)]
@@ -130,6 +141,7 @@ mod tests {
         Envelope {
             results,
             total: Some(sizes.len() as u64),
+            total_grows: false,
             has_more: false,
             partial: false,
             incomplete: None,
@@ -170,7 +182,7 @@ mod tests {
                 assert_eq!(env.results.len(), sizes.len());
             } else {
                 assert!(env.truncated, "trial {trial}: truncated flag not set");
-                assert!(env.has_more, "trial {trial}: has_more not set");
+                assert!(!env.has_more, "trial {trial}: has_more without a cursor");
                 assert!(env.note.is_some(), "trial {trial}: note not set");
                 assert!(env.results.len() < sizes.len());
             }
@@ -181,7 +193,7 @@ mod tests {
     fn single_oversized_result_fits_with_zero_results() {
         let env = env_with_sizes(&[80_000]).enforce_byte_budget(25_000);
         assert!(env.results.is_empty());
-        assert!(env.truncated && env.has_more);
+        assert!(env.truncated && !env.has_more);
         assert!(env.serialized_len() <= 25_000);
     }
 

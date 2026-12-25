@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::engine::{EngineOutput, SearchEngine};
-use crate::envelope::{BackendState, BackendStatus, Envelope};
+use crate::envelope::{total_text, BackendState, BackendStatus, Envelope};
 use crate::error::ToolError;
 use crate::params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams,
@@ -102,7 +102,12 @@ fn cap_and_move_cursor(mut envelope: Envelope<Value>, end_cursor: Option<String>
     };
     let before = envelope.results.len();
     let first = envelope.results.first().map(row_name);
-    let after_page = envelope.next_cursor.replace(end_cursor.clone());
+    let after_page = envelope.next_cursor.take();
+    // Either cursor can end up in the answer: measure with the longer one.
+    envelope.next_cursor = after_page
+        .clone()
+        .filter(|after| after.len() > end_cursor.len())
+        .or_else(|| Some(end_cursor.clone()));
     let mut envelope = envelope.enforce_byte_budget(BYTE_CAP);
     let shown = envelope.results.len();
     let passed = shown.max(1).min(before);
@@ -150,6 +155,7 @@ fn finish(
     let EngineOutput {
         mut results,
         total,
+        total_grows,
         has_more,
         partial,
         next_cursor,
@@ -177,7 +183,8 @@ fn finish(
     let shown = results.len() as u64;
     let note = if has_more {
         Some(format!(
-            "showing {shown} of {total} — pass the next_cursor value back as cursor to page"
+            "showing {shown} of {} — pass the next_cursor value back as cursor to page",
+            total_text(total, total_grows)
         ))
     } else {
         None
@@ -187,6 +194,7 @@ fn finish(
     let envelope = Envelope {
         results,
         total: Some(total),
+        total_grows,
         has_more,
         partial,
         incomplete,
@@ -219,6 +227,7 @@ mod tests {
             let envelope = Envelope {
                 results: out.results,
                 total: Some(out.total),
+                total_grows: false,
                 has_more: out.has_more,
                 partial: false,
                 incomplete: None,

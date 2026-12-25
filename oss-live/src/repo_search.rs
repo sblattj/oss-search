@@ -410,6 +410,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     Ok(EngineOutput {
         results: page,
         total: total as u64,
+        total_grows: false,
         has_more,
         partial: found.partial,
         next_cursor: has_more.then(|| end_cursor.clone()),

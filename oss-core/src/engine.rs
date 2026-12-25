@@ -11,6 +11,8 @@ use crate::params::{
 pub struct EngineOutput {
     pub results: Vec<Value>,
     pub total: u64,
+    /// `total` counts what was read so far; later pages can add to it.
+    pub total_grows: bool,
     pub has_more: bool,
     pub partial: bool,
     pub next_cursor: Option<String>,
