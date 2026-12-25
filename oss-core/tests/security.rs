@@ -184,3 +184,41 @@ fn escaper_bounded_on_control_sequence_flood() {
     assert!(start.elapsed() < BOUND);
     assert!(out.chars().count() < 600);
 }
+
+/// The echo is what makes these errors long; what to do about them stays whole.
+#[test]
+fn long_echo_does_not_shorten_the_advice() {
+    let many = |word: &str| vec![word.to_string(); 9_000];
+    for (tool, args) in [
+        ("oss_search_code", json!({"probes": many("y")})),
+        ("oss_search_code", json!({"probs": many("y")})),
+        ("oss_guide", json!({"nope": many("y")})),
+        ("oss_search_repos", json!({"query": "a", "fields": many("nope")})),
+        ("oss_search_repos", json!({"querry": "\"\u{1f980}".repeat(15_000)})),
+        ("oss_search_repos", json!({"querry": many("\"\u{1f980}")})),
+    ] {
+        let err = call_tool(&StubEngine::new(), tool, Some(args)).unwrap_err();
+        let out = err.to_json();
+        assert!(out.to_string().len() <= oss_core::BYTE_CAP, "{tool}: too long");
+        assert_eq!(out["error"]["message"], json!(err.message()), "{tool}");
+        assert_eq!(out["error"]["correction"], err.correction(), "{tool}");
+    }
+}
+
+/// The caller's text sits in the message and the correction too, at the most
+/// bytes per character.
+#[test]
+fn long_names_in_an_error_stay_under_the_limit() {
+    for long in ["\"\u{1f980}".repeat(15_000), "\\".repeat(30_000), "\u{202e}".repeat(30_000)] {
+        for (tool, args) in [
+            ("oss_guide", json!({long.clone(): long})),
+            (long.as_str(), json!({})),
+            ("oss_repo_tree", json!({"repo": long})),
+            ("oss_repo_profile", json!({"repo": format!("acme/{long}")})),
+        ] {
+            let err = call_tool(&StubEngine::new(), tool, Some(args)).unwrap_err();
+            let size = err.to_json().to_string().len();
+            assert!(size <= oss_core::BYTE_CAP, "{size} bytes: {}", err.code());
+        }
+    }
+}
