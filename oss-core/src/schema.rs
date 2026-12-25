@@ -53,7 +53,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "snippets_per_repo": { "type": "integer", "default": 2, "maximum": 5 },
                     "limit": { "type": "integer", "default": 15, "minimum": 1, "maximum": 40 },
                     "exclude_known": { "type": "string", "description": "Local corpus dir; marks repos already owned." },
-                    "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same. Every row comes once. mode=snippets with one probe goes on to GitHub's limit of 1,000 matches; mode=repos and several probes page through the first 100 GitHub matches per probe plus what the other sources gave, and backend_status says when there was more." },
+                    "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same. Every row comes once. Paging reaches GitHub's first 1,000 matches for one probe, shared between several probes, plus what the other sources gave; backend_status says when there was more. A row counts the matches read up to its page." },
                     "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = aggregation rows only; detailed adds sample evidence and snippet lines." }
                 },
                 "required": ["probes"],

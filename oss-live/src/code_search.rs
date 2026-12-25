@@ -5,15 +5,16 @@
 //! Paging contract: rows come in groups, and a cursor names a group and a row
 //! in it, so following the cursors shows every row once. Group 1 is the first
 //! 100 GitHub matches per probe plus everything the other sources gave (they
-//! have no pages: asking again returns the same matches). Only a snippets
-//! search with one probe has more groups, one per further GitHub page of 100,
-//! up to GitHub's limit of 1,000. A repository is made of matches from all
-//! over, and several probes can meet in one file, so those searches would
-//! repeat rows from group to group: they stop at group 1 and say what was left.
+//! have no pages: asking again returns the same matches). Every further group
+//! is the next 100 GitHub matches per probe, without the files (or, with
+//! mode=repos, the repositories) of the groups before it. GitHub serves 1,000
+//! matches of one search; several probes share those ten pages.
 //!
-//! Requests: at most one per probe and source for every call. The answers are
-//! remembered for the next page, which then asks for nothing it already has
-//! and is cut from the same rows.
+//! Requests: the answers are remembered for the next page, so a call makes at
+//! most one request per probe and source. Without that memory (a new process)
+//! a later group needs the GitHub pages before it to know which rows were
+//! shown: ten requests at most, GitHub's limit for a minute. A snippets search
+//! with one probe does not need them, its pages have no file in common.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
@@ -41,9 +42,14 @@ pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<Engi
     Ok(group(inner, params, &cursor).await?.page(&cursor, params.limit))
 }
 
-/// Can this search go past the first group without repeating rows?
-fn goes_deeper(params: &SearchCodeParams) -> bool {
-    params.mode == CodeSearchMode::Snippets && params.probes.len() == 1
+/// Groups this search has at most: all its GitHub pages fit in one minute.
+fn groups(params: &SearchCodeParams) -> u64 {
+    (GITHUB_GROUPS / (params.probes.len() as u64).max(1)).max(1)
+}
+
+/// Can a later group repeat a row of the GitHub pages before it?
+fn pages_overlap(params: &SearchCodeParams) -> bool {
+    params.mode == CodeSearchMode::Repos || params.probes.len() > 1
 }
 
 /// `off:N` in the first group, `off:N:group:G:after:R` in a later one, where R
@@ -64,7 +70,7 @@ impl Cursor {
         later
             .split_once(":after:")
             .and_then(|(group, before)| Some((group.parse().ok()?, before.parse().ok()?)))
-            .filter(|(group, _)| goes_deeper(params) && (2..=GITHUB_GROUPS).contains(group))
+            .filter(|(group, _)| (2..=groups(params)).contains(group))
             .map(|(group, rows_before)| {
                 let row = cursor_offset(&Some(plain.to_string()), &input)?;
                 Ok(Cursor { row, group, rows_before })
@@ -193,11 +199,6 @@ pub(crate) async fn group(
         offset: Some(0),
         ..Filters::default()
     };
-    let github_filters = Filters {
-        offset: Some(((cursor.group - 1) * GROUP_SIZE) as u32),
-        ..filters.clone()
-    };
-
     // 3. Fan out: GitHub and grep.app always; Sourcegraph when the plan
     //    selected it (Unavailable tolerated for every backend). A search
     //    without a cursor is a new one and asks everybody.
@@ -214,14 +215,24 @@ pub(crate) async fn group(
         .as_ref()
         .and_then(|_| inner.code_answers.lock().ok()?.take(&search))
         .unwrap_or_default();
-    let known_github = answered.github.get(&cursor.group).cloned();
+    let first = if pages_overlap(params) { 1 } else { cursor.group };
+    let missing: Vec<u64> =
+        (first..=cursor.group).filter(|page| !answered.github.contains_key(page)).collect();
     let known_others = answered.others.clone();
-    let (github_resps, (grep_resps, sg_resps)) = tokio::join!(
+    let (fetched, (grep_resps, sg_resps)) = tokio::join!(
         async {
-            match known_github {
-                Some(known) => known,
-                None => Arc::new(run_all_probes(&inner.github, &probe_queries, &github_filters).await),
+            let mut fetched = Vec::new();
+            for page in missing {
+                let filters =
+                    Filters { offset: Some(((page - 1) * GROUP_SIZE) as u32), ..filters.clone() };
+                let resps = run_all_probes(&inner.github, &probe_queries, &filters).await;
+                let failed = !all_ok(&resps);
+                fetched.push((page, Arc::new(resps)));
+                if failed {
+                    break;
+                }
             }
+            fetched
         },
         async {
             if let Some(known) = known_others {
@@ -240,9 +251,16 @@ pub(crate) async fn group(
             (Arc::new(grep), sg.map(Arc::new))
         },
     );
-    // A later page GitHub refused is not remembered: the same cursor asks again.
-    if cursor.group == 1 || github_resps.iter().all(|r| r.status == Status::Ok) {
-        answered.github.insert(cursor.group, github_resps.clone());
+    // GitHub refused a page a later group needs: show nothing of it and do not
+    // remember it, so the same cursor asks again and no row is passed over.
+    let mut github_resps = answered.github.get(&cursor.group).cloned().unwrap_or_default();
+    let mut refused = false;
+    for (page, resps) in fetched {
+        refused = cursor.group > 1 && !all_ok(&resps);
+        if !refused {
+            answered.github.insert(page, resps.clone());
+        }
+        github_resps = resps;
     }
     answered.others = Some((grep_resps.clone(), sg_resps.clone()));
 
@@ -264,7 +282,16 @@ pub(crate) async fn group(
     for (probe_idx, resp) in github_resps.iter().enumerate() {
         absorb(&mut merged, "github", probe_idx, &params.probes, resp);
     }
-    merged.retain(|key, _| !before.contains_key(key));
+    match params.mode {
+        CodeSearchMode::Snippets => merged.retain(|key, _| !before.contains_key(key)),
+        CodeSearchMode::Repos => {
+            let shown: HashSet<&String> = before.keys().map(|(repo, _)| repo).collect();
+            merged.retain(|(repo, _), _| !shown.contains(repo));
+        }
+    }
+    if refused {
+        merged.clear();
+    }
     if let Ok(mut recent) = inner.code_answers.lock() {
         recent.put(search, answered);
     }
@@ -308,26 +335,28 @@ pub(crate) async fn group(
     inner.record("oss_search_code", statuses.clone());
     Ok(Group {
         rows,
-        more: goes_deeper(params)
-            && cursor.group < GITHUB_GROUPS
+        more: !refused
+            && cursor.group < groups(params)
             && github_total > cursor.group * GROUP_SIZE,
         partial,
         statuses,
     })
 }
 
+fn all_ok(resps: &[BackendResponse]) -> bool {
+    resps.iter().all(|r| r.status == Status::Ok)
+}
+
 /// What paging will not reach of GitHub's matches, and how to get at it.
 fn github_left_out(params: &SearchCodeParams, total: u64) -> Option<String> {
-    let cap = GROUP_SIZE * GITHUB_GROUPS;
-    if goes_deeper(params) {
-        (total > cap).then(|| {
-            format!("GitHub gives only the first {cap} of its {total} matches; narrow with repo_filter, path or language to see others")
-        })
-    } else {
-        (total > GROUP_SIZE).then(|| {
-            format!("read the first {GROUP_SIZE} matches per probe of up to {total}; to page through up to {cap}, search one probe at a time with mode=snippets")
-        })
-    }
+    let cap = GROUP_SIZE * groups(params);
+    let others = match params.probes.len() {
+        1 => "narrow with repo_filter, path or language",
+        _ => "narrow with repo_filter, path or language, or search one probe at a time,",
+    };
+    (total > cap).then(|| {
+        format!("paging reaches the first {cap} of up to {total} matches per probe; {others} to see others")
+    })
 }
 
 struct MergedHit {

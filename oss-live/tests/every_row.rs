@@ -320,20 +320,51 @@ async fn code_search_stops_at_the_limit_of_github_and_says_so() {
     let pages = walk(&server, "oss_search_code", snippets(40)).await;
     assert_each_once(&column(&pages, "path"), &paths(&files(0..1000, 10)));
     let status = pages.last().unwrap()["backend_status"][0].to_string();
-    assert!(status.contains("first 1000 of its 1200 matches"), "{status}");
+    assert!(status.contains("first 1000 of up to 1200 matches"), "{status}");
+}
+
+/// The same repositories turn up on every GitHub page, new ones too.
+#[tokio::test]
+async fn code_search_repositories_come_once_over_all_github_pages() {
+    let server = MockServer::start().await;
+    let all: Vec<_> = (0..1200)
+        .map(|i| (format!("acme/repo-{:03}", if i % 3 == 0 { i / 3 } else { i % 7 }), format!("src/{i}.rs")))
+        .collect();
+    github(&server, all.clone()).await;
+    grep(&server, &all[950..955]).await;
+    let reachable: BTreeSet<String> = all[..1000].iter().map(|(repo, _)| repo.clone()).collect();
+    let args = json!({"probes": ["spawn_worker"], "limit": 40});
+    let pages = walk(&server, "oss_search_code", args.clone()).await;
+    assert_each_once(&column(&pages, "repo"), &reachable);
+    let status = pages.last().unwrap()["backend_status"][0].to_string();
+    assert!(status.contains("first 1000 of up to 1200 matches"), "{status}");
+
+    server.reset().await;
+    github(&server, all).await;
+    walk_on(Some(live(&server).await), &server, "oss_search_code", args).await;
+    assert_eq!(requests(&server, "/search/code").await, 10);
 }
 
 #[tokio::test]
-async fn code_search_in_one_group_says_what_was_left_out() {
-    let server = MockServer::start().await;
-    github(&server, files(0..150, 10)).await;
-    for args in [
-        json!({"probes": ["spawn_worker"], "limit": 40}),
-        json!({"probes": ["spawn_worker", "zorb_loop"], "mode": "snippets", "limit": 40}),
-    ] {
-        let pages = walk(&server, "oss_search_code", args).await;
+async fn code_search_with_several_probes_shares_the_github_pages() {
+    for (probes, reach) in [(2, 500), (3, 300), (5, 200)] {
+        let server = MockServer::start().await;
+        let all = files(0..600, 10);
+        github(&server, all.clone()).await;
+        let probes: Vec<String> = (0..probes).map(|i| format!("spawn_worker_{i}")).collect();
+        let args = json!({"probes": probes, "mode": "snippets", "limit": 40});
+        let pages = walk(&server, "oss_search_code", args.clone()).await;
+        assert_each_once(&column(&pages, "path"), &paths(&all[..reach]));
         let status = pages[0]["backend_status"][0].to_string();
-        assert!(status.contains("mode=snippets"), "{status}");
+        assert!(status.contains("one probe at a time"), "{status}");
+
+        // The last page alone, from a new process: a minute's worth at most.
+        let mut last = args;
+        last["cursor"] = json!(format!("off:0:group:{}:after:100", reach / 100));
+        server.reset().await;
+        github(&server, all).await;
+        call(&server, "oss_search_code", last).await.unwrap();
+        assert!(requests(&server, "/search/code").await <= 10);
     }
 }
 
@@ -372,8 +403,7 @@ async fn bad_cursors_are_refused_and_far_ones_end() {
     let server = MockServer::start().await;
     github(&server, files(0..150, 10)).await;
     tree(&server, &blobs(5, 5), false).await;
-    let deep = "off:0:group:2:after:100";
-    let repos = json!({"probes": ["spawn_worker"], "cursor": deep});
+    let repos = json!({"probes": ["a_b", "b_c", "c_d", "d_e"], "cursor": "off:0:group:3:after:100"});
     let mut calls = vec![("oss_search_code", repos)];
     for bad in ["", "off:", "off:-1", "off:+1", "off:x", "7", "off:99999999999999999999999", "off:0:group:1:after:0",
                 "off:0:group:11:after:0", "off:0:group:2", "off:0:group:2:after:x", "off::group:2:after:1"] {
