@@ -106,6 +106,19 @@ pub fn sanitize_str(s: &str, report: &mut SanitizeReport) -> String {
     out
 }
 
+/// At most about `max` characters: the start, and the end, where an error names
+/// its cause.
+pub fn shorten(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let end = max / 4;
+    let start: String = chars[..max - end].iter().collect();
+    let end: String = chars[chars.len() - end..].iter().collect();
+    format!("{start} ... {end}")
+}
+
 pub fn cap_line(line: &str) -> String {
     let count = line.chars().count();
     if count <= MAX_LINE_LEN {
@@ -204,6 +217,15 @@ pub fn apply_response_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorten_keeps_the_start_and_the_cause_at_the_end() {
+        assert_eq!(shorten("short", 5), "short");
+        let error = format!("GET /{}: connection refused", "\u{e9}".repeat(500));
+        let text = shorten(&error, 100);
+        assert!(text.starts_with("GET /") && text.ends_with(": connection refused"), "{text}");
+        assert_eq!(text.chars().count(), 105);
+    }
 
     #[test]
     fn context_lines_clamped_to_range() {

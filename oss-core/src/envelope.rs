@@ -1,3 +1,4 @@
+use crate::shaping::shorten;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -66,6 +67,28 @@ pub struct Envelope<T> {
 impl<T: Serialize + Clone> Envelope<T> {
     pub fn serialized_len(&self) -> usize {
         serde_json::to_vec(self).map(|b| b.len()).unwrap_or(usize::MAX)
+    }
+
+    /// Everything but the rows can quote the caller's own text. Dropping rows
+    /// does not make that shorter, so shorten it before any row is dropped.
+    pub(crate) fn shorten_notices(mut self, cap: usize) -> Self {
+        let rows = std::mem::take(&mut self.results);
+        for max in [380, 190, 90, 40] {
+            if self.serialized_len() <= cap {
+                break;
+            }
+            let short = |text: &mut String| *text = shorten(text, max);
+            self.incomplete.iter_mut().for_each(short);
+            self.warnings.iter_mut().for_each(short);
+            self.backend_status.iter_mut().filter_map(|s| s.detail.as_mut()).for_each(short);
+            if let Some(words) = &mut self.fewer_words {
+                words.used.iter_mut().for_each(short);
+                words.tried.iter_mut().for_each(short);
+                short(&mut words.note);
+            }
+        }
+        self.results = rows;
+        self
     }
 
     pub fn enforce_byte_budget(mut self, cap: usize) -> Self {

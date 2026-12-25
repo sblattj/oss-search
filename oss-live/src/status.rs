@@ -15,7 +15,7 @@ pub(crate) fn ok_with(backend: &str, detail: impl Into<String>) -> BackendStatus
     BackendStatus {
         backend: backend.to_string(),
         status: BackendState::Ok,
-        detail: Some(detail.into()),
+        detail: Some(brief(detail.into())),
     }
 }
 
@@ -35,18 +35,9 @@ pub(crate) fn unavailable(backend: &str, detail: impl Into<String>) -> BackendSt
     }
 }
 
-/// A network error quotes the whole URL, search text included, and the size cap
-/// only drops rows. Keep the start, and the end, where the cause is.
+/// A network error quotes the whole URL, search text included.
 fn brief(detail: String) -> String {
-    const START: usize = 280;
-    const END: usize = 100;
-    let chars: Vec<char> = detail.chars().collect();
-    if chars.len() <= START + END {
-        return detail;
-    }
-    let start: String = chars[..START].iter().collect();
-    let end: String = chars[chars.len() - END..].iter().collect();
-    format!("{start} ... {end}")
+    oss_core::shorten(&detail, 380)
 }
 
 /// Aggregate one backend's per-probe responses into a single status:

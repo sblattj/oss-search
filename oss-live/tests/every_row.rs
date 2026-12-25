@@ -953,6 +953,70 @@ async fn cap_holds_when_the_network_is_down() {
     }
 }
 
+/// Whatever the caller sends can be quoted back; no answer or error may grow
+/// past the limit with it.
+#[tokio::test]
+async fn cap_holds_for_any_long_argument() {
+    let server = MockServer::start().await;
+    let none = [
+        ("/v2/search", json!({"total": 0, "results": []})),
+        ("/search/repositories", json!({"total_count": 0, "incomplete_results": false, "items": []})),
+    ];
+    for (at, body) in none {
+        let answer = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(path(at)).respond_with(answer).mount(&server).await;
+    }
+    for long in ["x".repeat(30_000), "x\n".repeat(15_000), "\u{1}\u{e9}".repeat(15_000)] {
+        let calls = [
+            ("oss_search_repos", json!({"query": "pool", "language": long})),
+            ("oss_search_repos", json!({"query": format!("abc; {long}")})),
+            ("oss_search_repos", json!({"query": "pool", "topic": long})),
+            ("oss_search_code", json!({"probes": ["spawn_worker"], "repo_filter": long})),
+            ("oss_search_code", json!({"probes": vec!["y"; 9_000]})),
+            ("oss_fetch_file", json!({"repo": "acme/zorblat", "path": long})),
+            ("oss_repo_tree", json!({"repo": "acme/zorblat", "ref": long})),
+            ("oss_repo_tree", json!({"repo": long})),
+            ("oss_fetch_docs", json!({"repo": "acme/zorblat", "pattern": long})),
+            ("oss_repo_profile", json!({"repo": format!("acme/{long}")})),
+            ("oss_guide", json!({long.clone(): long})),
+            ("oss_guide", json!({"nope": vec!["y"; 9_000]})),
+        ];
+        for (tool, args) in calls {
+            let out = call(&server, tool, args).await.unwrap_or_else(|e| e.to_json());
+            let size = serde_json::to_vec(&out).unwrap().len();
+            assert!(size <= CAP, "{tool}: {size} bytes");
+        }
+    }
+}
+
+/// `incomplete` quotes only the start of a source's detail.
+#[tokio::test]
+async fn left_out_probe_is_named_before_the_paging_limit() {
+    struct OneFails;
+    impl Respond for OneFails {
+        fn respond(&self, r: &Request) -> ResponseTemplate {
+            let q = r.url.query_pairs().find(|(k, _)| k == "q").unwrap().1.to_string();
+            if q.contains("zorb_loop") {
+                return ResponseTemplate::new(422).set_body_json(json!({"message": "bad"}));
+            }
+            Github { files: files(0..1200, 5) }.respond(r)
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/search/code")).respond_with(OneFails).mount(&server).await;
+    grep(&server, &files(0..1, 5)).await;
+    sourcegraph(&server, files(0..1, 5)).await;
+    let args = json!({"probes": ["spawn_worker", "zorb_loop"], "mode": "snippets", "limit": 40});
+    let first = call(&server, "oss_search_code", args.clone()).await.unwrap();
+    let mut next = args;
+    next["cursor"] = first["next_cursor"].clone();
+    let second = call(&server, "oss_search_code", next).await.unwrap();
+    let detail = second["backend_status"][0]["detail"].as_str().unwrap();
+    let left_out = detail.find("left out of the rest").expect(detail);
+    assert!(left_out < detail.find("paging reaches").expect(detail), "{detail}");
+    assert!(second["incomplete"].as_str().unwrap().contains("left out of the rest"));
+}
+
 /// In the middle of a group, in a new process, with grep.app down: its rows
 /// would be missing from the order, so the page waits for it.
 #[tokio::test]

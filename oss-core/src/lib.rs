@@ -20,7 +20,7 @@ pub use params::{
 pub use schema::{schema_for, tool_specs, ToolSpec, TOOL_NAMES};
 pub use shaping::{
     apply_response_format, cap_line, clamp_context_lines, format_snippet, sanitize_multiline,
-    sanitize_rows, sanitize_str, sanitize_value, SanitizeReport, Snippet, DEFAULT_CONTEXT_LINES,
+    sanitize_rows, sanitize_str, sanitize_value, shorten, SanitizeReport, Snippet, DEFAULT_CONTEXT_LINES,
     MAX_CONTEXT_LINES, MAX_LINE_LEN, MIN_CONTEXT_LINES,
 };
 pub use line_matcher::LineMatcher;

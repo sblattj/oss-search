@@ -129,7 +129,26 @@ impl ToolError {
         // input_echo, so strip control chars and escape bidi overrides here
         // too. This is the only path errors take to the wire.
         crate::shaping::sanitize_value(&mut v, &mut crate::shaping::SanitizeReport::default());
+        // The echo is the caller's own input, so it can be any length.
+        for max in [2_000, 400, 80] {
+            if v.to_string().len() <= crate::BYTE_CAP {
+                return v;
+            }
+            shorten_strings(&mut v, max);
+        }
+        if v.to_string().len() > crate::BYTE_CAP {
+            v["error"]["input_echo"] = Value::String("left out: too long to repeat".to_string());
+        }
         v
+    }
+}
+
+fn shorten_strings(v: &mut Value, max: usize) {
+    match v {
+        Value::String(s) => *s = crate::shaping::shorten(s, max),
+        Value::Array(items) => items.iter_mut().for_each(|i| shorten_strings(i, max)),
+        Value::Object(map) => map.values_mut().for_each(|i| shorten_strings(i, max)),
+        _ => {}
     }
 }
 

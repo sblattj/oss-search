@@ -11,6 +11,8 @@ use crate::shaping::{apply_response_format, sanitize_rows};
 use crate::TOOL_NAMES;
 
 pub const BYTE_CAP: usize = 25_000;
+/// The part of that which text around the rows may take.
+const NOTICE_CAP: usize = 8_000;
 
 pub fn call_tool(
     engine: &dyn SearchEngine,
@@ -66,7 +68,7 @@ pub fn call_tool(
     }
 }
 
-/// Longest failure detail quoted per source; `backend_status` has it in full.
+/// Longest failure detail quoted per source; `backend_status` has more of it.
 const DETAIL_CAP: usize = 160;
 
 /// Say which sources failed, so an empty or short answer is never read as
@@ -205,7 +207,7 @@ fn finish(
         note,
         next_cursor,
     };
-    let envelope = cap_and_move_cursor(envelope, end_cursor);
+    let envelope = cap_and_move_cursor(envelope.shorten_notices(NOTICE_CAP), end_cursor);
     Ok(serde_json::to_value(&envelope).unwrap_or(Value::Null))
 }
 
