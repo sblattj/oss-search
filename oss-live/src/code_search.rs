@@ -164,6 +164,8 @@ pub(crate) struct Group {
     /// cursor asks again.
     refused: bool,
     missing: Missing,
+    /// GitHub had matches for this group, shown before or not.
+    matched: bool,
     partial: bool,
     pub statuses: Vec<BackendStatus>,
 }
@@ -172,6 +174,13 @@ impl Group {
     pub fn page(mut self, cursor: &Cursor, limit: u64) -> EngineOutput {
         if self.refused {
             self.rows.clear();
+        }
+        if self.matched && self.more && self.rows.is_empty() {
+            let why = "every match of this page is in a row already shown; later pages can still bring new ones";
+            for status in self.statuses.iter_mut().filter(|s| s.backend == Source::Github.name()) {
+                let detail = status.detail.take().into_iter().chain([why.to_string()]);
+                status.detail = Some(detail.collect::<Vec<_>>().join("; "));
+            }
         }
         let page = EngineOutput::window(&self.rows, cursor.row, limit, Value::clone);
         let end = cursor.row.min(page.total) + page.results.len() as u64;
@@ -353,7 +362,6 @@ pub(crate) async fn group(
             merged.retain(|(repo, _), _| !shown.contains(repo));
         }
     }
-    let all_shown_before = matched && merged.is_empty();
 
     // 6. Truthful statuses for the backends consulted. The plan may also name
     //    the local index: having none is normal for this engine, not a failure,
@@ -372,8 +380,14 @@ pub(crate) async fn group(
         };
         probes.clone().map(one).collect()
     };
-    // GitHub's own count, as far as it serves it.
-    let github_total = answers(Source::Github).iter().filter_map(|r| r.total).max().unwrap_or(0);
+    // GitHub's own count for the probes still in the walk.
+    let github_total = answers(Source::Github)
+        .iter()
+        .enumerate()
+        .filter(|(probe, _)| !missing.contains_key(&(Source::Github, *probe)))
+        .filter_map(|(_, resp)| resp.total)
+        .max()
+        .unwrap_or(0);
     let more = !refused
         && cursor.group < groups(params)
         && github_total > cursor.group * GROUP_SIZE;
@@ -400,30 +414,32 @@ pub(crate) async fn group(
                     say.push("GitHub ran out of time and gave only part of its matches".to_string());
                 }
                 say.extend(github_left_out(params, github_total));
-                if all_shown_before && more {
-                    say.push("every match of this page is in a row already shown; later pages can still bring new ones".to_string());
-                }
             }
             Source::Sourcegraph if resps.iter().any(|r| r.has_more) => say.push(format!(
                 "stopped at its limit of {GROUP_SIZE} matches and has no pages; narrow with repo_filter, path or language to see others"
             )),
             _ => {}
         }
-        if refused && failures.keys().any(|(s, _, _)| *s == source) {
-            say.push("no rows shown: pass the same cursor again".to_string());
-        }
-        let without: Vec<&str> = missing
+        let without: Vec<String> = missing
             .keys()
             .filter(|(s, _)| *s == source)
-            .filter_map(|(_, probe)| params.probes.get(*probe).map(String::as_str))
+            .filter_map(|(_, probe)| params.probes.get(*probe).map(|text| short(text)))
             .collect();
         if !without.is_empty() {
+            // Even when this search has the answer by now: its rows stay out.
+            if status.status == BackendState::Ok {
+                status.status = BackendState::Degraded;
+            }
             say.push(format!(
                 "left out of the rest of this walk: {}; search again without a cursor to ask again",
                 without.join(", ")
             ));
         }
-        let detail: Vec<String> = status.detail.take().into_iter().chain(say).collect();
+        // What to do comes first: `incomplete` quotes only the start.
+        let refusal = (refused && failures.keys().any(|(s, _, _)| *s == source))
+            .then(|| "no rows shown: pass the same cursor again".to_string());
+        let detail: Vec<String> =
+            refusal.into_iter().chain(status.detail.take()).chain(say).collect();
         status.detail = (!detail.is_empty()).then(|| detail.join("; "));
         statuses.push(status);
     }
@@ -442,7 +458,15 @@ pub(crate) async fn group(
         CodeSearchMode::Snippets => snippet_rows(&hits),
     };
     inner.record("oss_search_code", statuses.clone());
-    Ok(Group { rows, more, refused, missing, partial, statuses })
+    Ok(Group { rows, more, refused, missing, matched, partial, statuses })
+}
+
+/// A probe as named in a message: the size cap cannot shorten those.
+fn short(probe: &str) -> String {
+    match probe.char_indices().nth(60) {
+        Some((end, _)) => format!("{}...", &probe[..end]),
+        None => probe.to_string(),
+    }
 }
 
 /// What paging will not reach of GitHub's matches, and how to get at it.

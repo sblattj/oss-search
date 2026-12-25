@@ -874,3 +874,131 @@ async fn pages_without_a_new_repository_say_so() {
         assert!(status.contains("every match of this page is in a row already shown"), "{status}");
     }
 }
+
+#[tokio::test]
+async fn page_without_a_new_repository_next_to_the_local_index_says_so() {
+    let server = MockServer::start().await;
+    let mut all = files(0..100, 5);
+    all.extend((0..100).map(|i| (format!("acme/local-{}", i % 5), format!("{i}.rs"))));
+    all.extend((0..50).map(|i| (format!("acme/late-{}", i % 5), format!("{i}.rs"))));
+    github(&server, all).await;
+    let dir = tempfile::tempdir().unwrap();
+    let local: Vec<_> = (0..5).map(|i| (format!("acme/local-{i}"), "l.rs".to_string())).collect();
+    let engine = merged(&server, &dir, &local).await;
+    let args = json!({"probes": ["spawn_worker"], "limit": 40});
+    let pages = walk_on(Some(engine), &server, "oss_search_code", args).await;
+    let empty: Vec<_> =
+        pages.iter().filter(|p| p["results"].as_array().unwrap().is_empty()).collect();
+    assert_eq!(empty.len(), 1);
+    assert!(empty[0]["backend_status"].to_string().contains("in a row already shown"));
+}
+
+/// The failed probe works again and a new search remembers its answer; the old
+/// cursor still leaves it out, says so, and does not page through its matches.
+#[tokio::test]
+async fn probe_left_out_by_the_cursor_stays_out_and_is_told() {
+    struct Uneven(std::sync::atomic::AtomicBool);
+    impl Respond for Uneven {
+        fn respond(&self, r: &Request) -> ResponseTemplate {
+            let q = r.url.query_pairs().find(|(k, _)| k == "q").unwrap().1.to_string();
+            if !q.contains("zorb_loop") {
+                return Github { files: files(0..50, 5) }.respond(r);
+            }
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return ResponseTemplate::new(422).set_body_json(json!({"message": "bad"}));
+            }
+            Github { files: files(1000..2200, 5) }.respond(r)
+        }
+    }
+    let server = MockServer::start().await;
+    let uneven = Uneven(Default::default());
+    Mock::given(method("GET")).and(path("/search/code")).respond_with(uneven).mount(&server).await;
+    grep(&server, &files(0..1, 5)).await;
+    sourcegraph(&server, files(0..1, 5)).await;
+    let engine = live(&server).await;
+    let mut args = json!({"probes": ["spawn_worker", "zorb_loop"], "mode": "snippets", "limit": 40});
+    let first = ask(&engine, "oss_search_code", args.clone()).await.unwrap();
+    let again = ask(&engine, "oss_search_code", args.clone()).await.unwrap();
+    assert_eq!(again["partial"], json!(false), "the control: the probe works again");
+    args["cursor"] = first["next_cursor"].clone();
+    let rest = walk_on(Some(engine), &server, "oss_search_code", args).await;
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["partial"], json!(true));
+    assert!(rest[0]["incomplete"].as_str().unwrap().contains("left out"));
+    assert_each_once(&column(&[first, rest[0].clone()], "path"), &paths(&files(0..50, 5)));
+}
+
+#[tokio::test]
+async fn cap_holds_when_long_probes_fail() {
+    let server = MockServer::start().await; // every source answers 404
+    let probes: Vec<String> = (0..5).map(|i| format!("p{i}{}", "\u{e9}".repeat(5000))).collect();
+    let out = call(&server, "oss_search_code", json!({"probes": probes})).await.unwrap();
+    let size = serde_json::to_vec(&out).unwrap().len();
+    assert!(size <= CAP, "{size} bytes");
+    assert!(out["backend_status"].to_string().contains("p4"));
+}
+
+/// In the middle of a group, in a new process, with grep.app down: its rows
+/// would be missing from the order, so the page waits for it.
+#[tokio::test]
+async fn page_in_the_middle_of_a_group_waits_for_a_source_that_is_down() {
+    let server = MockServer::start().await;
+    let all = files(0..90, 5);
+    github(&server, all[..60].to_vec()).await;
+    grep(&server, &all[60..]).await;
+    let first = call(&server, "oss_search_code", snippets(40)).await.unwrap();
+    let mut args = snippets(40);
+    args["cursor"] = first["next_cursor"].clone();
+    server.reset().await;
+    github(&server, all[..60].to_vec()).await;
+    let down = call(&server, "oss_search_code", args.clone()).await.unwrap();
+    assert!(down["results"].as_array().unwrap().is_empty() && down["next_cursor"].is_null());
+    assert!(down["incomplete"].as_str().unwrap().contains("pass the same cursor again"));
+    grep(&server, &all[60..]).await;
+    let mut pages = walk_on(None, &server, "oss_search_code", args).await;
+    pages.push(first);
+    assert_each_once(&column(&pages, "path"), &paths(&all));
+}
+
+/// Only one probe has a second hundred, and GitHub fails for it there once.
+#[tokio::test]
+async fn later_group_whose_only_probe_fails_can_be_asked_for_again() {
+    struct OnlyOne(std::sync::atomic::AtomicBool);
+    impl Respond for OnlyOne {
+        fn respond(&self, r: &Request) -> ResponseTemplate {
+            let get = |key: &str| r.url.query_pairs().find(|(k, _)| k == key).unwrap().1.to_string();
+            if !get("q").contains("zorb_loop") {
+                return Github { files: files(0..50, 5) }.respond(r);
+            }
+            if get("page") == "2" && !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return ResponseTemplate::new(422).set_body_json(json!({"message": "bad"}));
+            }
+            Github { files: files(1000..1250, 5) }.respond(r)
+        }
+    }
+    let server = MockServer::start().await;
+    let once = OnlyOne(Default::default());
+    Mock::given(method("GET")).and(path("/search/code")).respond_with(once).mount(&server).await;
+    grep(&server, &files(0..1, 5)).await;
+    sourcegraph(&server, files(0..1, 5)).await;
+    let engine = live(&server).await;
+    let mut args = json!({"probes": ["spawn_worker", "zorb_loop"], "mode": "snippets", "limit": 40});
+    let (mut pages, mut refused) = (Vec::new(), 0);
+    for _ in 0..20 {
+        let out = ask(&engine, "oss_search_code", args.clone()).await.unwrap();
+        if out["incomplete"].as_str().is_some_and(|t| t.contains("pass the same cursor again")) {
+            assert!(out["results"].as_array().unwrap().is_empty() && out["next_cursor"].is_null());
+            refused += 1;
+            continue;
+        }
+        args["cursor"] = out["next_cursor"].clone();
+        pages.push(out);
+        if args["cursor"].is_null() {
+            break;
+        }
+    }
+    assert_eq!(refused, 1);
+    let mut wanted = files(0..50, 5);
+    wanted.extend(files(1000..1250, 5));
+    assert_each_once(&column(&pages, "path"), &paths(&wanted));
+}
