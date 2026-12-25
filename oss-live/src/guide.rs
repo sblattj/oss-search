@@ -56,9 +56,9 @@ pub fn guide_document() -> Value {
         },
         "live_backend_matrix": {
             "github": "code search: legacy syntax only (no regex/symbol:/boolean), needs GITHUB_TOKEN, 10 req/min client-side, 1000 results/query cap",
-            "grep.app": "regex-capable corpus of ~1M popular repos; the legacy JSON endpoint is undocumented and often bot-challenged (429/HTML) — tolerated as Unavailable, never faked",
+            "grep.app": "regex-capable corpus of ~1M popular repos; the legacy JSON endpoint is undocumented and often bot-challenged (429/HTML) — tolerated as Unavailable, never faked; one answer per search, no pages",
             "github-repos": "repository search (GET /search/repositories) feeds oss_search_repos with non-npm projects: language/min_stars/topic map to qualifiers; shares the 10 req/min client limiter; a rate limit shows as backend_status github error, never an empty result",
-            "sourcegraph": "regex-capable code search over the public streaming API (/.api/search/stream); anonymous by default (rate limited, 429 -> Unavailable), set SOURCEGRAPH_TOKEN for higher limits; no server-side offset, so deeper pages re-fetch",
+            "sourcegraph": "regex-capable code search over the public streaming API (/.api/search/stream); anonymous by default (rate limited, 429 -> Unavailable), set SOURCEGRAPH_TOKEN for higher limits; at most 100 matches per search and no pages",
             "npms.io": "npm package search + quality/popularity/maintenance scores; scores can be months stale",
             "ecosyste.ms": "repo/package metadata incl. dependents, stars, last push; 5000 req/hour per IP per service",
             "deps.dev": "exact package/version/advisory lookup across 7 systems",
@@ -76,6 +76,6 @@ pub fn guide_document() -> Value {
             "copyleft": "GPL family — pattern-only study, linking has obligations",
             "AGPL": "network copyleft — treat as toxic for SaaS embedding",
         },
-        "response_budget": "default calls stay under ~25KB; truncated=true means results were dropped to fit — narrow the query or page with next_cursor",
+        "response_budget": "default calls stay under ~25KB; truncated=true means results were dropped to fit; next_cursor, passed back as cursor, starts at the first dropped row. Without a next_cursor, ask for less at a time",
     })
 }

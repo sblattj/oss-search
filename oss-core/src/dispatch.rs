@@ -94,27 +94,50 @@ fn incomplete_text(statuses: &[BackendStatus]) -> String {
 }
 
 /// Cap the answer; when that drops rows, point the cursor at the first dropped
-/// one instead of past the page. Only for engines that set `end_cursor`: their
-/// offset counts rows. Code search pages in whole upstream pages, where a
-/// cursor inside a page would repeat rows. A single row too big to show is skipped, or
-/// paging would never get past it.
+/// one instead of past the page. A single row too big to show is skipped and
+/// named, or paging would never get past it.
 fn cap_and_move_cursor(mut envelope: Envelope<Value>, end_cursor: Option<String>) -> Envelope<Value> {
     let Some(end_cursor) = end_cursor.filter(|_| envelope.serialized_len() > BYTE_CAP) else {
         return envelope.enforce_byte_budget(BYTE_CAP);
     };
     let before = envelope.results.len();
-    envelope.next_cursor.get_or_insert(end_cursor);
+    let first = envelope.results.first().map(row_name);
+    let after_page = envelope.next_cursor.replace(end_cursor.clone());
     let mut envelope = envelope.enforce_byte_budget(BYTE_CAP);
-    let dropped = before - envelope.results.len().max(1).min(before);
-    envelope.next_cursor = envelope.next_cursor.map(|cursor| {
-        let Some(rest) = cursor.strip_prefix("off:") else { return cursor };
-        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        match rest[..digits].parse::<usize>() {
-            Ok(end) => format!("off:{}{}", end.saturating_sub(dropped), &rest[digits..]),
-            Err(_) => cursor,
-        }
-    });
+    let shown = envelope.results.len();
+    let passed = shown.max(1).min(before);
+    envelope.next_cursor = if passed == before {
+        after_page
+    } else {
+        Some(move_back(&end_cursor, before - passed))
+    };
+    envelope.has_more = envelope.next_cursor.is_some();
+    if shown == 0 && let Some(name) = first {
+        let more = if envelope.has_more { "; next_cursor goes on after it" } else { "" };
+        envelope.note =
+            Some(format!("left out {name}: that row alone is over the {BYTE_CAP} byte limit{more}"));
+    }
     envelope
+}
+
+/// `off:N` and whatever follows it, `rows` rows earlier.
+fn move_back(cursor: &str, rows: usize) -> String {
+    let Some(rest) = cursor.strip_prefix("off:") else { return cursor.to_string() };
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    match rest[..digits].parse::<usize>() {
+        Ok(end) => format!("off:{}{}", end.saturating_sub(rows), &rest[digits..]),
+        Err(_) => cursor.to_string(),
+    }
+}
+
+/// Enough of a row to look it up another way.
+fn row_name(row: &Value) -> String {
+    let parts: Vec<String> = ["repo", "path"]
+        .iter()
+        .filter_map(|key| row[*key].as_str())
+        .map(|text| text.chars().take(300).collect())
+        .collect();
+    if parts.is_empty() { "one row".to_string() } else { parts.join(" ") }
 }
 
 fn finish(
@@ -182,6 +205,70 @@ fn finish(
 mod tests {
     use super::*;
     use crate::stub::StubEngine;
+
+    /// Walk rows of these sizes the way a caller does, `limit` at a time.
+    fn walk(sizes: &[usize], limit: u64) -> (Vec<u64>, Vec<String>) {
+        let rows: Vec<Value> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| serde_json::json!({"n": i, "path": format!("f{i}"), "text": "x".repeat(*n)}))
+            .collect();
+        let (mut seen, mut notes, mut offset) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..=sizes.len() {
+            let out = EngineOutput::window(&rows, offset, limit, Value::clone);
+            let envelope = Envelope {
+                results: out.results,
+                total: Some(out.total),
+                has_more: out.has_more,
+                partial: false,
+                incomplete: None,
+                fewer_words: None,
+                backend_status: vec![BackendStatus::ok("stub")],
+                warnings: vec![],
+                truncated: false,
+                note: None,
+                next_cursor: out.next_cursor,
+            };
+            let page = cap_and_move_cursor(envelope, out.end_cursor);
+            assert!(page.serialized_len() <= BYTE_CAP);
+            assert_eq!(page.has_more, page.next_cursor.is_some());
+            seen.extend(page.results.iter().map(|r| r["n"].as_u64().unwrap()));
+            notes.extend(page.note);
+            let Some(next) = page.next_cursor else { return (seen, notes) };
+            let next = crate::cursor_offset(&Some(next), &Value::Null).unwrap();
+            assert!(next > offset, "the cursor must move");
+            offset = next;
+        }
+        panic!("the walk does not end");
+    }
+
+    #[test]
+    fn walking_the_cursors_shows_every_row_once() {
+        let many_short = vec![20; 500];
+        let few_long = vec![24_000; 6];
+        let mixed: Vec<usize> = (0..300).map(|i| (i * 7919) % 9000).collect();
+        for sizes in [vec![], vec![5], many_short, few_long, mixed] {
+            for limit in [1, 7, 30, 500] {
+                let (seen, _) = walk(&sizes, limit);
+                assert_eq!(seen, (0..sizes.len() as u64).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_over_the_cap_is_named_and_passed() {
+        for big in 0..5 {
+            let mut sizes = vec![9_000; 5];
+            sizes[big] = 80_000;
+            for limit in [1, 2, 5, 30] {
+                let (seen, notes) = walk(&sizes, limit);
+                assert_eq!(seen, (0..5).filter(|n| *n != big as u64).collect::<Vec<_>>());
+                let left_out = notes.iter().filter(|n| n.contains(&format!("left out f{big}:"))).count();
+                assert_eq!(left_out, 1, "{notes:?}");
+            }
+        }
+        assert!(walk(&[80_000, 80_000], 30).0.is_empty());
+    }
 
     fn env_of(v: &Value) -> &Value {
         v

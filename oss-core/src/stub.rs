@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::engine::{EngineOutput, SearchEngine};
+use crate::engine::{cursor_offset, EngineOutput, SearchEngine};
 use crate::envelope::{BackendState, BackendStatus};
 use crate::error::ToolError;
 use crate::params::{
@@ -359,25 +359,6 @@ fn activity(days: u64) -> &'static str {
     }
 }
 
-fn cursor_offset(cursor: &Option<String>, input: &Value) -> Result<u64, ToolError> {
-    match cursor {
-        None => Ok(0),
-        Some(c) => c.strip_prefix("off:").and_then(|n| n.parse().ok()).ok_or_else(|| {
-            ToolError::InvalidValue {
-                field: "cursor".into(),
-                message: format!("malformed cursor `{c}`"),
-                input: input.clone(),
-                correction: "pass the next_cursor value from a previous response unmodified"
-                    .into(),
-            }
-        }),
-    }
-}
-
-fn make_cursor(offset: u64) -> String {
-    format!("off:{offset}")
-}
-
 fn repo_row(r: &StubRepo, fields: &Option<Vec<String>>) -> Value {
     let mut row = json!({
         "repo": r.repo,
@@ -474,18 +455,7 @@ impl SearchEngine for StubEngine {
             SortMode::Stars => matched.sort_by_key(|r| std::cmp::Reverse(r.stars)),
             SortMode::Updated => matched.sort_by_key(|r| r.days_since_activity),
         }
-        let total = matched.len() as u64;
-        let end = ((offset + params.limit) as usize).min(matched.len());
-        let rows: Vec<Value> = matched[offset as usize..end]
-            .iter()
-            .map(|r| repo_row(r, &params.fields))
-            .collect();
-        let next = if end < matched.len() {
-            Some(make_cursor(end as u64))
-        } else {
-            None
-        };
-        Ok(EngineOutput::paged(rows, total, next))
+        Ok(EngineOutput::window(&matched, offset, params.limit, |r| repo_row(r, &params.fields)))
     }
 
     fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
@@ -536,7 +506,6 @@ impl SearchEngine for StubEngine {
                         }
                         if params.mode == CodeSearchMode::Snippets
                             && repo_snippets < params.snippets_per_repo
-                            && snippet_rows.len() < params.limit as usize
                         {
                             repo_snippets += 1;
                             let lines: Vec<String> = file.lines.iter().map(|l| l.to_string()).collect();
@@ -587,15 +556,7 @@ impl SearchEngine for StubEngine {
             }
         }
         if params.mode == CodeSearchMode::Snippets {
-            let total = snippet_rows.len() as u64;
-            let end = ((offset + params.limit) as usize).min(snippet_rows.len());
-            let rows: Vec<Value> = snippet_rows[offset as usize..end].to_vec();
-            let next = if end < snippet_rows.len() {
-                Some(make_cursor(end as u64))
-            } else {
-                None
-            };
-            return Ok(EngineOutput::paged(rows, total, next));
+            return Ok(EngineOutput::window(&snippet_rows, offset, params.limit, Value::clone));
         }
         repo_rows.sort_by(|a, b| {
             let breadth_a = a["probe_breadth"].as_u64().unwrap_or(0);
@@ -606,15 +567,7 @@ impl SearchEngine for StubEngine {
                     b["stars"].as_u64().unwrap_or(0).cmp(&a["stars"].as_u64().unwrap_or(0))
                 })
         });
-        let total = repo_rows.len() as u64;
-        let end = ((offset + params.limit) as usize).min(repo_rows.len());
-        let rows: Vec<Value> = repo_rows[offset as usize..end].to_vec();
-        let next = if end < repo_rows.len() {
-            Some(make_cursor(end as u64))
-        } else {
-            None
-        };
-        Ok(EngineOutput::paged(rows, total, next))
+        Ok(EngineOutput::window(&repo_rows, offset, params.limit, Value::clone))
     }
 
     fn repo_profile(&self, params: &RepoProfileParams) -> Result<EngineOutput, ToolError> {
@@ -670,6 +623,7 @@ impl SearchEngine for StubEngine {
 
     fn repo_tree(&self, params: &RepoTreeParams) -> Result<EngineOutput, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
+        let offset = cursor_offset(&params.cursor, &input)?;
         let r = corpus()
             .into_iter()
             .find(|r| r.repo.eq_ignore_ascii_case(&params.repo))
@@ -693,18 +647,7 @@ impl SearchEngine for StubEngine {
             let pattern = glob.trim_start_matches('*');
             paths.retain(|p| p.split('/').next_back().map(|n| n.ends_with(pattern)).unwrap_or(false));
         }
-        let total = paths.len() as u64;
-        let end = (params.limit as usize).min(paths.len());
-        let rows: Vec<Value> = paths[..end].iter().map(|p| json!({ "path": p })).collect();
-        let has_more = end < paths.len();
-        Ok(EngineOutput {
-            results: rows,
-            total,
-            has_more,
-            partial: false,
-            next_cursor: has_more.then(|| make_cursor(end as u64)),
-            ..EngineOutput::default()
-        })
+        Ok(EngineOutput::window(&paths, offset, params.limit, |p| json!({ "path": p })))
     }
 
     fn fetch_file(&self, params: &FetchFileParams) -> Result<EngineOutput, ToolError> {
@@ -824,7 +767,7 @@ impl SearchEngine for StubEngine {
                 "copyleft": "GPL family — pattern-only study, linking has obligations",
                 "AGPL": "network copyleft — treat as toxic for SaaS embedding",
             },
-            "response_budget": "default calls stay under ~25KB; truncated=true means results were dropped to fit — narrow the query or page with next_cursor",
+            "response_budget": "default calls stay under ~25KB; truncated=true means results were dropped to fit; next_cursor, passed back as cursor, starts at the first dropped row. Without a next_cursor, ask for less at a time",
         });
         Ok(EngineOutput::complete(vec![row]))
     }

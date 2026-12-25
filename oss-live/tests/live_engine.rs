@@ -147,9 +147,10 @@ async fn search_code_merges_two_backends_one_unavailable() {
     // hits present despite one backend down
     assert_eq!(out["results"].as_array().unwrap().len(), 2);
     assert_eq!(out["partial"], json!(true));
-    // truthful has_more: github reports total 5 with only 2 delivered
-    assert_eq!(out["has_more"], json!(true));
-    assert!(out["next_cursor"].is_string());
+    // GitHub gave 2 rows on a page of 100: whatever it counted, asking again
+    // brings no more, so no cursor is offered.
+    assert_eq!(out["has_more"], json!(false));
+    assert!(out["next_cursor"].is_null());
 
     // both backends carry their status
     assert_eq!(backend_status(&out, "github")["status"], json!("ok"));

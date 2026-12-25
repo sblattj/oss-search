@@ -3,7 +3,7 @@
 //! absent); transport and auth failures degrade into a recorded backend
 //! status plus an empty, `partial` result rather than a faked negative.
 
-use oss_core::EngineOutput;
+use oss_core::{cursor_offset, EngineOutput};
 use oss_core::ToolError;
 use oss_core::{FetchFileParams, RepoTreeParams};
 use oss_facade::FacadeError;
@@ -21,6 +21,7 @@ pub(crate) async fn run_tree(inner: &Inner, params: &RepoTreeParams) -> Result<E
         input: input.clone(),
         correction: "use owner/name form, e.g. \"tokio-rs/tokio\"; call oss_search_repos if unsure".into(),
     })?;
+    let offset = cursor_offset(&params.cursor, &input)?;
     let ref_ = params.ref_.clone().unwrap_or_else(|| "HEAD".to_string());
 
     let tree = match inner.github_content.tree(owner, name, &ref_, true).await {
@@ -57,30 +58,20 @@ pub(crate) async fn run_tree(inner: &Inner, params: &RepoTreeParams) -> Result<E
                 .is_some_and(|file| file.ends_with(suffix))
         });
     }
-    let total = paths.len() as u64;
-    let end = (params.limit as usize).min(paths.len());
-    let rows: Vec<Value> = paths[..end]
-        .iter()
-        .map(|(p, kind)| json!({ "path": p, "type": kind }))
-        .collect();
-    let has_more = end < paths.len();
-
     let gh_status = if tree.truncated {
         status::degraded(
             "github-contents",
-            "GitHub truncated the recursive tree (repos over 100k entries / 7MB); results are partial — page with path_prefix",
+            "GitHub cut this list short (it gives at most 100,000 entries or 7 MB); paging shows every entry it gave, the entries it left out cannot be listed here",
         )
     } else {
         status::ok("github-contents")
     };
     inner.record("oss_repo_tree", vec![gh_status]);
     Ok(EngineOutput {
-        results: rows,
-        total,
-        has_more,
         partial: tree.truncated,
-        next_cursor: has_more.then(|| format!("off:{end}")),
-        ..EngineOutput::default()
+        ..EngineOutput::window(&paths, offset, params.limit, |(p, kind)| {
+            json!({ "path": p, "type": kind })
+        })
     })
 }
 

@@ -299,7 +299,7 @@ fn parse_cursor(
                     .into(),
         });
     };
-    let offset = crate::code_search::cursor_offset(&plain, input)?;
+    let offset = oss_core::cursor_offset(&plain, input)?;
     Ok((usize::try_from(offset).unwrap_or(usize::MAX), step))
 }
 

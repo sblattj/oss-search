@@ -93,6 +93,7 @@ pub struct RepoTreeParams {
     pub glob: Option<String>,
     #[serde(default = "tree_default_limit")]
     pub limit: u64,
+    pub cursor: Option<String>,
 }
 
 fn tree_default_limit() -> u64 {
@@ -174,6 +175,14 @@ fn invalid(field: &str, message: String, correction: &str, input: Value) -> Tool
     }
 }
 
+/// A page of no rows would never get anywhere.
+fn at_least_one(limit: u64, input: &Value) -> Result<(), ToolError> {
+    if limit == 0 {
+        return Err(invalid("limit", "limit 0 is below 1".to_string(), "use limit >= 1", input.clone()));
+    }
+    Ok(())
+}
+
 impl ToolParams for SearchReposParams {
     const TOOL: &'static str = "oss_search_repos";
     fn known_fields() -> &'static [&'static str] {
@@ -191,6 +200,7 @@ impl ToolParams for SearchReposParams {
     }
 
     fn validate(self, input: Value) -> Result<Self, ToolError> {
+        at_least_one(self.limit, &input)?;
         if self.limit > 30 {
             return Err(invalid(
                 "limit",
@@ -256,6 +266,7 @@ impl ToolParams for SearchCodeParams {
                 input,
             ));
         }
+        at_least_one(self.limit, &input)?;
         if self.limit > 40 {
             return Err(invalid(
                 "limit",
@@ -290,15 +301,16 @@ impl ToolParams for RepoProfileParams {
 impl ToolParams for RepoTreeParams {
     const TOOL: &'static str = "oss_repo_tree";
     fn known_fields() -> &'static [&'static str] {
-        &["repo", "ref", "path_prefix", "glob", "limit"]
+        &["repo", "ref", "path_prefix", "glob", "limit", "cursor"]
     }
 
     fn validate(self, input: Value) -> Result<Self, ToolError> {
+        at_least_one(self.limit, &input)?;
         if self.limit > 500 {
             return Err(invalid(
                 "limit",
                 format!("limit {} exceeds maximum 500", self.limit),
-                "use limit <= 500 and page with path_prefix",
+                "use limit <= 500, or page with cursor",
                 input,
             ));
         }

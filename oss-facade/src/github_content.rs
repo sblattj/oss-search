@@ -292,6 +292,7 @@ struct RawTree {
 #[serde(default)]
 struct RawTreeEntry {
     path: Option<String>,
+    #[serde(rename = "type")]
     kind: Option<String>,
     size: Option<u64>,
 }
@@ -339,6 +340,7 @@ mod tests {
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 3);
         assert_eq!(tree.entries[1].path, "src/main.rs");
+        assert_eq!(tree.entries[0].kind, "tree");
         assert_eq!(tree.entries[1].kind, "blob");
         assert_eq!(tree.entries[1].size, Some(120));
     }

@@ -86,10 +86,13 @@ impl<T: Serialize + Clone> Envelope<T> {
             };
             probe.serialized_len() <= cap
         };
+        let rest = if self.next_cursor.is_some() {
+            "pass next_cursor back as cursor for the rest, or narrow the query"
+        } else {
+            "ask for less at a time (a narrower pattern or line_range) to see the rest"
+        };
         let note_for = |k: usize| -> String {
-            format!(
-                "payload capped at {cap} bytes; showing {k} of {total} results — narrow the query, lower limit, or page with the cursor"
-            )
+            format!("payload capped at {cap} bytes; showing {k} of {total} results. To go on, {rest}")
         };
         let mut lo = 0usize;
         let mut hi = self.results.len();

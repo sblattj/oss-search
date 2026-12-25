@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oss_core::{
-    BackendStatus, CodeSearchMode, EngineOutput, SearchEngine, ToolError, DEFAULT_CONTEXT_LINES,
+    cursor_offset, BackendStatus, CodeSearchMode, EngineOutput, SearchEngine, ToolError, DEFAULT_CONTEXT_LINES,
     FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams, RepoTreeParams,
     SearchCodeParams, SearchReposParams, format_snippet,
 };
@@ -29,13 +29,13 @@ use oss_query::Query;
 use serde_json::{json, Value};
 
 use crate::LiveEngine;
-use crate::code_search::{cursor_offset, query_error};
+use crate::code_search::{query_error, Cursor};
 use crate::status;
 use crate::util::strip_probe_delimiters;
 
 pub const LOCAL_INDEX_BACKEND: &str = "local_index";
-/// Per-probe fetch cap for local searches; page windows are applied after
-/// the merge, so this bounds cost without hiding page-sized results.
+/// Per-probe fetch cap for local searches. The same on every page, so the
+/// pages are cut from the same rows.
 const MAX_PROBE_RESULTS: usize = 500;
 
 /// The hot-set home directory: `OSS_SEARCH_HOME` (when non-empty), else
@@ -220,14 +220,6 @@ fn readme_digest(content: &str) -> String {
     }
 }
 
-fn cursor_base_offset(cursor: &Option<String>) -> u64 {
-    cursor
-        .as_deref()
-        .and_then(|c| c.strip_prefix("off:"))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
-}
-
 fn repo_rollup_rows(
     merged: &BTreeMap<(String, String), FileHit>,
     total_probes: usize,
@@ -269,6 +261,111 @@ fn repo_rollup_rows(
 }
 
 impl HotsetEngine {
+    /// Every matching row, in the same order on every call.
+    fn code_rows(&self, params: &SearchCodeParams) -> Result<(Vec<Value>, BackendStatus), ToolError> {
+        let input = serde_json::to_value(params).unwrap_or(Value::Null);
+
+        // Probe parsing mirrors the live engine: oss-query validates the
+        // pattern/kind/filters so typed errors match across engines.
+        let mut probes: Vec<(String, bool)> = Vec::new();
+        for probe in &params.probes {
+            let (pattern, is_regex) = strip_probe_delimiters(probe);
+            let mut obj = json!({ "pattern": pattern });
+            if is_regex {
+                obj["kind"] = json!("regex");
+            }
+            if let Some(lang) = &params.language {
+                obj["langs"] = json!([lang]);
+            }
+            if let Some(path) = &params.path {
+                obj["paths"] = json!([path]);
+            }
+            if let Some(filter) = &params.repo_filter
+                && filter.contains('/')
+            {
+                obj["repos"] = json!([filter]);
+            }
+            let q = Query::from_json(&obj.to_string()).map_err(|e| query_error(e, &input))?;
+            q.plan().map_err(|e| query_error(e, &input))?;
+            probes.push((pattern.to_string(), is_regex));
+        }
+
+        let mut filters = Filters::default();
+        if let Some(lang) = &params.language {
+            filters.langs = vec![lang.to_lowercase()];
+        }
+        if let Some(path) = &params.path {
+            filters.path_contains = vec![path.clone()];
+        }
+        if let Some(filter) = &params.repo_filter {
+            filters.repos = vec![filter.clone()];
+        }
+
+        // Per-file merge across probes, local_index attribution. Literal
+        // probes are lowercased for the index call: the tool surface has no
+        // case flag and the live-engine default is case-insensitive, and
+        // the trigram case expansion only grows lowercase grams. Regex
+        // probes stay case-sensitive (lowercasing a pattern would rewrite
+        // character classes).
+        let mut left_out = false;
+        let mut merged: BTreeMap<(String, String), FileHit> = BTreeMap::new();
+        for (pattern, is_regex) in &probes {
+            let outcome = if *is_regex {
+                self.index.search_regex(pattern, &filters, MAX_PROBE_RESULTS)
+            } else {
+                self.index.search_literal(&pattern.to_lowercase(), &filters, MAX_PROBE_RESULTS)
+            }
+            .map_err(|e| ToolError::Engine {
+                message: format!("local index search failed: {e}"),
+            })?;
+            left_out |= outcome.truncated;
+            for r in outcome.results {
+                let entry = merged
+                    .entry((r.repo.clone(), r.path.clone()))
+                    .or_insert_with(|| FileHit {
+                        repo: r.repo.clone(),
+                        path: r.path.clone(),
+                        matches: Vec::new(),
+                        probes: BTreeSet::new(),
+                    });
+                entry.probes.insert(pattern.clone());
+                if entry.matches.is_empty() {
+                    entry.matches = r.matches.clone();
+                }
+            }
+        }
+
+        let mut all_rows: Vec<Value> = match params.mode {
+            CodeSearchMode::Repos => {
+                let mut rows = repo_rollup_rows(&merged, params.probes.len());
+                rows.sort_by(|a, b| {
+                    let breadth_a = a["probe_breadth"].as_u64().unwrap_or(0);
+                    let breadth_b = b["probe_breadth"].as_u64().unwrap_or(0);
+                    breadth_b.cmp(&breadth_a).then_with(|| {
+                        let files_a = a["hit_files"].as_u64().unwrap_or(0);
+                        let files_b = b["hit_files"].as_u64().unwrap_or(0);
+                        files_b.cmp(&files_a)
+                    })
+                });
+                rows
+            }
+            CodeSearchMode::Snippets => self.snippet_rows(&merged),
+        };
+        if matches!(params.mode, CodeSearchMode::Repos) {
+            all_rows.sort_by(|a, b| {
+                a["repo"].as_str().unwrap_or("").cmp(b["repo"].as_str().unwrap_or(""))
+            });
+        }
+
+        let mut status = self.status_ok();
+        if left_out {
+            status.detail = Some(format!(
+                "only the best {MAX_PROBE_RESULTS} files per probe were read; narrow with repo_filter, path or language to see others"
+            ));
+        }
+        Ok((all_rows, status))
+    }
+
     fn snippet_rows(&self, merged: &BTreeMap<(String, String), FileHit>) -> Vec<Value> {
         let mut rows = Vec::new();
         for hit in merged.values() {
@@ -318,110 +415,10 @@ impl SearchEngine for HotsetEngine {
     fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
         let offset = cursor_offset(&params.cursor, &input)?;
-
-        // Probe parsing mirrors the live engine: oss-query validates the
-        // pattern/kind/filters so typed errors match across engines.
-        let mut probes: Vec<(String, bool)> = Vec::new();
-        for probe in &params.probes {
-            let (pattern, is_regex) = strip_probe_delimiters(probe);
-            let mut obj = json!({ "pattern": pattern });
-            if is_regex {
-                obj["kind"] = json!("regex");
-            }
-            if let Some(lang) = &params.language {
-                obj["langs"] = json!([lang]);
-            }
-            if let Some(path) = &params.path {
-                obj["paths"] = json!([path]);
-            }
-            if let Some(filter) = &params.repo_filter
-                && filter.contains('/')
-            {
-                obj["repos"] = json!([filter]);
-            }
-            let q = Query::from_json(&obj.to_string()).map_err(|e| query_error(e, &input))?;
-            q.plan().map_err(|e| query_error(e, &input))?;
-            probes.push((pattern.to_string(), is_regex));
-        }
-
-        let mut filters = Filters::default();
-        if let Some(lang) = &params.language {
-            filters.langs = vec![lang.to_lowercase()];
-        }
-        if let Some(path) = &params.path {
-            filters.path_contains = vec![path.clone()];
-        }
-        if let Some(filter) = &params.repo_filter {
-            filters.repos = vec![filter.clone()];
-        }
-
-        // Per-file merge across probes, local_index attribution. Literal
-        // probes are lowercased for the index call: the tool surface has no
-        // case flag and the live-engine default is case-insensitive, and
-        // the trigram case expansion only grows lowercase grams. Regex
-        // probes stay case-sensitive (lowercasing a pattern would rewrite
-        // character classes).
-        let fetch_max = (offset as usize + params.limit as usize).min(MAX_PROBE_RESULTS);
-        let mut merged: BTreeMap<(String, String), FileHit> = BTreeMap::new();
-        for (pattern, is_regex) in &probes {
-            let outcome = if *is_regex {
-                self.index.search_regex(pattern, &filters, fetch_max)
-            } else {
-                self.index.search_literal(&pattern.to_lowercase(), &filters, fetch_max)
-            }
-            .map_err(|e| ToolError::Engine {
-                message: format!("local index search failed: {e}"),
-            })?;
-            for r in outcome.results {
-                let entry = merged
-                    .entry((r.repo.clone(), r.path.clone()))
-                    .or_insert_with(|| FileHit {
-                        repo: r.repo.clone(),
-                        path: r.path.clone(),
-                        matches: Vec::new(),
-                        probes: BTreeSet::new(),
-                    });
-                entry.probes.insert(pattern.clone());
-                if entry.matches.is_empty() {
-                    entry.matches = r.matches.clone();
-                }
-            }
-        }
-
-        let mut all_rows: Vec<Value> = match params.mode {
-            CodeSearchMode::Repos => {
-                let mut rows = repo_rollup_rows(&merged, params.probes.len());
-                rows.sort_by(|a, b| {
-                    let breadth_a = a["probe_breadth"].as_u64().unwrap_or(0);
-                    let breadth_b = b["probe_breadth"].as_u64().unwrap_or(0);
-                    breadth_b.cmp(&breadth_a).then_with(|| {
-                        let files_a = a["hit_files"].as_u64().unwrap_or(0);
-                        let files_b = b["hit_files"].as_u64().unwrap_or(0);
-                        files_b.cmp(&files_a)
-                    })
-                });
-                rows
-            }
-            CodeSearchMode::Snippets => self.snippet_rows(&merged),
-        };
-        if matches!(params.mode, CodeSearchMode::Repos) {
-            all_rows.sort_by(|a, b| {
-                a["repo"].as_str().unwrap_or("").cmp(b["repo"].as_str().unwrap_or(""))
-            });
-        }
-
-        let page_start = (offset as usize).min(all_rows.len());
-        let page_end = (page_start + params.limit as usize).min(all_rows.len());
-        let page_len = page_end - page_start;
-        let rows: Vec<Value> = all_rows[page_start..page_end].to_vec();
-        let has_more = page_end < all_rows.len();
+        let (rows, status) = self.code_rows(params)?;
         Ok(EngineOutput {
-            results: rows,
-            total: offset + page_len as u64,
-            has_more,
-            partial: false,
-            next_cursor: has_more.then(|| format!("off:{}", offset + page_len as u64)),
-            ..EngineOutput::default()
+            statuses: Some(vec![status]),
+            ..EngineOutput::window(&rows, offset, params.limit, Value::clone)
         })
     }
 
@@ -447,12 +444,7 @@ impl SearchEngine for HotsetEngine {
         matched.sort_by(|a, b| {
             b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0))
         });
-        let total = matched.len() as u64;
-        let start = (offset as usize).min(matched.len());
-        let end = (start + params.limit as usize).min(matched.len());
-        let rows: Vec<Value> = matched[start..end]
-            .iter()
-            .map(|(repo, docs)| {
+        Ok(EngineOutput::window(&matched, offset, params.limit, |(repo, docs)| {
                 let langs: BTreeSet<&str> =
                     docs.iter().map(|d| d.lang.as_str()).collect();
                 let mut row = json!({
@@ -470,17 +462,7 @@ impl SearchEngine for HotsetEngine {
                     row["fields_returned"] = json!(fields);
                 }
                 row
-            })
-            .collect();
-        let has_more = end < matched.len();
-        Ok(EngineOutput {
-            results: rows,
-            total,
-            has_more,
-            partial: false,
-            next_cursor: has_more.then(|| format!("off:{end}")),
-            ..EngineOutput::default()
-        })
+            }))
     }
 
     fn repo_profile(&self, params: &RepoProfileParams) -> Result<EngineOutput, ToolError> {
@@ -534,6 +516,7 @@ impl SearchEngine for HotsetEngine {
 
     fn repo_tree(&self, params: &RepoTreeParams) -> Result<EngineOutput, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
+        let offset = cursor_offset(&params.cursor, &input)?;
         let (_, docs) = self.find_repo(&params.repo).ok_or_else(|| {
             not_in_hotset(
                 "repo",
@@ -554,18 +537,7 @@ impl SearchEngine for HotsetEngine {
                     .is_some_and(|name| name.ends_with(pattern))
             });
         }
-        let total = paths.len() as u64;
-        let end = (params.limit as usize).min(paths.len());
-        let rows: Vec<Value> = paths[..end].iter().map(|p| json!({ "path": p })).collect();
-        let has_more = end < paths.len();
-        Ok(EngineOutput {
-            results: rows,
-            total,
-            has_more,
-            partial: false,
-            next_cursor: has_more.then(|| format!("off:{end}")),
-            ..EngineOutput::default()
-        })
+        Ok(EngineOutput::window(&paths, offset, params.limit, |p| json!({ "path": p })))
     }
 
     fn fetch_file(&self, params: &FetchFileParams) -> Result<EngineOutput, ToolError> {
@@ -702,7 +674,7 @@ impl SearchEngine for HotsetEngine {
                 "copyleft": "GPL family — pattern-only study, linking has obligations",
                 "AGPL": "network copyleft — treat as toxic for SaaS embedding",
             },
-            "response_budget": "default calls stay under ~25KB; truncated=true means results were dropped to fit — narrow the query or page with next_cursor",
+            "response_budget": "default calls stay under ~25KB; truncated=true means results were dropped to fit; next_cursor, passed back as cursor, starts at the first dropped row. Without a next_cursor, ask for less at a time",
         });
         Ok(EngineOutput::complete(vec![row]))
     }
@@ -740,20 +712,27 @@ impl BrokenIndexEngine {
     pub fn new(inner: Arc<dyn SearchEngine>, reason: impl Into<String>) -> Self {
         Self { inner, reason: reason.into() }
     }
+
+    fn broken(&self) -> BackendStatus {
+        let detail = format!("the index exists but could not be read: {}", self.reason);
+        crate::status::unavailable(LOCAL_INDEX_BACKEND, detail)
+    }
 }
 
 impl SearchEngine for BrokenIndexEngine {
     fn backend_status(&self, tool: &str) -> Vec<BackendStatus> {
         let mut statuses = self.inner.backend_status(tool);
         if tool == "oss_search_code" {
-            let detail = format!("the index exists but could not be read: {}", self.reason);
-            statuses.insert(0, crate::status::unavailable(LOCAL_INDEX_BACKEND, detail));
+            statuses.insert(0, self.broken());
         }
         statuses
     }
 
     fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
-        let out = self.inner.search_code(params)?;
+        let mut out = self.inner.search_code(params)?;
+        if let Some(statuses) = &mut out.statuses {
+            statuses.insert(0, self.broken());
+        }
         Ok(EngineOutput { partial: true, ..out })
     }
 
@@ -848,23 +827,19 @@ impl SearchEngine for MergedEngine {
     }
 
     fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
-        // The same cursor offset is forwarded to both engines; the merged
-        // page is local-first, deduped, then windowed to the limit.
-        let local = self.hotset.search_code(params)?;
-        let remote = self.live.search_code(params)?;
-        let offset = cursor_base_offset(&params.cursor);
-        let mut rows = merge_local_remote(local.results, remote.results, params.mode);
-        let page_len = (params.limit as usize).min(rows.len());
-        rows.truncate(page_len);
-        let has_more = local.has_more || remote.has_more;
-        Ok(EngineOutput {
-            total: offset + page_len as u64,
-            results: rows,
-            has_more,
-            partial: local.partial || remote.partial,
-            next_cursor: has_more.then(|| format!("off:{}", offset + page_len as u64)),
-            ..EngineOutput::default()
-        })
+        // Local rows come first, in the first group; the remote rows of every
+        // group leave out what the local index already showed.
+        let cursor = Cursor::parse(params)?;
+        let (mut local, local_status) = self.hotset.code_rows(params)?;
+        let mut group = self.live.code_group(params, &cursor)?;
+        if cursor.group > 1 {
+            let shown: HashSet<String> = local.iter().map(|r| row_key(r, params.mode)).collect();
+            group.rows.retain(|r| !shown.contains(&row_key(r, params.mode)));
+            local.clear();
+        }
+        group.rows = merge_local_remote(local, group.rows, params.mode);
+        group.statuses.insert(0, local_status);
+        Ok(group.page(&cursor, params.limit))
     }
 
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {

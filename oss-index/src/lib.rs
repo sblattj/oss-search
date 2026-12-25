@@ -529,6 +529,7 @@ impl TrigramIndex {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.repo.cmp(&b.repo))
         });
         if results.len() > max {
             results.truncate(max);

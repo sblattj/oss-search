@@ -87,6 +87,8 @@ enum Command {
         glob: Option<String>,
         #[arg(long)]
         limit: Option<u64>,
+        #[arg(long)]
+        cursor: Option<String>,
     },
     #[command(about = "Read one file's exact contents, optionally line-ranged")]
     FetchFile {
@@ -192,6 +194,7 @@ fn args_for(command: &Command) -> (String, Value) {
             path_prefix,
             glob,
             limit,
+            cursor,
         } => {
             let mut m = serde_json::Map::new();
             m.insert("repo".into(), json!(repo));
@@ -199,6 +202,7 @@ fn args_for(command: &Command) -> (String, Value) {
             put(&mut m, "path_prefix", opt_str(path_prefix));
             put(&mut m, "glob", opt_str(glob));
             put(&mut m, "limit", limit.map(|v| json!(v)));
+            put(&mut m, "cursor", opt_str(cursor));
             ("oss_repo_tree".into(), Value::Object(m))
         }
         Command::FetchFile {

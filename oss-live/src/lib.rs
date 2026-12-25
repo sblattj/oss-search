@@ -132,6 +132,7 @@ pub(crate) struct Inner {
     pub repo_search_deadline: std::time::Duration,
     pub github_token: oss_facade::GithubToken,
     pub last_status: Mutex<HashMap<String, Vec<BackendStatus>>>,
+    pub code_answers: Mutex<code_search::Recent>,
     /// The engine's private runtime. Dropping a runtime blocks (joins its
     /// worker threads), which panics inside an async context — `Drop for
     /// Inner` moves the teardown to a dedicated thread instead.
@@ -235,6 +236,7 @@ impl LiveEngine {
                 repo_search_deadline: config.repo_search_deadline,
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),
+                code_answers: Mutex::default(),
                 runtime: None,
             }
         });
@@ -249,6 +251,19 @@ impl LiveEngine {
     /// requires authentication).
     pub fn github_token_absent(&self) -> bool {
         !self.inner.github_token.is_configured()
+    }
+}
+
+impl LiveEngine {
+    /// One group of code search matches, for the engine that adds local rows.
+    pub(crate) fn code_group(
+        &self,
+        params: &SearchCodeParams,
+        cursor: &code_search::Cursor,
+    ) -> Result<code_search::Group, ToolError> {
+        self.inner
+            .rt()
+            .block_on(code_search::group(&self.inner, params, cursor))
     }
 }
 

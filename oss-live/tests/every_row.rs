@@ -2,8 +2,11 @@
 //! once, and always ends. Made-up rows, wiremock sources, the real tool call.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use oss_core::{call_tool, ToolError};
+use oss_core::{call_tool, SearchEngine, StubEngine, ToolError};
+use oss_index::TrigramIndex;
+use oss_live::hotset::{HotsetEngine, MergedEngine};
 use oss_live::{LiveEngine, LiveEngineConfig};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, method, path};
@@ -11,21 +14,45 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const CAP: usize = 25_000;
 
-async fn call(server: &MockServer, tool: &'static str, args: Value) -> Result<Value, ToolError> {
+type Engine = Arc<dyn SearchEngine>;
+
+async fn live(server: &MockServer) -> Engine {
     let config = LiveEngineConfig::all_at(server.uri());
-    tokio::task::spawn_blocking(move || {
-        call_tool(&LiveEngine::with_config(config), tool, Some(args))
-    })
-    .await
-    .unwrap()
+    tokio::task::spawn_blocking(move || Arc::new(LiveEngine::with_config(config))).await.unwrap()
+}
+
+/// One call on an engine that remembers nothing, like a new process.
+async fn call(server: &MockServer, tool: &'static str, args: Value) -> Result<Value, ToolError> {
+    ask(&live(server).await, tool, args).await
+}
+
+async fn ask(engine: &Engine, tool: &'static str, args: Value) -> Result<Value, ToolError> {
+    let engine = engine.clone();
+    tokio::task::spawn_blocking(move || call_tool(&*engine, tool, Some(args))).await.unwrap()
+}
+
+/// Every page from a new engine, then all from one engine: the same rows.
+async fn walk(server: &MockServer, tool: &'static str, args: Value) -> Vec<Value> {
+    let fresh = walk_on(None, server, tool, args.clone()).await;
+    let kept = walk_on(Some(live(server).await), server, tool, args).await;
+    assert_eq!(rows(&fresh), rows(&kept), "an engine that remembers shows other rows");
+    kept
 }
 
 /// Follow the cursors to the end; a walk that does not end fails.
-async fn walk(server: &MockServer, tool: &'static str, args: Value) -> Vec<Value> {
+async fn walk_on(
+    engine: Option<Engine>,
+    server: &MockServer,
+    tool: &'static str,
+    args: Value,
+) -> Vec<Value> {
     let mut pages: Vec<Value> = Vec::new();
     let mut args = args;
     for _ in 0..400 {
-        let out = call(server, tool, args.clone()).await.unwrap();
+        let out = match &engine {
+            Some(engine) => ask(engine, tool, args.clone()).await.unwrap(),
+            None => call(server, tool, args.clone()).await.unwrap(),
+        };
         assert!(serde_json::to_vec(&out).unwrap().len() <= CAP);
         assert_eq!(
             out["has_more"] == json!(true),
@@ -195,7 +222,7 @@ async fn code_search_rows_cut_by_the_size_cap_come_on_the_next_page() {
 #[tokio::test]
 async fn code_search_cut_by_the_cap_on_the_only_page_still_gives_a_cursor() {
     let server = MockServer::start().await;
-    let all = files(0..28, 600);
+    let all = files(0..28, 450);
     github(&server, all.clone()).await;
     let pages = walk(&server, "oss_search_code", snippets(30)).await;
     assert_eq!(pages[0]["truncated"], json!(true), "the cap must be hit");
@@ -234,6 +261,214 @@ async fn code_search_lists_a_repository_once() {
     assert_each_once(&column(&pages, "repo"), &wanted);
     for row in rows(&pages) {
         assert_eq!(row["hit_files"], json!(2), "{row}");
+    }
+}
+
+async fn requests(server: &MockServer, to: &str) -> usize {
+    let all = server.received_requests().await.unwrap();
+    all.iter()
+        .filter(|r| r.url.path() == to)
+        .filter(|r| to != "/" || String::from_utf8_lossy(&r.body).contains("tools/call"))
+        .count()
+}
+
+#[tokio::test]
+async fn code_search_asks_each_source_for_each_group_once() {
+    let server = MockServer::start().await;
+    let all = files(0..250, 10);
+    github(&server, all.clone()).await;
+    grep(&server, &all[0..5]).await;
+    sourcegraph(&server, all[0..5].to_vec()).await;
+    let pages = walk_on(Some(live(&server).await), &server, "oss_search_code", snippets(7)).await;
+    assert_each_once(&column(&pages, "path"), &paths(&all));
+    assert!(pages.len() > 30);
+    assert_eq!(requests(&server, "/search/code").await, 3);
+    assert_eq!(requests(&server, "/").await, 1);
+    assert_eq!(requests(&server, "/.api/search/stream").await, 1);
+    assert_eq!(pages.last().unwrap()["total"], json!(250));
+
+    // Without that memory a page costs one request per source, never more.
+    server.reset().await;
+    github(&server, all.clone()).await;
+    let args = snippets(7);
+    let first = call(&server, "oss_search_code", args.clone()).await.unwrap();
+    let mut next = args;
+    next["cursor"] = first["next_cursor"].clone();
+    call(&server, "oss_search_code", next).await.unwrap();
+    assert_eq!(requests(&server, "/search/code").await, 2);
+}
+
+#[tokio::test]
+async fn code_search_page_edges() {
+    for (hits, limit) in [(0, 10), (1, 1), (10, 10), (20, 10), (99, 33), (100, 25), (101, 25), (200, 40), (201, 40)] {
+        let server = MockServer::start().await;
+        let all = files(0..hits, 10);
+        github(&server, all.clone()).await;
+        let pages = walk(&server, "oss_search_code", snippets(limit)).await;
+        assert_each_once(&column(&pages, "path"), &paths(&all));
+        if hits > 0 {
+            let last = pages.last().unwrap()["results"].as_array().unwrap().len();
+            assert!(last > 0, "{hits} hits by {limit}: the last page is empty");
+        }
+    }
+}
+
+#[tokio::test]
+async fn code_search_stops_at_the_limit_of_github_and_says_so() {
+    let server = MockServer::start().await;
+    github(&server, files(0..1200, 10)).await;
+    let pages = walk(&server, "oss_search_code", snippets(40)).await;
+    assert_each_once(&column(&pages, "path"), &paths(&files(0..1000, 10)));
+    let status = pages.last().unwrap()["backend_status"][0].to_string();
+    assert!(status.contains("first 1000 of its 1200 matches"), "{status}");
+}
+
+#[tokio::test]
+async fn code_search_in_one_group_says_what_was_left_out() {
+    let server = MockServer::start().await;
+    github(&server, files(0..150, 10)).await;
+    for args in [
+        json!({"probes": ["spawn_worker"], "limit": 40}),
+        json!({"probes": ["spawn_worker", "zorb_loop"], "mode": "snippets", "limit": 40}),
+    ] {
+        let pages = walk(&server, "oss_search_code", args).await;
+        let status = pages[0]["backend_status"][0].to_string();
+        assert!(status.contains("mode=snippets"), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn code_search_page_that_fails_can_be_asked_for_again() {
+    let server = MockServer::start().await;
+    let all = files(0..150, 10);
+    let engine = live(&server).await;
+    github(&server, all.clone()).await;
+    let mut args = snippets(40);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let out = ask(&engine, "oss_search_code", args.clone()).await.unwrap();
+        args["cursor"] = out["next_cursor"].clone();
+        seen.extend(column(&[out], "path"));
+    }
+    assert!(args["cursor"].as_str().unwrap().contains(":group:2:"));
+    server.reset().await;
+    let out = ask(&engine, "oss_search_code", args.clone()).await.unwrap();
+    assert_eq!(out["partial"], json!(true));
+    assert!(out["next_cursor"].is_null() && out["results"].as_array().unwrap().is_empty());
+    github(&server, all.clone()).await;
+    loop {
+        let out = ask(&engine, "oss_search_code", args.clone()).await.unwrap();
+        args["cursor"] = out["next_cursor"].clone();
+        seen.extend(column(&[out], "path"));
+        if args["cursor"].is_null() {
+            break;
+        }
+    }
+    assert_each_once(&seen, &paths(&all));
+}
+
+#[tokio::test]
+async fn bad_cursors_are_refused_and_far_ones_end() {
+    let server = MockServer::start().await;
+    github(&server, files(0..150, 10)).await;
+    tree(&server, &blobs(5, 5), false).await;
+    let deep = "off:0:group:2:after:100";
+    let repos = json!({"probes": ["spawn_worker"], "cursor": deep});
+    let mut calls = vec![("oss_search_code", repos)];
+    for bad in ["", "off:", "off:-1", "off:+1", "off:x", "7", "off:99999999999999999999999", "off:0:group:1:after:0",
+                "off:0:group:11:after:0", "off:0:group:2", "off:0:group:2:after:x", "off::group:2:after:1"] {
+        let mut args = snippets(10);
+        args["cursor"] = json!(bad);
+        calls.push(("oss_search_code", args));
+        calls.push(("oss_repo_tree", json!({"repo": "acme/zorblat", "cursor": bad})));
+    }
+    calls.push(("oss_search_code", snippets(0)));
+    calls.push(("oss_repo_tree", json!({"repo": "acme/zorblat", "limit": 0})));
+    calls.push(("oss_search_repos", json!({"query": "zorblat", "limit": 0})));
+    for (tool, args) in calls {
+        let error = call(&server, tool, args.clone()).await.expect_err(&args.to_string());
+        assert_eq!(error.code(), "invalid_value", "{args}");
+    }
+    for far in ["off:18446744073709551615", "off:18446744073709551615:group:10:after:18446744073709551615"] {
+        let mut args = snippets(10);
+        args["cursor"] = json!(far);
+        let out = call(&server, "oss_search_code", args).await.unwrap();
+        assert!(out["results"].as_array().unwrap().is_empty());
+    }
+    let far = json!({"repo": "acme/zorblat", "cursor": "off:18446744073709551615"});
+    let out = call(&server, "oss_repo_tree", far).await.unwrap();
+    assert!(out["results"].as_array().unwrap().is_empty() && out["next_cursor"].is_null());
+}
+
+// ------------------------------------------------------- local index and stub
+
+fn hotset(dir: &tempfile::TempDir, files: &[(String, String)]) -> HotsetEngine {
+    let docs: Vec<(String, String, Vec<u8>)> = files
+        .iter()
+        .map(|(repo, file)| (repo.clone(), file.clone(), b"fn spawn_worker() {}\n".to_vec()))
+        .collect();
+    let index = dir.path().join("index");
+    TrigramIndex::build(docs).unwrap().save(&index).unwrap();
+    HotsetEngine::open(&index).unwrap()
+}
+
+#[tokio::test]
+async fn local_index_shows_every_row_once() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut all = files(0..120, 300);
+    all.extend((0..60).map(|i| (format!("acme/repo-{i:02}"), "a.rs".to_string())));
+    let engine: Engine = Arc::new(hotset(&dir, &all));
+    let walk = |tool, args| walk_on(Some(engine.clone()), &server, tool, args);
+
+    let seen: Vec<String> = rows(&walk("oss_search_code", snippets(40)).await)
+        .iter()
+        .map(|r| format!("{}/{}", r["repo"].as_str().unwrap(), r["path"].as_str().unwrap()))
+        .collect();
+    let every: BTreeSet<String> = all.iter().map(|(r, p)| format!("{r}/{p}")).collect();
+    assert_each_once(&seen, &every);
+
+    let repos: BTreeSet<String> = all.iter().map(|(r, _)| r.clone()).collect();
+    let pages = walk("oss_search_code", json!({"probes": ["spawn_worker"], "limit": 7})).await;
+    assert_each_once(&column(&pages, "repo"), &repos);
+    let pages = walk("oss_search_repos", json!({"query": "acme", "limit": 7})).await;
+    assert_each_once(&column(&pages, "repo"), &repos);
+    let pages = walk("oss_repo_tree", json!({"repo": "acme/zorblat", "limit": 100})).await;
+    assert_each_once(&column(&pages, "path"), &paths(&all[..120]));
+}
+
+#[tokio::test]
+async fn local_and_remote_rows_come_once_together() {
+    let server = MockServer::start().await;
+    let (local, remote) = (files(80..160, 10), files(0..250, 10));
+    github(&server, remote.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = LiveEngineConfig::all_at(server.uri());
+    let hotset = hotset(&dir, &local);
+    let engine: Engine = tokio::task::spawn_blocking(move || {
+        Arc::new(MergedEngine::new(hotset, LiveEngine::with_config(config)))
+    })
+    .await
+    .unwrap();
+    let pages = walk_on(Some(engine), &server, "oss_search_code", snippets(40)).await;
+    assert_each_once(&column(&pages, "path"), &paths(&remote));
+}
+
+#[tokio::test]
+async fn sample_data_shows_every_row_once() {
+    let server = MockServer::start().await;
+    let engine: Engine = Arc::new(StubEngine::new());
+    for (tool, args) in [
+        ("oss_search_repos", json!({"query": "a", "limit": 30})),
+        ("oss_search_code", json!({"probes": ["e", "a"], "limit": 40})),
+        ("oss_search_code", json!({"probes": ["e", "a"], "mode": "snippets", "limit": 40})),
+        ("oss_repo_tree", json!({"repo": "helix/edge-sdk", "limit": 500})),
+    ] {
+        let whole = rows(&walk_on(Some(engine.clone()), &server, tool, args.clone()).await);
+        let mut args = args;
+        args["limit"] = json!(1);
+        assert!(whole.len() > 1, "{tool}");
+        assert_eq!(rows(&walk_on(Some(engine.clone()), &server, tool, args).await), whole, "{tool}");
     }
 }
 
@@ -276,6 +511,30 @@ async fn tree_rows_cut_by_the_size_cap_are_not_skipped() {
     let shown = out["results"].as_array().unwrap().len();
     assert!(shown < 500 && out["truncated"] == json!(true), "the cap must be hit");
     assert_eq!(out["next_cursor"], json!(format!("off:{shown}")));
+}
+
+#[tokio::test]
+async fn tree_page_edges() {
+    for (count, limit) in [(0, 10), (1, 1), (499, 500), (500, 500), (501, 500), (1000, 500)] {
+        let server = MockServer::start().await;
+        let all = blobs(count, 5);
+        tree(&server, &all, false).await;
+        let pages = walk(&server, "oss_repo_tree", json!({"repo": "acme/zorblat", "limit": limit})).await;
+        assert_each_once(&column(&pages, "path"), &names(&all));
+        assert_eq!(pages.len(), count.div_ceil(limit).max(1));
+    }
+}
+
+#[tokio::test]
+async fn tree_cut_by_github_ends_and_says_so_on_every_page() {
+    let server = MockServer::start().await;
+    let all = blobs(30, 5);
+    tree(&server, &all, true).await;
+    let pages = walk(&server, "oss_repo_tree", json!({"repo": "acme/zorblat", "limit": 20})).await;
+    assert_each_once(&column(&pages, "path"), &names(&all));
+    for page in pages {
+        assert!(page["incomplete"].as_str().unwrap().contains("GitHub cut this list short"));
+    }
 }
 
 #[tokio::test]

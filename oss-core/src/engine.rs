@@ -15,8 +15,9 @@ pub struct EngineOutput {
     pub partial: bool,
     pub next_cursor: Option<String>,
     /// Cursor just past the last row of this page, also when it is the last
-    /// one: rows dropped by the size cap are then still reachable. Set it only
-    /// when the offset counts rows and any offset can be resumed from.
+    /// one: rows dropped by the size cap are then still reachable. Set it
+    /// whenever there is a cursor: its `off:N` counts rows, and the cap moves
+    /// it back to the first row it dropped.
     pub end_cursor: Option<String>,
     /// Set when nothing matched every word and shorter searches were tried.
     pub fewer_words: Option<FewerWords>,
@@ -38,15 +39,43 @@ impl EngineOutput {
         }
     }
 
-    pub fn paged(results: Vec<Value>, total: u64, next_cursor: Option<String>) -> Self {
+    /// One page of `items`, a list that is the same on every call: `limit`
+    /// rows from `offset` on, with an `off:N` cursor.
+    pub fn window<T>(items: &[T], offset: u64, limit: u64, row: impl Fn(&T) -> Value) -> Self {
+        let clamp = |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(items.len());
+        let start = clamp(offset);
+        let end = clamp(offset.saturating_add(limit));
+        let end_cursor = format!("off:{end}");
+        let has_more = end < items.len();
         EngineOutput {
-            results,
-            total,
-            has_more: next_cursor.is_some(),
-            partial: false,
-            next_cursor,
+            results: items[start..end].iter().map(row).collect(),
+            total: items.len() as u64,
+            has_more,
+            next_cursor: has_more.then(|| end_cursor.clone()),
+            end_cursor: Some(end_cursor),
             ..EngineOutput::default()
         }
+    }
+}
+
+/// The row a plain `off:N` cursor points at; 0 without a cursor.
+pub fn cursor_offset(cursor: &Option<String>, input: &Value) -> Result<u64, ToolError> {
+    match cursor {
+        None => Ok(0),
+        Some(c) => c
+            .strip_prefix("off:")
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| malformed_cursor(c, input)),
+    }
+}
+
+pub fn malformed_cursor(cursor: &str, input: &Value) -> ToolError {
+    ToolError::InvalidValue {
+        field: "cursor".into(),
+        message: format!("malformed cursor `{cursor}`"),
+        input: input.clone(),
+        correction: "pass the next_cursor value from a previous response unmodified".into(),
     }
 }
 

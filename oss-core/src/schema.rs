@@ -30,7 +30,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "language": { "type": "string", "description": "Language constraint filter, e.g. 'TypeScript'." },
                     "min_stars": { "type": "integer", "minimum": 0 },
                     "sort": { "type": "string", "enum": ["fitness", "stars", "updated"], "default": "fitness", "description": "'fitness' = activity >= license-compat >= maturity >= stars; star-sort alone buries newcomers." },
-                    "limit": { "type": "integer", "default": 10, "maximum": 30 },
+                    "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 30 },
                     "cursor": { "type": "string", "description": "Opaque cursor from a previous response's next_cursor." },
                     "fields": { "type": "array", "items": { "type": "string", "enum": ["what", "catch", "license", "recency", "stars", "urls"] }, "description": "Subset to return per row. Omitted fields still count toward total." },
                     "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = narration rows; detailed adds follow-up-call fields (catch, recency details, urls)." }
@@ -51,9 +51,9 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "repo_filter": { "type": "string", "description": "Restrict to org ('vercel/') or one repo ('owner/name')." },
                     "mode": { "type": "string", "enum": ["repos", "snippets"], "default": "repos", "description": "'repos' = per-repo aggregation with probe attribution; 'snippets' = match-centered snippets with path:Lx-Ly locators." },
                     "snippets_per_repo": { "type": "integer", "default": 2, "maximum": 5 },
-                    "limit": { "type": "integer", "default": 15, "maximum": 40 },
+                    "limit": { "type": "integer", "default": 15, "minimum": 1, "maximum": 40 },
                     "exclude_known": { "type": "string", "description": "Local corpus dir; marks repos already owned." },
-                    "cursor": { "type": "string" },
+                    "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same. Every row comes once. mode=snippets with one probe goes on to GitHub's limit of 1,000 matches; mode=repos and several probes page through the first 100 GitHub matches per probe plus what the other sources gave, and backend_status says when there was more." },
                     "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = aggregation rows only; detailed adds sample evidence and snippet lines." }
                 },
                 "required": ["probes"],
@@ -75,7 +75,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "oss_repo_tree",
-            description: "Whole-repo file list in ONE call, path-filtered. ALWAYS call this before fetching any file whose path you are guessing — a 404 from a guessed path proves nothing. Response declares the total file count and returns up to `limit` paths with truncated/has_more set beyond.",
+            description: "Whole-repo file list in ONE call, path-filtered. ALWAYS call this before fetching any file whose path you are guessing — a 404 from a guessed path proves nothing. Each entry has a type: blob (file), tree (folder) or commit (submodule). total counts every matching entry; up to `limit` come per call, and next_cursor passed back as cursor gives the next ones until has_more is false.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -83,7 +83,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "ref": { "type": "string", "description": "Branch/tag/sha; default = default branch." },
                     "path_prefix": { "type": "string", "description": "e.g. 'docs/' — only entries under this prefix." },
                     "glob": { "type": "string", "description": "Filename glob, e.g. '*.md'." },
-                    "limit": { "type": "integer", "default": 200, "maximum": 500 }
+                    "limit": { "type": "integer", "default": 200, "minimum": 1, "maximum": 500 },
+                    "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same. has_more false means every entry has been listed, unless `incomplete` says GitHub cut a very large list." }
                 },
                 "required": ["repo"],
                 "additionalProperties": false
