@@ -23,7 +23,7 @@ pub(crate) fn degraded(backend: &str, detail: impl Into<String>) -> BackendStatu
     BackendStatus {
         backend: backend.to_string(),
         status: BackendState::Degraded,
-        detail: Some(detail.into()),
+        detail: Some(brief(detail.into())),
     }
 }
 
@@ -31,8 +31,22 @@ pub(crate) fn unavailable(backend: &str, detail: impl Into<String>) -> BackendSt
     BackendStatus {
         backend: backend.to_string(),
         status: BackendState::Error,
-        detail: Some(detail.into()),
+        detail: Some(brief(detail.into())),
     }
+}
+
+/// A network error quotes the whole URL, search text included, and the size cap
+/// only drops rows. Keep the start, and the end, where the cause is.
+fn brief(detail: String) -> String {
+    const START: usize = 280;
+    const END: usize = 100;
+    let chars: Vec<char> = detail.chars().collect();
+    if chars.len() <= START + END {
+        return detail;
+    }
+    let start: String = chars[..START].iter().collect();
+    let end: String = chars[chars.len() - END..].iter().collect();
+    format!("{start} ... {end}")
 }
 
 /// Aggregate one backend's per-probe responses into a single status:

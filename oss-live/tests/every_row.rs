@@ -854,7 +854,7 @@ async fn probe_that_fails_is_named_and_does_not_stop_the_others() {
             for p in &pages[first_named..] {
                 assert!(p["incomplete"].is_string());
                 let status = p["backend_status"][0].to_string();
-                assert!(status.contains("left out of the rest of this walk: zorb_loop"), "{status}");
+                assert!(status.contains("left out of the rest of this walk: probe 2 (zorb_loop)"), "{status}");
             }
         }
     }
@@ -935,7 +935,22 @@ async fn cap_holds_when_long_probes_fail() {
     let out = call(&server, "oss_search_code", json!({"probes": probes})).await.unwrap();
     let size = serde_json::to_vec(&out).unwrap().len();
     assert!(size <= CAP, "{size} bytes");
-    assert!(out["backend_status"].to_string().contains("p4"));
+    assert!(out["backend_status"].to_string().contains("probe 5 (p4"));
+}
+
+/// Nobody answers at all: the error quotes the URL with the probe in it.
+#[tokio::test]
+async fn cap_holds_when_the_network_is_down() {
+    for (count, text) in [(1, "x".repeat(13_000)), (5, "\u{e9}".repeat(5_000))] {
+        let probes: Vec<String> = (0..count).map(|i| format!("p{i}{text}")).collect();
+        let config = LiveEngineConfig::all_at("http://127.0.0.1:1".to_string());
+        let engine: Engine =
+            tokio::task::spawn_blocking(move || Arc::new(LiveEngine::with_config(config))).await.unwrap();
+        let out = ask(&engine, "oss_search_code", json!({"probes": probes})).await.unwrap();
+        let size = serde_json::to_vec(&out).unwrap().len();
+        assert!(size <= CAP, "{size} bytes");
+        assert_eq!(out["partial"], json!(true));
+    }
 }
 
 /// In the middle of a group, in a new process, with grep.app down: its rows

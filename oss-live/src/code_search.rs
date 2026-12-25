@@ -423,14 +423,14 @@ pub(crate) async fn group(
         let without: Vec<String> = missing
             .keys()
             .filter(|(s, _)| *s == source)
-            .filter_map(|(_, probe)| params.probes.get(*probe).map(|text| short(text)))
+            .filter_map(|(_, probe)| Some(format!("probe {} ({})", probe + 1, short(params.probes.get(*probe)?))))
             .collect();
         if !without.is_empty() {
             // Even when this search has the answer by now: its rows stay out.
             if status.status == BackendState::Ok {
                 status.status = BackendState::Degraded;
             }
-            say.push(format!(
+            say.insert(0, format!(
                 "left out of the rest of this walk: {}; search again without a cursor to ask again",
                 without.join(", ")
             ));
