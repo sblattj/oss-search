@@ -17,7 +17,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 
-use crate::http::{encode_segment, error_chain, header_value};
+use crate::http::{error_chain, header_value};
 
 /// Longest one page may take, redirects included.
 pub const PAGE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -69,6 +69,19 @@ pub fn follow_link(from: &str, link: &str) -> Option<String> {
     let mut url = Url::parse(from).ok()?.join(link).ok()?;
     url.set_fragment(None);
     Some(url.to_string())
+}
+
+/// The path of a file as it goes into an address: `c#.md` as `c%23.md`.
+pub fn encode_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control() || " \"#%<>?[\\]^`{|}".contains(c) {
+            c.encode_utf8(&mut [0; 4]).bytes().for_each(|b| encoded += &format!("%{b:02X}"));
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
 }
 
 /// Whether two addresses are on one site: the same host, or one of its
@@ -161,8 +174,7 @@ impl PageFetcher {
         max_bytes: usize,
         budget: &RequestBudget,
     ) -> Result<Page, PageError> {
-        let encode = |text: &str| text.split('/').map(encode_segment).collect::<Vec<_>>().join("/");
-        let url = format!("{base}/{}/HEAD/{}", encode(repo), encode(path));
+        let url = format!("{base}/{}/HEAD/{}", encode_path(repo), encode_path(path));
         let mut read = self.get_trusted(&url, max_bytes, budget).await;
         // When busy it answers 503 at once to many requests, and the next try
         // often works.
@@ -533,6 +545,22 @@ mod tests {
         assert_eq!(page.text, "# New");
     }
 
+    /// The file server gives files itself, so no redirect of it is needed.
+    #[tokio::test]
+    async fn the_file_server_may_not_send_us_home() {
+        let server = MockServer::start().await;
+        let home = ResponseTemplate::new(302).insert_header("location", "https://127.0.0.1/secret");
+        Mock::given(any()).respond_with(home).expect(1).mount(&server).await;
+        let budget = RequestBudget::new(5);
+        refused(PageFetcher::default().github_file(&server.uri(), "acme/zorb", "a.md", 100, &budget).await);
+    }
+
+    #[test]
+    fn file_names_are_encoded_once() {
+        assert_eq!(encode_path("docs/c# (100%)?.md"), "docs/c%23%20(100%25)%3F.md");
+        assert_eq!(encode_path("docs/\u{e9}t\u{e9}.md"), "docs/\u{e9}t\u{e9}.md");
+    }
+
     #[tokio::test]
     async fn a_redirect_loop_ends() {
         let (server, fetcher) = site().await;
@@ -632,6 +660,8 @@ mod tests {
             ("/page", ResponseTemplate::new(200).set_body_raw("<p>hi", "text/html; charset=utf-8")),
             ("/soft", ResponseTemplate::new(200).set_body_raw("\n<!DOCTYPE html><p>", "text/plain")),
             ("/zip", ResponseTemplate::new(200).set_body_raw("PK\0\0", "application/octet-stream")),
+            ("/pdf", ResponseTemplate::new(200).set_body_raw("%PDF", "application/pdf")),
+            ("/packed", ResponseTemplate::new(200).set_body_raw("x", "text/plain").insert_header("content-encoding", "gzip")),
             ("/gone", ResponseTemplate::new(404)),
             ("/down", ResponseTemplate::new(503)),
         ];
@@ -641,7 +671,9 @@ mod tests {
         let at = |p: &str| format!("https://docs.zorb.example{p}");
         assert_eq!(get(&fetcher, &at("/page")).await, Err(PageError::Html));
         assert_eq!(get(&fetcher, &at("/soft")).await, Err(PageError::Html));
-        refused(get(&fetcher, &at("/zip")).await);
+        for bad in ["/zip", "/pdf", "/packed"] {
+            refused(get(&fetcher, &at(bad)).await);
+        }
         assert_eq!(get(&fetcher, &at("/gone")).await, Err(PageError::NotFound));
         assert!(matches!(get(&fetcher, &at("/down")).await, Err(PageError::Failed(_))));
     }

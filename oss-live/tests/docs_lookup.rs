@@ -365,3 +365,79 @@ async fn a_weak_or_empty_answer_names_pages_to_open() {
     assert_eq!(out["results"][0]["page"], "docs/eviction.md", "{out}");
     assert!(out.get("other_pages").is_none(), "{out}");
 }
+
+#[tokio::test]
+async fn a_page_that_leads_to_another_site_is_not_the_projects_page() {
+    let world = World::new("https://docs.zorb.example", &[]).await;
+    let other = MockServer::start().await;
+    on(&other, "/pool.md", text("# Pool\n\nThe pool holds forty.")).await;
+    let index = "# Zorb\n\n- [Pool](/pool.md)\n- [Home of the pool](https://docs.zorb.example/)\n";
+    on(&world.site, "/llms.txt", text(index)).await;
+    let away = ResponseTemplate::new(302).insert_header("location", "https://other.example/pool.md");
+    on(&world.site, "/pool.md", away).await;
+    let mut config = LiveEngineConfig::all_at(world.github.uri());
+    // `docs.zorb.example.md` is what the front page's address plus `.md` would be.
+    config.docs_site_stand_ins = HashMap::from([
+        ("docs.zorb.example".to_string(), world.site.uri()),
+        ("other.example".to_string(), other.uri()),
+        ("docs.zorb.example.md".to_string(), other.uri()),
+    ]);
+    let engine = tokio::task::spawn_blocking(move || LiveEngine::with_config(config)).await.unwrap();
+    let out = ask(&engine, json!({"repo": "acme/zorb", "pattern": "pool"})).await.unwrap();
+    assert!(!out["results"].to_string().contains("forty"), "{out}");
+    assert!(not_read(&out).contains("leads to another site"), "{out}");
+    let asked: Vec<String> =
+        other.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect();
+    assert_eq!(asked, ["/pool.md"], "only the redirect may reach the other host");
+}
+
+#[tokio::test]
+async fn the_token_goes_to_the_api_only() {
+    let world = World::new("https://docs.zorb.example", &[("docs/pool.md", "# Pool\n\nIt holds ten.")]).await;
+    on(&world.site, "/llms.txt", text("# Zorb\n\n- [Lease](/lease.md)\n")).await;
+    on(&world.site, "/lease.md", text("# Lease\n\nA pool lease.")).await;
+    world.ask("pool lease").await;
+    let has_token = |r: &wiremock::Request| r.headers.contains_key("authorization");
+    let site = world.site.received_requests().await.unwrap();
+    assert!(site.len() >= 2 && !site.iter().any(has_token));
+    let github = world.github.received_requests().await.unwrap();
+    let raw: Vec<_> = github.iter().filter(|r| r.url.path().starts_with("/acme/zorb/HEAD/")).collect();
+    assert!(!raw.is_empty() && !raw.into_iter().any(has_token));
+    assert!(github.iter().filter(|r| r.url.path().starts_with("/repos/")).any(has_token), "the control");
+}
+
+#[tokio::test]
+async fn what_was_not_read_is_named() {
+    let big = format!("# Zorb\n\n{}", "pool ".repeat(300_000));
+    let files = [("README.md", big.as_str()), ("docs/c# pool.md", "# Pool\n\nIt holds ten."), ("docs/zh/pool.md", "x")];
+    let world = World::new("", &files).await;
+    // The file asked for has an encoded name.
+    on(&world.github, "/acme/zorb/HEAD/docs/c%23%20pool.md", text("# Pool\n\nIt holds ten.")).await;
+    let out = world.ask("pool holds").await;
+    assert!(not_read(&out).contains("README.md: refused"), "{out}");
+    assert!(not_read(&out).contains("tests or copies: 1"), "{out}");
+    assert!(!out["backend_status"].to_string().contains("README"), "{out}");
+    let row = &out["results"][0];
+    assert_eq!(row["source_url"], "https://github.com/acme/zorb/blob/HEAD/docs/c%23%20pool.md#pool", "{out}");
+}
+
+#[tokio::test]
+async fn a_code_host_is_no_docs_site() {
+    let world = World::new("", &[]).await;
+    let args = json!({"repo": "acme/zorb", "pattern": "pool", "docs_host": "github.com"});
+    let error = ask(&world.engine().await, args).await.unwrap_err();
+    assert_eq!(error.code(), "invalid_value");
+    assert!(world.github.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_hostile_index_costs_little_and_is_cut() {
+    let world = World::new("https://docs.zorb.example", &[]).await;
+    let index = format!("# Zorb\n\n{}", "](/a.md)".repeat(100_000));
+    on(&world.site, "/llms.txt", text(&index)).await;
+    let started = std::time::Instant::now();
+    let out = world.ask("pool").await;
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    assert!(not_read(&out).contains("after the first 5000"), "{out}");
+    assert!(out.to_string().len() <= oss_core::BYTE_CAP);
+}

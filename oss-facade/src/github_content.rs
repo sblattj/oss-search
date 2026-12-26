@@ -284,6 +284,10 @@ impl GithubContentClient {
                         detail: format!("contents base64 decode failed: {e}"),
                     })?
             }
+            // How a file of 1 to 100 MB is answered: its size and no text.
+            (Some(enc), _) if enc.eq_ignore_ascii_case("none") => {
+                return Err(too_large("contents"));
+            }
             (_, Some(raw)) => raw.clone(),
             _ => String::new(),
         };
@@ -308,9 +312,7 @@ impl GithubContentClient {
             ));
         }
         if status.as_u16() == 403 && body.contains("too_large") {
-            return FacadeError::GitHub(format!(
-                "{what} request rejected: file too large for the contents API (>1 MB); fetch via the raw download_url instead"
-            ));
+            return too_large(what);
         }
         if status.as_u16() == 403 || status.as_u16() == 429 {
             if limited {
@@ -379,6 +381,12 @@ struct RawContents {
     size: Option<u64>,
     encoding: Option<String>,
     content: Option<String>,
+}
+
+fn too_large(what: &str) -> FacadeError {
+    FacadeError::GitHub(format!(
+        "{what} request rejected: file too large for the contents API (>1 MB); fetch via the raw download_url instead"
+    ))
 }
 
 #[cfg(test)]
@@ -532,6 +540,16 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FacadeError::GitHub(_)));
         assert!(err.to_string().contains("GITHUB_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn a_file_answered_without_its_text_is_too_large_not_empty() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({"path": "big.md", "size": 3_000_000, "encoding": "none", "content": ""});
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let client = GithubContentClient::with_base(server.uri(), None);
+        let err = client.file_contents("o", "r", "big.md", None).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 
     #[tokio::test]

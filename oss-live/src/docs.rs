@@ -19,7 +19,7 @@ use oss_core::{
     shorten, EngineOutput, FetchDocsParams, OtherPage, OtherPages, ToolError, COVERED,
 };
 use oss_facade::{
-    follow_link, same_site, web_address, FacadeError, PageError, RequestBudget, TEXTS_PER_REQUEST,
+    encode_path, follow_link, same_site, web_address, FacadeError, PageError, RequestBudget, TEXTS_PER_REQUEST,
 };
 use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
@@ -45,6 +45,8 @@ const MAX_API_FILES: usize = 6;
 const MAX_SITE_REQUESTS: usize = 30;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_NOT_READ: usize = 8;
+/// Links taken from one `llms.txt`.
+const MAX_LINKS: usize = 5_000;
 /// Pages named for a reader to open when the answer is weak.
 const MAX_OTHER_PAGES: usize = 15;
 
@@ -91,6 +93,8 @@ struct Answer {
 
 const KEEP_FOR: Duration = Duration::from_secs(600);
 const KEEP_PROJECTS: usize = 16;
+/// They hold their own copy of the text, and a forgotten one is made again.
+const KEEP_ANSWERS: usize = 6;
 const KEEP_PAGES: usize = 1000;
 const KEEP_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -124,6 +128,14 @@ pub(crate) async fn run(inner: &Inner, params: &FetchDocsParams) -> Result<Engin
         })?),
         None => None,
     };
+    if site.as_deref().is_some_and(on_forge) {
+        return Err(ToolError::InvalidValue {
+            field: "docs_host".into(),
+            message: "a code host is not a docs site".into(),
+            input,
+            correction: "leave docs_host out: the docs in the repository are read anyway".into(),
+        });
+    }
     // `off:N~id`: the id names the list the cursor counts in.
     let cursor = match &params.cursor {
         None => None,
@@ -141,7 +153,7 @@ pub(crate) async fn run(inner: &Inner, params: &FetchDocsParams) -> Result<Engin
         None => {
             let answer = Arc::new(look_up(inner, owner, name, site, &project_key, &query, &input).await?);
             if let Ok(mut recent) = inner.docs_read.lock() {
-                keep(&mut recent.answers, KEEP_PROJECTS, answer_key, answer.clone());
+                keep(&mut recent.answers, KEEP_ANSWERS, answer_key, answer.clone());
             }
             answer
         }
@@ -196,6 +208,11 @@ fn other_pages(answer: &Answer, shown: usize) -> Option<OtherPages> {
         ),
         pages,
     })
+}
+
+fn on_forge(url: &str) -> bool {
+    let host = url.split('/').nth(2).unwrap_or("");
+    is_known_forge(host.strip_prefix("www.").unwrap_or(host))
 }
 
 fn list_id(rows: &[Value]) -> String {
@@ -322,7 +339,14 @@ async fn look_up(
     }
     let left = links.len() - links_asked;
     if left > 0 {
-        left_out.push(format!("{left} of {} pages listed in llms.txt, for the same reason", project.links.len()));
+        left_out.push(format!(
+            "{left} of {} pages listed in llms.txt: only the {links_asked} whose names fit the search best were read",
+            project.links.len()
+        ));
+    }
+    let left = project.links.len() - links.len();
+    if left > 0 {
+        left_out.push(format!("{left} pages listed in llms.txt that are named like a docs file of the repository, or hold the whole docs at once"));
     }
     left_out.append(&mut not_read);
     let mut not_read = left_out;
@@ -402,10 +426,7 @@ async fn open_project(
     let html_url = meta.as_ref().and_then(|m| m.html_url.clone()).unwrap_or(lookup_url);
     let listed = meta.as_ref().and_then(|m| m.metadata.files.readme.clone());
     let site = site.or_else(|| meta.as_ref().and_then(|m| web_address(m.homepage.as_deref()?)));
-    let site = site.filter(|url| {
-        let host = url.split('/').nth(2).unwrap_or("");
-        !is_known_forge(host.strip_prefix("www.").unwrap_or(host))
-    });
+    let site = site.filter(|url| !on_forge(url));
 
     let readme = async {
         match &listed {
@@ -415,14 +436,15 @@ async fn open_project(
                 let budget = RequestBudget::new(5);
                 let read = inner.pages.github_file(&inner.github_raw_base, &asked_repo, path, MAX_PAGE_BYTES, &budget);
                 match page_by(by, read).await {
-                    Ok(page) => return Ok(Some((path.clone(), page.text))),
+                    Ok(page) => return Ok(Some((path.clone(), Ok(page.text)))),
+                    Err(why @ PageError::Refused(_)) => return Ok(Some((path.clone(), Err(why)))),
                     Err(_) => asked_by(by, inner.github_content.file_contents(owner, name, path, None)).await,
                 }
             }
             // The listing may lag, so ask GitHub itself.
             None => asked_by(by, inner.github_content.readme(owner, name)).await,
         }
-        .map(|file| file.map(|file| (file.path, file.text)))
+        .map(|file| file.map(|file| (file.path, Ok(file.text))))
     };
     let tree = asked_by(by, inner.github_content.tree(owner, name, "HEAD", true));
     let (readme, tree, (mut indexes, site_status, mut not_read)) =
@@ -443,11 +465,16 @@ async fn open_project(
     let mut problems: Vec<String> = Vec::new();
     let mut done: Vec<String> = Vec::new();
     let mut failures = 0;
+    let mut no_readme = false;
     let readme = match readme {
-        Ok(Some((path, text))) => {
+        Ok(Some((path, Err(why)))) => {
+            not_read.push(format!("{html_url}/blob/HEAD/{}: {why}", encode_path(&path)));
+            None
+        }
+        Ok(Some((path, Ok(text)))) => {
             done.push("read the README".into());
             Some(DocPage {
-                url: format!("{html_url}/blob/HEAD/{}", path),
+                url: format!("{html_url}/blob/HEAD/{}", encode_path(&path)),
                 page: path,
                 source: "readme",
                 text,
@@ -457,7 +484,7 @@ async fn open_project(
         Ok(None) => {
             match &listed {
                 Some(path) => problems.push(format!("README `{path}` is listed by ecosyste.ms but not there")),
-                None => done.push(format!("{repo} has no README")),
+                None => no_readme = true,
             }
             None
         }
@@ -494,7 +521,15 @@ async fn open_project(
         .filter(|p| Some(*p) != readme_path.as_ref() && docs_weight(p) > 0.0 && seen.insert(p.as_str()))
         .cloned()
         .collect();
+    // GitHub's own answer is the other source; the file list knows better.
+    if no_readme && !paths.iter().any(|p| p.to_ascii_lowercase().starts_with("readme")) {
+        done.push(format!("{repo} has no README"));
+    }
     done.push(format!("{} docs files in the repository", files.len()));
+    let left = paths.iter().filter(|p| Some(*p) != readme_path.as_ref() && is_prose(p) && docs_weight(p) == 0.0).count();
+    if left > 0 {
+        not_read.push(format!("text files that look like translations, change logs, legal texts, tests or copies: {left}"));
+    }
 
     let mut project = Project { repo, html_url, readme, files, ..Project::default() };
     // An index kept in the repository serves when the site has none.
@@ -517,7 +552,11 @@ async fn open_project(
         // Links of an index in the repository belong to the project's site.
         let from_site = !index.url.starts_with("https://github.com/");
         let Some(base) = (if from_site { Some(index.url.as_str()) } else { site.as_deref() }) else { continue };
-        for link in index_links(base, &index.text) {
+        let listed = index_links(base, &index.text);
+        if listed.len() == MAX_LINKS {
+            not_read.push(format!("links of {} after the first {MAX_LINKS}", index.url));
+        }
+        for link in listed {
             if !seen.insert(link.url.clone()) || indexes.iter().any(|i| i.url == link.url) {
                 continue;
             }
@@ -600,8 +639,8 @@ async fn read_indexes(
     } else if let Some(why) = failed {
         status::unavailable("docs-site", why)
     } else if not_read.is_empty() {
-        not_read.push(format!("the site {site}: it has no llms.txt, and web pages are not read"));
-        status::ok_with("docs-site", format!("no llms.txt at {site}"))
+        not_read.push(format!("the site {site}: no llms.txt about this project was found there, and web pages are not read"));
+        status::ok_with("docs-site", format!("no llms.txt about this project at {site}"))
     } else {
         status::ok_with("docs-site", "its llms.txt was not read, see not_read")
     };
@@ -613,18 +652,22 @@ fn index_links(base: &str, text: &str) -> Vec<Link> {
     let mut found = Vec::new();
     for line in text.lines() {
         let mut rest = line;
-        while let Some((before, after)) = rest.split_once("](") {
+        while found.len() < MAX_LINKS && let Some((before, after)) = rest.split_once("](") {
             let Some((address, tail)) = after.split_once(')') else { break };
             let title = before.rsplit_once('[').map_or(before, |(_, t)| t);
             // Data files and site searches are no pages to read.
             let path = address.split(['?', '#']).next().unwrap_or("");
             let is_page = !address.starts_with('#')
+                && address.len() <= 1_000
                 && !address.contains(char::is_whitespace)
                 && ![".json", ".xml", ".yaml", ".yml", ".zip", ".pdf", ".png", ".svg"].iter().any(|e| path.ends_with(e))
                 && !address.contains("?q=");
             if is_page && let Some(url) = follow_link(base, address).filter(|u| u.starts_with("https://")) {
-                let about = tail.split('[').next().unwrap_or("").trim_start_matches([':', ' ', '-']).trim_end();
-                found.push(Link { title: title.to_string(), url, about: about.to_string() });
+                // No more than a sentence or two: every link of a line looks at
+                // the text after it.
+                let about: String = tail.chars().take(400).take_while(|c| *c != '[').collect();
+                let about = about.trim_start_matches([':', ' ', '-']).trim_end().to_string();
+                found.push(Link { title: title.chars().take(200).collect(), url, about });
             }
             rest = tail;
         }
@@ -640,23 +683,29 @@ const DOCS_FOLDERS: &[&str] = &[
 ];
 const SKIPPED_FOLDERS: &[&str] = &[
     "node_modules", "vendor", "third_party", "third-party", "__tests__", "testdata", "__fixtures__",
-    "snapshots", "versioned_docs", "changelogs", "i18n", "locales", "locale", "translations", "_includes",
+    "snapshots", "versioned_docs", "changelogs", "_includes",
 ];
 /// Skipped too, except below a docs folder: `docs/test/` is about testing, and
 /// `doc/build/` can hold the pages themselves.
 const SKIPPED_OUTSIDE_DOCS: &[&str] =
     &["test", "tests", "fixtures", "dist", "build", "target", "templates", "deps", "extern", "external"];
 const SKIPPED_NAMES: &[&str] = &[
-    "changelog", "changes", "history", "releases", "license", "licence", "code_of_conduct",
-    "code-of-conduct", "contributing", "contributors", "security", "authors", "governance", "agents",
-    "claude", "pull_request_template", "issue_template",
+    "changelog", "changes", "license", "licence", "code_of_conduct", "code-of-conduct", "contributors",
+    "authors", "claude", "pull_request_template", "issue_template",
 ];
+/// Below a docs folder these are topics.
+const SKIPPED_NAMES_OUTSIDE_DOCS: &[&str] =
+    &["history", "releases", "contributing", "security", "governance", "agents"];
 /// Folders and name endings of translations, by the codes projects use.
 const LANGUAGES: &[&str] = &[
     "ar", "az", "bn", "cn", "cs", "de", "es", "fa", "fr", "he", "hi", "hu", "id", "it", "ja", "jp", "ko",
     "kr", "nl", "pl", "pt", "pt-br", "ro", "ru", "sv", "th", "tr", "tw", "uk", "ur", "uz", "vi", "yo",
     "zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw", "zh_cn", "zh_tw", "pt_br",
 ];
+/// Those that hardly end a file name for another reason.
+const CLEAR_LANGUAGES: &[&str] = &["cn", "ja", "jp", "ko", "kr", "ru", "zh"];
+/// Folders of translations, or pages about translating when nothing is below.
+const TRANSLATIONS: &[&str] = &["i18n", "locales", "locale", "translations"];
 
 /// Folders and file names of pages that mention much and explain little.
 const ASIDES: &[&str] = &[
@@ -673,11 +722,20 @@ fn is_aside(path: &str) -> bool {
 fn skipped_folder(path: &str) -> bool {
     let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders).to_ascii_lowercase();
     let mut in_docs = false;
-    folders.split('/').any(|f| {
+    let last = folders.split('/').count() - 1;
+    folders.split('/').enumerate().any(|(i, f)| {
         in_docs |= DOCS_FOLDERS.contains(&f);
+        if TRANSLATIONS.contains(&f) && (!in_docs || i < last) {
+            return true;
+        }
         (!in_docs && SKIPPED_OUTSIDE_DOCS.contains(&f))
             || SKIPPED_FOLDERS.contains(&f) || LANGUAGES.contains(&f) || f.starts_with("changelog") || (f.starts_with('.') && f.len() > 1)
     })
+}
+
+fn is_prose(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext).to_ascii_lowercase();
+    ["md", "mdx", "markdown", "rst", "adoc", "asciidoc"].contains(&ext.as_str())
 }
 
 /// How likely a repository file is documentation; 0 = it is not.
@@ -686,14 +744,17 @@ fn docs_weight(path: &str) -> f64 {
     let (folders, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let Some((stem, ext)) = file.rsplit_once('.') else { return 0.0 };
     let in_docs = folders.split('/').any(|f| DOCS_FOLDERS.contains(&f));
-    let text = match ext {
-        "md" | "mdx" | "markdown" | "rst" | "adoc" | "asciidoc" => true,
-        "txt" => in_docs && !stem.starts_with("llms") && !stem.contains("requirements"),
-        _ => false,
-    };
-    let translated = stem.rsplit_once(['.', '_', '-']).is_some_and(|(_, end)| LANGUAGES.contains(&end))
-        || LANGUAGES.iter().any(|l| stem.ends_with(&format!(".{l}")) || stem.ends_with(&format!("_{l}")));
-    if !text || skipped_folder(path) || SKIPPED_NAMES.contains(&stem) || translated {
+    let text = is_prose(path)
+        || (ext == "txt" && in_docs && !stem.starts_with("llms") && !stem.contains("requirements"));
+    // `request-id` and `two-fa` are no translations, `guide.id` and
+    // `readme-id` are.
+    let translated = LANGUAGES.iter().any(|l| {
+        let before = stem.strip_suffix(l).unwrap_or("");
+        before.ends_with('.')
+            || before.ends_with(['-', '_']) && (l.len() > 2 || CLEAR_LANGUAGES.contains(l) || before.starts_with("readme"))
+    });
+    let skipped = SKIPPED_NAMES.contains(&stem) || (!in_docs && SKIPPED_NAMES_OUTSIDE_DOCS.contains(&stem));
+    if !text || skipped_folder(path) || skipped || translated {
         return 0.0;
     }
     let aside = is_aside(path) || folders.split('/').any(|f| ["errors", "examples"].contains(&f));
@@ -732,8 +793,12 @@ fn link_path(link: &Link) -> &str {
 /// The pages of an index, best name first, without those that are read from
 /// the repository already.
 fn rank_links<'a>(links: &'a [Link], files: &[&String], query: &DocQuery) -> Vec<(f64, &'a Link)> {
+    // `1.setup/2.pool` in the repository is `setup/pool` on the site, but `v1`
+    // and `v2` differ.
     let plain = |path: &str| -> String {
-        name_parts(path).to_lowercase().chars().filter(|c| c.is_alphabetic()).collect()
+        let name = name_parts(path).to_lowercase();
+        let parts = name.split(' ').map(|part| part.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.'));
+        parts.flat_map(str::chars).filter(|c| c.is_alphanumeric()).collect()
     };
     let from_repo: HashSet<String> = files.iter().map(|p| plain(p)).collect();
     let names: Vec<(String, String)> = links
@@ -782,7 +847,7 @@ fn remember(pages: &mut VecDeque<(String, Instant, DocPage)>, url: &str, page: D
 }
 
 fn file_url(project: &Project, path: &str) -> String {
-    format!("{}/blob/HEAD/{}", project.html_url, path.replace(' ', "%20"))
+    format!("{}/blob/HEAD/{}", project.html_url, encode_path(path))
 }
 
 fn docs_file(project: &Project, path: &str, text: String) -> DocPage {
@@ -871,7 +936,9 @@ async fn read_link(inner: &Inner, link: &Link, budget: &RequestBudget, by: Insta
         let is_text = [".md", ".mdx", ".txt", ".markdown", ".rst"].iter().any(|e| last.ends_with(e));
         // Many sites give the text of a page under its address plus `.md`.
         let mut read = Err(PageError::NotFound);
-        if !is_text {
+        // The site's front page has no name to add it to: `zorb.example.md`
+        // would be somebody else's host.
+        if !is_text && !link_path(link).trim_matches('/').is_empty() {
             let text_form = format!("{}.md", link.url.trim_end_matches('/').trim_end_matches(".html"));
             read = page_by(by, inner.pages.get(&text_form, MAX_PAGE_BYTES, budget)).await;
         }
@@ -879,6 +946,9 @@ async fn read_link(inner: &Inner, link: &Link, budget: &RequestBudget, by: Insta
             read = page_by(by, inner.pages.get(&link.url, MAX_PAGE_BYTES, budget)).await;
         }
         let page = read?;
+        if !same_site(&link.url, &page.url) {
+            return Err(PageError::Refused(format!("it leads to another site, {}", page.url)));
+        }
         let aside = is_aside(link_path(link));
         Ok(DocPage { page: page.url.clone(), url: page.url, source: "docs site", text: page.text, aside })
     })
@@ -891,7 +961,7 @@ mod tests {
 
     #[test]
     fn docs_files_are_told_from_the_rest() {
-        for path in ["docs/a.md", "axum/src/docs/routing/with_state.md", "src/content/learn/x.md", "doc/usage.rst", "docs/faq.txt", "doc/build/orm/x.rst", "docs/test/mocks.md"] {
+        for path in ["docs/a.md", "axum/src/docs/routing/with_state.md", "src/content/learn/x.md", "doc/usage.rst", "docs/faq.txt", "doc/build/orm/x.rst", "docs/test/mocks.md", "docs/security.md", "docs/agents.md", "docs/request-id.md", "docs/user_id.md", "docs/topics/i18n/index.txt", "docs/i18n/index.md"] {
             assert_eq!(docs_weight(path), 1.0, "{path}");
         }
         assert_eq!(docs_weight("packages/zorb/README.md"), 0.6);
@@ -899,7 +969,7 @@ mod tests {
             assert_eq!(docs_weight(path), 0.4, "{path}");
         }
         for path in [
-            "src/main.rs", "CHANGELOG.md", "docs/changelog.md", "docs/zh/a.md", "docs/a.zh-cn.md", "README_ja.md",
+            "src/main.rs", "CHANGELOG.md", "docs/changelog.md", "docs/zh/a.md", "docs/a.zh-cn.md", "README_ja.md", "README-id.md", "docs/a.it.md", "SECURITY.md", "website/i18n/xx/a.md", "i18n/a.md",
             "node_modules/x/README.md", "tests/docs/a.md", "deps/x/README.md", ".github/x.md", "requirements.txt",
             "docs/requirements.txt", "changelog/12.bugfix.rst", "docs/llms.txt", "docs/versioned_docs/a.md",
         ] {
@@ -917,6 +987,15 @@ mod tests {
             ("Setup", "https://zorb.example/setup.md", "how to start"),
             ("Pool", "https://zorb.example/docs/pool", "and"),
         ]);
+    }
+
+    /// This took over two gigabytes for 128 KB.
+    #[test]
+    fn an_index_made_to_blow_up_stays_small() {
+        let text = "](a)".repeat(250_000);
+        let links = index_links("https://zorb.example/llms.txt", &text);
+        assert_eq!(links.len(), MAX_LINKS);
+        assert!(links.iter().map(|l| l.title.len() + l.url.len() + l.about.len()).sum::<usize>() < 4_000_000);
     }
 
     #[test]

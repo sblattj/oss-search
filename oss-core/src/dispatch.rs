@@ -7,7 +7,7 @@ use crate::params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams,
     RepoTreeParams, ResponseFormat, SearchCodeParams, SearchReposParams, ToolParams,
 };
-use crate::shaping::{apply_response_format, sanitize_rows, sanitize_str};
+use crate::shaping::{apply_response_format, sanitize_rows, sanitize_str, SanitizeReport};
 use crate::TOOL_NAMES;
 
 pub const BYTE_CAP: usize = 25_000;
@@ -165,18 +165,18 @@ fn finish(
         fewer_words,
         statuses,
         mut warnings,
-        not_read,
+        mut not_read,
         mut other_pages,
     } = out;
     if let Some(fmt) = fmt {
         apply_response_format(&mut results, tool, mode, fmt);
     }
     let mut report = sanitize_rows(&mut results);
-    // Titles are other people's text too.
-    for page in other_pages.iter_mut().flat_map(|o| &mut o.pages) {
-        for text in page.title.iter_mut().chain([&mut page.page]) {
-            *text = sanitize_str(text, &mut report);
-        }
+    // Titles and file names are other people's text too.
+    let pages = other_pages.iter_mut().flat_map(|o| &mut o.pages);
+    let names = pages.flat_map(|p| p.title.iter_mut().chain([&mut p.page]));
+    for text in names.chain(&mut not_read).chain(&mut warnings) {
+        *text = sanitize_str(text, &mut report);
     }
     if report.bidi_escaped > 0 {
         warnings.push(format!(
@@ -199,7 +199,10 @@ fn finish(
     } else {
         None
     };
-    let backend_status = statuses.unwrap_or_else(|| engine.backend_status(tool));
+    let mut backend_status = statuses.unwrap_or_else(|| engine.backend_status(tool));
+    for detail in backend_status.iter_mut().filter_map(|s| s.detail.as_mut()) {
+        *detail = sanitize_str(detail, &mut SanitizeReport::default());
+    }
     let incomplete = partial.then(|| incomplete_text(&backend_status));
     let envelope = Envelope {
         results,

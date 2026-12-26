@@ -4,11 +4,12 @@
 //! finds the passage that answers it. `"a quoted phrase"` and `/regex/` list
 //! the matching lines instead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::{EngineOutput, LineMatcher, ToolError};
+use crate::{shorten, EngineOutput, LineMatcher, ToolError, MAX_LINE_LEN};
 
 /// One page that was read.
 #[derive(Debug, Clone)]
@@ -43,6 +44,8 @@ pub struct DocMatches {
 
 /// Below this much coverage the best passage may well not be the answer.
 pub const COVERED: f64 = 0.75;
+/// Matching lines kept for one phrase or regex.
+const MAX_HITS: usize = 2_000;
 
 impl DocMatches {
     /// Nothing found, or nothing that has most of what was searched for.
@@ -55,6 +58,9 @@ impl DocMatches {
         let mut warnings = Vec::new();
         if !self.words_nowhere.is_empty() {
             warnings.push(format!("none of the pages read has: {}", self.words_nowhere.join(", ")));
+        }
+        if self.lines_matched > MAX_HITS {
+            warnings.push(format!("only the first {MAX_HITS} of {} matching lines are listed", self.lines_matched));
         }
         if self.is_weak() {
             let what = if self.rows.is_empty() { "no match" } else { "weak match: the best passage lacks some of the main words" };
@@ -317,11 +323,11 @@ fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>, f64) {
             }
             // Neighbouring words of the search that stand together here too.
             for pair in columns.windows(2) {
-                let places = |forms: &[(String, f64)]| -> Vec<u32> {
+                let places = |forms: &[(String, f64)]| -> BTreeSet<u32> {
                     forms.iter().filter_map(|(w, _)| doc.at.get(w)).flatten().copied().collect()
                 };
                 let (a, b) = (places(&pair[0].2), places(&pair[1].2));
-                if a.iter().any(|x| b.iter().any(|y| x != y && x.abs_diff(*y) <= 3)) {
+                if a.iter().any(|x| b.range(x.saturating_sub(3)..=x + 3).any(|y| x != y)) {
                     sum += 0.25 * (pair[0].0 + pair[1].0);
                 }
             }
@@ -335,14 +341,29 @@ fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>, f64) {
 fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
     let mut pieces: Vec<(usize, Section, f64)> = Vec::new();
     let mut seen = HashSet::new();
-    let mut seen_on: HashMap<String, usize> = HashMap::new();
+    let mut opened: HashMap<String, usize> = HashMap::new();
+    let mut dropped: Vec<(usize, Section)> = Vec::new();
     for (p, page) in pages.iter().enumerate() {
         for section in sections(page) {
             let plain: String = section.text.split_whitespace().collect::<Vec<_>>().join(" ");
             // The site and the repository often hold the same page, with small
-            // differences in links and code marks.
-            let twin = seen_on.insert(opening(&section), p).is_some_and(|other| other != p);
-            if seen.insert(plain) && !twin {
+            // differences in links and code marks. A page of another version
+            // begins alike too, but says something of its own.
+            let twin = match opened.entry(opening(&section)) {
+                Entry::Occupied(first) => {
+                    let (on, other, _) = &pieces[*first.get()];
+                    *on != p && words_of(&section).is_subset(&words_of(other))
+                }
+                Entry::Vacant(free) => {
+                    if !seen.contains(&plain) {
+                        free.insert(pieces.len());
+                    }
+                    false
+                }
+            };
+            if twin || !seen.insert(plain) {
+                dropped.push((p, section));
+            } else {
                 let prior = match page.source {
                     "llms.txt" if section.mostly_links() => 0.5,
                     _ if section.mostly_links() => 0.7,
@@ -353,11 +374,15 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
             }
         }
     }
-    let docs: Vec<Indexed> = pieces
-        .iter()
-        .map(|(p, s, _)| Indexed::new(&s.heading, &page_name(&pages[*p].page), &s.text))
-        .collect();
-    let (scores, words_nowhere, coverage) = score(terms, &docs);
+    let index = |p: usize, s: &Section| Indexed::new(&s.heading, &page_name(&pages[p].page), &s.text);
+    let docs: Vec<Indexed> = pieces.iter().map(|(p, s, _)| index(*p, s)).collect();
+    let (scores, mut words_nowhere, coverage) = score(terms, &docs);
+    if !words_nowhere.is_empty() {
+        // A copy that is not shown can have the word in its page name.
+        let docs: Vec<Indexed> = dropped.iter().map(|(p, s)| index(*p, s)).collect();
+        let nowhere = score(terms, &docs).1;
+        words_nowhere.retain(|w| nowhere.contains(w));
+    }
     let mut order: Vec<(f64, usize)> = scores
         .iter()
         .zip(&pieces)
@@ -413,6 +438,12 @@ fn opening(section: &Section) -> String {
     format!("{} {text}", plain(title))
 }
 
+/// The words of a section's text, without marks and link addresses.
+fn words_of(section: &Section) -> HashSet<String> {
+    let text = section.text.lines().map(without_links).collect::<Vec<_>>().join("\n").to_lowercase();
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
 /// The telling part of a path or address.
 fn page_name(page: &str) -> String {
     let path = page.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or(page, |(_, p)| p);
@@ -422,18 +453,28 @@ fn page_name(page: &str) -> String {
 fn matching_lines(matcher: &LineMatcher, repo: &str, pages: &[DocPage]) -> DocMatches {
     let mut found = DocMatches::default();
     for page in pages {
-        let hits: Vec<Value> = page
-            .text
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| matcher.is_match(line))
-            .map(|(i, line)| {
-                json!({ "line": i + 1, "text": line, "breadcrumb": format!("Source: {}", page.url) })
-            })
-            .collect();
-        found.lines_matched += hits.len();
         // Many hits come in pieces, so that no row is too long to show.
-        for some in hits.chunks(40) {
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut size = ROW_GOAL;
+        for (i, line) in page.text.lines().enumerate().filter(|(_, line)| matcher.is_match(line)) {
+            found.lines_matched += 1;
+            if found.lines_matched > MAX_HITS {
+                continue;
+            }
+            let hit = json!({ "line": i + 1, "text": line, "breadcrumb": format!("Source: {}", page.url) });
+            // Longer lines are cut before they are shown.
+            let shown: String = line.chars().take(MAX_LINE_LEN).collect();
+            let bytes = json!(shown).to_string().len() + page.url.len() + 60;
+            if size + bytes > ROW_GOAL || rows.last().is_none_or(|r| r.len() >= 40) {
+                rows.push(Vec::new());
+                size = 0;
+            }
+            size += bytes;
+            if let Some(row) = rows.last_mut() {
+                row.push(hit);
+            }
+        }
+        for some in rows {
             found.rows.push(json!({
                 "repo": repo,
                 "page": page.page,
@@ -450,8 +491,15 @@ fn matching_lines(matcher: &LineMatcher, repo: &str, pages: &[DocPage]) -> DocMa
 
 // ----------------------------------------------------------------- sections
 
+/// Bytes of matching lines in one row, far below the size of an answer.
+const ROW_GOAL: usize = 10_000;
 const SECTION_GOAL: usize = 1_200;
 const SECTION_MAX: usize = 2_400;
+/// Each section repeats the headings above it, so a page must not be able to
+/// make them long or its sections countless.
+const MAX_HEADING: usize = 200;
+const MAX_HEADINGS: usize = 400;
+const MAX_SECTIONS: usize = 5_000;
 
 #[derive(Debug, PartialEq)]
 struct Section {
@@ -545,13 +593,14 @@ fn sections(page: &DocPage) -> Vec<Section> {
     let mut above: Vec<(usize, String)> = Vec::new();
     let mut anchor = String::new();
     let mut anchors: HashMap<String, usize> = HashMap::new();
+    let mut headings = 0;
     let mut i = 0;
     if lines.first().is_some_and(|l| l.trim_end() == "---")
         && let Some(end) = lines.iter().skip(1).position(|l| l.trim_end() == "---")
     {
         for line in &lines[1..=end] {
-            if let Some(title) = line.strip_prefix("title:") {
-                above.push((0, title.trim().trim_matches(['"', '\'']).to_string()));
+            if above.is_empty() && let Some(title) = line.strip_prefix("title:") {
+                above.push((0, shorten(title.trim().trim_matches(['"', '\'']), MAX_HEADING)));
             }
         }
         i = end + 2;
@@ -561,9 +610,10 @@ fn sections(page: &DocPage) -> Vec<Section> {
     let mut flush = |from: usize, to: usize, above: &[(usize, String)], anchor: &str| {
         let mut names: Vec<&str> = above.iter().map(|(_, t)| t.as_str()).collect();
         names.dedup();
+        let heading = shorten(&names.join(" > "), MAX_HEADINGS);
         for (line, text) in cut(&lines[..to], from) {
             found.push(Section {
-                heading: names.join(" > "),
+                heading: heading.clone(),
                 anchor: anchor.to_string(),
                 line: line + 1,
                 text,
@@ -578,11 +628,18 @@ fn sections(page: &DocPage) -> Vec<Section> {
                 Some(_) => {}
             }
         }
-        if fence.is_none() && let Some((level, title, taken)) = heading_at(&lines, i, rst, adoc) {
+        // Past the limit the text is only cut by size, none of it is lost.
+        if fence.is_none() && headings < MAX_SECTIONS && let Some((level, title, taken)) = heading_at(&lines, i, rst, adoc) {
             flush(start, i, &above, &anchor);
-            let (title, slug) = title_and_anchor(&title);
+            headings += 1;
+            // Such a line is text that happens to begin like a heading.
+            let (title, slug) = if title.chars().count() > MAX_HEADING {
+                (shorten(&title, MAX_HEADING), String::new())
+            } else {
+                title_and_anchor(&title)
+            };
             let nth = anchors.entry(slug.clone()).or_default();
-            anchor = if *nth == 0 { slug } else { format!("{slug}-{nth}") };
+            anchor = if *nth == 0 || slug.is_empty() { slug } else { format!("{slug}-{nth}") };
             *nth += 1;
             above.retain(|(l, _)| *l < level);
             above.push((level, title));
@@ -763,5 +820,55 @@ mod tests {
         let names: Vec<_> = names.iter().map(|n| (n.to_string(), String::new())).collect();
         let scores = DocQuery::new("middleware routing", &Value::Null).unwrap().score_names(&names);
         assert!(scores[0] > scores[1] && scores[1] > scores[2] && scores[2] == 0.0, "{scores:?}");
+    }
+
+    /// One hostile page must not fill the memory or stop the clock: these took
+    /// gigabytes and seconds.
+    #[test]
+    fn a_page_made_to_blow_up_stays_small() {
+        let long_title = format!("# {}\n{}", "t".repeat(60_000), "## a\nword\n".repeat(20_000));
+        let many_titles = format!("---\n{}---\n{}", "title: tttttttt\n".repeat(5_000), "## a\nword\n".repeat(5_000));
+        for text in [long_title, many_titles] {
+            let pieces = sections(&page("a.md", &text));
+            let size: usize = pieces.iter().map(|s| s.heading.len() + s.anchor.len() + s.text.len()).sum();
+            assert!(size < 4_000_000, "{size}");
+            let kept = pieces.iter().map(|s| s.text.matches("word").count()).sum::<usize>();
+            assert_eq!(kept, text.matches("word").count(), "no text may be lost");
+        }
+        let started = std::time::Instant::now();
+        let line = format!("{}{}{}", "alpha ".repeat(80_000), "filler ".repeat(20), "bravo ".repeat(80_000));
+        assert!(!find("alpha bravo", &[page("a.md", &line)]).is_empty());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn pages_that_only_begin_alike_are_both_kept() {
+        let same = "# Limits\n\nThe limits below hold for every request that a client sends to the server, whatever its kind, its size and its origin, and they are checked before any other work is done on it, always.";
+        let pages = [page("docs/v1/limits.md", &format!("{same} Ten in a row.")), page("docs/v2/limits.md", &format!("{same} The zeppelin limit is nine."))];
+        let query = DocQuery::new("zeppelin limit", &Value::Null).unwrap();
+        let found = query.search("acme/zorb", &pages);
+        assert_eq!(found.rows[0]["page"], "docs/v2/limits.md");
+        assert!(found.words_nowhere.is_empty(), "{:?}", found.words_nowhere);
+        // A real copy is shown once, and what only its name has still counts.
+        let copies = [page("docs/one.md", same), page("docs/zeppelin.md", same)];
+        let found = query.search("acme/zorb", &copies);
+        assert_eq!(found.rows.len(), 1);
+        assert!(found.words_nowhere.is_empty(), "{:?}", found.words_nowhere);
+    }
+
+    #[test]
+    fn long_matching_lines_come_in_rows_that_fit() {
+        for line in ["needle ".repeat(90), format!("needle {}", "\u{6f22}".repeat(400))] {
+            let found = DocQuery::new("\"needle\"", &Value::Null).unwrap().search("a/b", &[page("a.md", &format!("{line}\n").repeat(45))]);
+            let hits: usize = found.rows.iter().map(|r| r["hits"].as_array().unwrap().len()).sum();
+            assert_eq!(hits, 45);
+            assert!(found.rows.len() > 1);
+            for row in &found.rows {
+                assert!(row.to_string().len() < 20_000, "{}", row.to_string().len());
+            }
+        }
+        let many = DocQuery::new("\"needle\"", &Value::Null).unwrap().search("a/b", &[page("a.md", &"needle\n".repeat(5_000))]);
+        assert_eq!(many.lines_matched, 5_000);
+        assert!(many.page(0, 5).warnings.iter().any(|w| w.contains("first 2000 of 5000")));
     }
 }
