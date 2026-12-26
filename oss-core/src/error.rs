@@ -115,6 +115,15 @@ impl ToolError {
     }
 
     pub fn to_json(&self) -> Value {
+        self.labeled_json(None)
+    }
+
+    /// The error as `engine` answers it: marked when its data is made up.
+    pub(crate) fn to_json_from(&self, engine: &dyn crate::SearchEngine) -> Value {
+        self.labeled_json(engine.samples_note())
+    }
+
+    fn labeled_json(&self, samples: Option<&str>) -> Value {
         let mut v = serde_json::json!({
             "error": {
                 "code": self.code(),
@@ -124,6 +133,9 @@ impl ToolError {
                 "correction": self.correction(),
             }
         });
+        if let Some(samples) = samples {
+            v["samples"] = samples.into();
+        }
         // Error responses must meet the same output-hygiene bar as success
         // responses: attacker-controlled input is echoed in message/
         // input_echo, so strip control chars and escape bidi overrides here

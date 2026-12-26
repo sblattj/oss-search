@@ -12,6 +12,12 @@ cargo install oss-mcp oss-cli
 cargo install --git https://github.com/sblattj/oss-search oss-mcp   # any commit
 ```
 
+Every channel starts the same way: without arguments the program searches the
+real sources, or the local index when one is built. The npm shim and the MCP
+registry entry add no arguments of their own. Made-up samples only come with
+`--engine samples`, and every answer then says so. To check an install, run one
+real search and one with `--engine samples`.
+
 ## crates.io
 
 A registry tarball cannot contain path dependencies, so every non-dev

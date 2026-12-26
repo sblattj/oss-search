@@ -16,6 +16,11 @@ pub const BYTE_CAP: usize = 25_000;
 /// The part of that which text around the rows may take.
 const NOTICE_CAP: usize = 8_000;
 
+/// [`call_tool`] with an error already in the form callers read.
+pub fn answer(engine: &dyn SearchEngine, name: &str, arguments: Option<Value>) -> Result<Value, Value> {
+    call_tool(engine, name, arguments).map_err(|e| e.to_json_from(engine))
+}
+
 pub fn call_tool(
     engine: &dyn SearchEngine,
     name: &str,
@@ -196,6 +201,7 @@ fn finish(
     let backend_status = statuses.unwrap_or_else(|| engine.backend_status(tool));
     let incomplete = partial.then(|| incomplete_text(&backend_status));
     let envelope = Envelope {
+        samples: engine.samples_note(),
         results,
         total: Some(total),
         total_grows,
@@ -229,6 +235,7 @@ mod tests {
         for _ in 0..=sizes.len() {
             let out = EngineOutput::window(&rows, offset, limit, Value::clone);
             let envelope = Envelope {
+                samples: None,
                 results: out.results,
                 total: Some(out.total),
                 total_grows: false,

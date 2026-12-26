@@ -16,7 +16,7 @@ fn is_direction_char(c: char) -> bool {
 /// The raw lines that answer `requests`, after the handshake.
 fn answers(requests: &[String]) -> Vec<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_oss-mcp"))
-        .args(["--engine", "stub"])
+        .args(["--engine", "samples"])
         .env("OSS_SEARCH_HOME", NO_HOTSET_HOME)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

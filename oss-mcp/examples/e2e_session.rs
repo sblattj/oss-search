@@ -189,6 +189,7 @@ fn main() {
     );
 
     let mut child = Command::new(&bin)
+        .args(["--engine", "samples"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file))

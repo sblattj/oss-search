@@ -148,6 +148,7 @@ fn main() {
     for (i, (tool, args)) in cases.iter().enumerate() {
         let t = Instant::now();
         let out = Command::new(&bin)
+            .args(["--engine", "samples"])
             .args(args)
             .stdin(Stdio::null())
             .output()

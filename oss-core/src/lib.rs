@@ -8,7 +8,7 @@ mod schema;
 mod shaping;
 mod stub;
 
-pub use dispatch::{call_tool, BYTE_CAP};
+pub use dispatch::{answer, call_tool, BYTE_CAP};
 pub use engine::{cursor_offset, malformed_cursor, EngineOutput, SearchEngine};
 pub use envelope::{wire_len, BackendState, BackendStatus, Envelope, FewerWords, MAX_REQUEST_ID};
 pub use error::ToolError;
@@ -24,4 +24,4 @@ pub use shaping::{
     MAX_CONTEXT_LINES, MAX_LINE_LEN, MIN_CONTEXT_LINES,
 };
 pub use line_matcher::LineMatcher;
-pub use stub::StubEngine;
+pub use stub::{StubEngine, SAMPLES_NOTE};

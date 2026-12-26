@@ -59,8 +59,8 @@ cargo build --release
 
 ## Quickstart (CLI)
 
-`oss-cli` mirrors the 7-tool surface one-to-one (offline stub engine by
-default; `--live` switches to the real backends):
+`oss-cli` mirrors the 7-tool surface one-to-one and searches the real sources
+without any setting (see [What answers](#what-answers)):
 
 ```sh
 # Probe-writing and query-syntax playbook — offline, zero setup
@@ -70,7 +70,7 @@ oss-cli guide
 oss-cli search-repos --query "express" --limit 5
 
 # Code search by distinctive idioms (federated; GITHUB_TOKEN unlocks the github backend)
-GITHUB_TOKEN=... oss-cli --live search-code --probe "retry_with_backoff" --limit 3
+GITHUB_TOKEN=... oss-cli search-code --probe "retry_with_backoff" --limit 3
 ```
 
 All commands emit the same structured JSON envelope (`results`, `total`,
@@ -80,8 +80,9 @@ All commands emit the same structured JSON envelope (`results`, `total`,
 
 `oss-mcp` speaks MCP over stdio. Invocation safety: `--help` / `--version`
 print and exit 0 without ever starting the server; unknown arguments exit 2
-with usage instead of silently serving a stub; with no arguments it serves
-until stdin closes.
+with usage; with no arguments it searches the real sources and serves until
+stdin closes. `GITHUB_TOKEN` is optional: it adds GitHub code search and raises
+GitHub's limits.
 
 Claude Code — `.mcp.json` at the project root (use the absolute path your
 install produced, or the `npx` form):
@@ -91,7 +92,6 @@ install produced, or the `npx` form):
   "mcpServers": {
     "oss-search": {
       "command": "/Users/YOU/.cargo/bin/oss-mcp",
-      "args": ["--live"],
       "env": { "GITHUB_TOKEN": "ghp_..." }
     }
   }
@@ -105,7 +105,7 @@ npx form (no absolute path needed):
   "mcpServers": {
     "oss-search": {
       "command": "npx",
-      "args": ["-y", "oss-search", "--live"],
+      "args": ["-y", "oss-search"],
       "env": { "GITHUB_TOKEN": "ghp_..." }
     }
   }
@@ -121,7 +121,6 @@ expanded inside the JSON — use the absolute path):
   "mcpServers": {
     "oss-search": {
       "command": "/Users/YOU/.cargo/bin/oss-mcp",
-      "args": ["--live"],
       "env": { "GITHUB_TOKEN": "ghp_..." }
     }
   }
@@ -135,7 +134,7 @@ opencode — `opencode.json` at the project root:
   "mcp": {
     "oss-search": {
       "type": "local",
-      "command": ["oss-mcp", "--live"],
+      "command": ["oss-mcp"],
       "environment": { "GITHUB_TOKEN": "ghp_..." },
       "enabled": true
     }
@@ -143,9 +142,25 @@ opencode — `opencode.json` at the project root:
 }
 ```
 
-`--live` enables the remote backends (GitHub REST code and repository search,
-grep.app via its MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms, npms.io);
-without it `oss-mcp` serves an offline stub. `oss_search_repos` draws
+### What answers
+
+`oss-mcp`, `oss-cli` and the npm shim follow the same rules:
+
+| Start | Without a local index | With one (`oss-cli hotset build`) |
+|---|---|---|
+| no setting | remote sources | the local index |
+| `--live` | remote sources | the local index and the remote sources |
+| `--engine live` | remote sources | remote sources |
+| `--engine hotset` | exits with an error | the local index |
+| `--engine samples` | made-up samples | made-up samples |
+
+The remote sources are GitHub REST code and repository search, grep.app via its
+MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms and npms.io. The samples are
+for trying out the tools without a network: the repositories in them do not
+exist, and every answer and error says so in its `samples` field. They were the
+default before 0.6.0, and `--engine stub` still names them.
+
+`oss_search_repos` draws
 candidates from npms.io (npm packages) and GitHub repository search (any
 language) and scores both with the same per-signal model; a GitHub-only repo
 has no dependents signal, so it is scored on stars, recency, and license.

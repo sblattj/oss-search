@@ -5,9 +5,8 @@
 //! runtime, so every engine call goes through `spawn_blocking` (the same
 //! contract oss-mcp follows).
 
-use std::sync::Arc;
 
-use oss_core::{call_tool, SearchEngine};
+use oss_core::call_tool;
 use oss_live::{LiveEngine, LiveEngineConfig};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, method, path, query_param, query_param_contains};
@@ -1252,16 +1251,6 @@ async fn guide_is_static_and_describes_grammar() {
     assert!(row["query_grammar"]["text_dialect"]["filters"].is_object());
     // zero network calls for the guide
     assert_eq!(server.received_requests().await.unwrap().len(), 0);
-}
-
-// -------------------------------------------------- engine selection wiring
-
-#[test]
-fn stub_stays_default_and_live_is_separate() {
-    // the trait object must be constructible for both engines; stub without
-    // any network, live without contacting anything at construction time
-    let stub: Arc<dyn SearchEngine> = Arc::new(oss_core::StubEngine::new());
-    assert!(!stub.backend_status("oss_guide").is_empty());
 }
 
 #[tokio::test]

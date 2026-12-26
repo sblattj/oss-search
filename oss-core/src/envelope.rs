@@ -56,6 +56,9 @@ pub struct FewerWords {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Envelope<T> {
+    /// Present when the rows are made up; says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<&'static str>,
     pub results: Vec<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
@@ -132,6 +135,7 @@ impl<T: Serialize + Clone> Envelope<T> {
         let total = self.total.unwrap_or(self.results.len() as u64);
         let fits = |k: usize, note: &str| -> bool {
             let probe = Envelope {
+                samples: self.samples,
                 results: self.results[..k].to_vec(),
                 total: Some(total),
                 total_grows: self.total_grows,
@@ -196,6 +200,7 @@ mod tests {
             .map(|n| serde_json::json!({ "blob": "x".repeat(*n), "n": n }))
             .collect();
         Envelope {
+            samples: None,
             results,
             total: Some(sizes.len() as u64),
             total_grows: false,

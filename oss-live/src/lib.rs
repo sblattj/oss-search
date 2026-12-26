@@ -26,6 +26,7 @@ mod guide;
 pub mod hotset;
 mod profile;
 mod repo_search;
+pub mod select;
 mod shorter_search;
 mod status;
 mod util;

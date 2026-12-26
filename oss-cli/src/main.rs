@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use oss_core::{call_tool, sanitize_str, shorten, SanitizeReport, SearchEngine, StubEngine, BYTE_CAP};
+use oss_core::{answer, sanitize_str, shorten, SanitizeReport, BYTE_CAP};
+use oss_live::select::{open_engine, parse_engine_flag, EngineFlag};
 use serde_json::{json, Value};
 
 mod hotset;
@@ -9,10 +10,15 @@ use hotset::HotsetAction;
 #[derive(Parser)]
 #[command(name = "oss-cli", version, about = "Agent-facing OSS search over the 7-tool surface")]
 struct Cli {
-    /// Use the live engine (real backends: github, grep.app, npms.io,
-    /// ecosyste.ms, deps.dev). Default is the offline stub engine.
+    /// With a local index: also ask the remote sources (GitHub, grep.app,
+    /// Sourcegraph, npms.io, ecosyste.ms, deps.dev). Without one this is
+    /// already the default.
     #[arg(long)]
     live: bool,
+    /// Force an engine: live (remote sources only), hotset (local index only)
+    /// or samples (made-up data for trying out the tools; every answer says so).
+    #[arg(long, value_name = "ENGINE", value_parser = parse_engine_flag)]
+    engine: Option<EngineFlag>,
     #[command(subcommand)]
     command: Command,
 }
@@ -268,23 +274,19 @@ fn main() {
         std::process::exit(code);
     }
     let (tool, args) = args_for(&cli.command);
-    let engine: Box<dyn SearchEngine> = if cli.live {
-        if std::env::var("GITHUB_TOKEN").map_or(true, |t| t.is_empty())
-            && std::env::var("GITHUB_TOKEN_COMMAND").map_or(true, |t| t.trim().is_empty())
-        {
-            eprintln!(
-                "warning: GITHUB_TOKEN is not set; GitHub code search requires auth and will answer 401 (unauthenticated contents/tree budget is 60/hr)"
-            );
-        }
-        Box::new(oss_live::LiveEngine::new())
-    } else {
-        Box::new(StubEngine::new())
-    };
-    match call_tool(engine.as_ref(), &tool, Some(args)) {
+    let opened = open_engine(cli.live, cli.engine).unwrap_or_else(|problem| {
+        eprintln!("error: {problem}");
+        std::process::exit(2);
+    });
+    match answer(opened.engine.as_ref(), &tool, Some(args)) {
         Ok(payload) => {
-            // stdout stays pure JSON; a person at a terminal gets the two
-            // things that change how far to trust the answer on stderr too.
-            for text in [&payload["incomplete"], &payload["fewer_words"]["note"]] {
+            // stdout stays pure JSON; a person at a terminal gets the things
+            // that change how far to trust the answer on stderr too. An error
+            // is alone on stderr, so it can be parsed.
+            for warning in &opened.warnings {
+                eprintln!("warning: {warning}");
+            }
+            for text in [&payload["samples"], &payload["incomplete"], &payload["fewer_words"]["note"]] {
                 if let Some(text) = text.as_str() {
                     eprintln!("note: {text}");
                 }
@@ -292,8 +294,25 @@ fn main() {
             println!("{}", render(&payload));
         }
         Err(e) => {
-            eprintln!("{}", render(&e.to_json()));
+            eprintln!("{}", render(&e));
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Indenting turns an answer that just fits into one that does not.
+    #[test]
+    fn an_answer_is_indented_only_while_it_fits() {
+        let answer = |rows: usize| json!({"results": vec![json!({"path": "a/b.rs", "type": "blob"}); rows]});
+        assert!(render(&answer(10)).contains("\n  "));
+        let large = answer(600);
+        assert!(serde_json::to_string_pretty(&large).unwrap().len() > BYTE_CAP);
+        let text = render(&large);
+        assert!(text.len() < BYTE_CAP, "{} bytes", text.len());
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), large);
     }
 }

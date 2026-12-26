@@ -13,9 +13,11 @@ This package contains no compiled code and has **zero runtime dependencies**. On
 ## Run once
 
 ```sh
-npx oss-search            # speaks MCP over stdio
-npx oss-search --live     # enable remote backends (GitHub code search, grep.app, deps.dev, ...)
+npx oss-search                     # speaks MCP over stdio, searches GitHub, grep.app, Sourcegraph, npms.io, ...
+npx oss-search --engine samples    # made-up data for trying it out; every answer says so
 ```
+
+With a local index built by `oss-cli hotset build`, that index answers instead; add `--live` to ask the remote sources too. Arguments go to `oss-mcp` unchanged. Set `GITHUB_TOKEN` to add GitHub code search.
 
 ## Install globally
 
