@@ -10,6 +10,7 @@ mod http;
 mod npms;
 mod nuget;
 mod packages;
+mod page_fetch;
 mod pypi;
 mod rate;
 mod raw_file;
@@ -37,6 +38,7 @@ pub use github::{
 };
 pub use github_content::{
     GithubContentClient, GhFileContent, GhTree, GhTreeEntry, GITHUB_CONTENT_RPH, GITHUB_CONTENT_RPM,
+    TEXTS_PER_REQUEST,
 };
 pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_BASE};
 pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
@@ -44,6 +46,9 @@ pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
 pub use nuget::{NugetClient, NUGET_BASE};
 pub use packages::{PackageHit, PackageOrder, PackagePage, Registry, PACKAGE_USER_AGENT};
 pub use pypi::{is_gone, PypiClient};
+pub use page_fetch::{
+    encode_path, follow_link, is_public_page, same_site, web_address, Page, PageError, PageFetcher, RequestBudget, PAGE_TIMEOUT,
+};
 pub use rate::RateLimiter;
 pub use raw_file::{RawFileClient, GITHUB_RAW_BASE};
 pub use sourcegraph::{SourcegraphClient, SOURCEGRAPH_BASE, SOURCEGRAPH_DEADLINE};

@@ -151,14 +151,6 @@ pub fn repo_from_link(link: &str) -> Option<(String, String)> {
     Some((host.to_string(), path.to_string()))
 }
 
-/// A probe like `/foo[Cc]lose/` is a regex probe; the slashes delimit.
-pub fn strip_probe_delimiters(probe: &str) -> (&str, bool) {
-    match probe.strip_prefix('/').and_then(|i| i.strip_suffix('/')) {
-        Some(inner) if !inner.is_empty() => (inner, true),
-        _ => (probe, false),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,13 +246,10 @@ mod tests {
     }
 
     #[test]
-    fn split_repo_and_probes() {
+    fn split_repo_needs_owner_and_name() {
         assert_eq!(split_repo("a/b"), Some(("a", "b")));
         assert_eq!(split_repo("a/b/c"), None);
         assert_eq!(split_repo("nobody"), None);
-        assert_eq!(strip_probe_delimiters("/foo[dD]/"), ("foo[dD]", true));
-        assert_eq!(strip_probe_delimiters("spawn_worker"), ("spawn_worker", false));
-        assert_eq!(strip_probe_delimiters("/"), ("/", false));
     }
 
     #[test]

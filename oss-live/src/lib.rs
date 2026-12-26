@@ -55,7 +55,8 @@ use oss_rank::Ranker;
 #[derive(Debug, Clone)]
 pub struct LiveEngineConfig {
     pub github_api_base: String,
-    /// Where files are served as plain text, to find the lines of a match.
+    /// GitHub's raw file server: finds the lines of a match and reads the pages
+    /// of a docs folder.
     pub github_raw_base: String,
     /// Base of the supported grep.app MCP endpoint (`mcp.grep.app`), not the
     /// legacy bot-gated `grep.app/api/search`.
@@ -63,6 +64,9 @@ pub struct LiveEngineConfig {
     pub sourcegraph_base: String,
     pub npms_base: String,
     pub ecosystems_repos_base: String,
+    /// Docs sites answered by another server (tests only): host name to base
+    /// address. Every other host keeps every safety check.
+    pub docs_site_stand_ins: HashMap<String, String>,
     pub ecosystems_packages_base: String,
     pub deps_dev_base: String,
     pub crates_io_base: String,
@@ -113,6 +117,7 @@ impl Default for LiveEngineConfig {
             sourcegraph_base: SOURCEGRAPH_BASE.to_string(),
             npms_base: NPMS_BASE.to_string(),
             ecosystems_repos_base: REPOS_BASE.to_string(),
+            docs_site_stand_ins: HashMap::new(),
             ecosystems_packages_base: PACKAGES_BASE.to_string(),
             deps_dev_base: DEPS_DEV_BASE.to_string(),
             crates_io_base: CRATES_IO_BASE.to_string(),
@@ -142,6 +147,7 @@ impl LiveEngineConfig {
             sourcegraph_base: base.clone(),
             npms_base: base.clone(),
             ecosystems_repos_base: base.clone(),
+            docs_site_stand_ins: HashMap::new(),
             ecosystems_packages_base: base.clone(),
             deps_dev_base: base.clone(),
             crates_io_base: base.clone(),
@@ -176,6 +182,9 @@ pub(crate) struct Inner {
     pub github_token: oss_facade::GithubToken,
     pub last_status: Mutex<HashMap<String, Vec<BackendStatus>>>,
     pub code_answers: Mutex<code_search::Recent>,
+    pub pages: oss_facade::PageFetcher,
+    pub github_raw_base: String,
+    pub docs_read: Mutex<docs::Recent>,
     /// The engine's private runtime. Dropping a runtime blocks (joins its
     /// worker threads), which panics inside an async context — `Drop for
     /// Inner` moves the teardown to a dedicated thread instead.
@@ -289,6 +298,9 @@ impl LiveEngine {
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),
                 code_answers: Mutex::default(),
+                pages: oss_facade::PageFetcher::with_stand_ins(config.docs_site_stand_ins),
+                github_raw_base: config.github_raw_base,
+                docs_read: Mutex::default(),
                 runtime: None,
             }
         });
@@ -340,7 +352,7 @@ fn untouched_status(tool: &str) -> Vec<BackendStatus> {
         "oss_search_code" => &["github", "grep.app", "sourcegraph"],
         "oss_repo_profile" => &["ecosyste.ms", "deps.dev"],
         "oss_repo_tree" | "oss_fetch_file" => &["github-contents"],
-        "oss_fetch_docs" => &["ecosyste.ms", "github-contents"],
+        "oss_fetch_docs" => &["ecosyste.ms", "github-contents", "docs-site"],
         _ => &[],
     };
     backends

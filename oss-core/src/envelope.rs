@@ -39,6 +39,23 @@ pub struct FewerWords {
     pub note: String,
 }
 
+/// Pages that are known but not in the answer, for a reader to choose from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherPages {
+    /// How many there are, and how to open one.
+    pub note: String,
+    /// Best guess first.
+    pub pages: Vec<OtherPage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Path in the repository, or a web address.
+    pub page: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Envelope<T> {
     pub results: Vec<T>,
@@ -55,6 +72,12 @@ pub struct Envelope<T> {
     /// Present only when the results do not match every word searched for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fewer_words: Option<FewerWords>,
+    /// What was left unread, and why. Absent when there is nothing to say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<String>,
+    /// Present only when the answer is weak or empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_pages: Option<OtherPages>,
     pub backend_status: Vec<BackendStatus>,
     pub warnings: Vec<String>,
     pub truncated: bool,
@@ -80,6 +103,9 @@ impl<T: Serialize + Clone> Envelope<T> {
             let short = |text: &mut String| *text = shorten(text, max);
             self.incomplete.iter_mut().for_each(short);
             self.warnings.iter_mut().for_each(short);
+            self.not_read.iter_mut().for_each(short);
+            // A shortened address opens nothing, so only the titles give way.
+            self.other_pages.iter_mut().flat_map(|o| &mut o.pages).filter_map(|p| p.title.as_mut()).for_each(short);
             self.backend_status.iter_mut().filter_map(|s| s.detail.as_mut()).for_each(short);
             if let Some(words) = &mut self.fewer_words {
                 words.used.iter_mut().for_each(short);
@@ -105,6 +131,8 @@ impl<T: Serialize + Clone> Envelope<T> {
                 partial: self.partial,
                 incomplete: self.incomplete.clone(),
                 fewer_words: self.fewer_words.clone(),
+                not_read: self.not_read.clone(),
+                other_pages: self.other_pages.clone(),
                 backend_status: self.backend_status.clone(),
                 warnings: self.warnings.clone(),
                 truncated: true,
@@ -169,6 +197,8 @@ mod tests {
             partial: false,
             incomplete: None,
             fewer_words: None,
+            not_read: vec![],
+            other_pages: None,
             backend_status: vec![BackendStatus::ok("stub")],
             warnings: vec![],
             truncated: false,

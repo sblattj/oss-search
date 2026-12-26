@@ -108,7 +108,7 @@ enum Command {
         #[arg(long)]
         line_end: Option<u64>,
     },
-    #[command(about = "Search project docs with Source: breadcrumbs")]
+    #[command(about = "Search a project's README, docs files and llms.txt site")]
     FetchDocs {
         #[arg(long)]
         repo: String,
@@ -116,6 +116,10 @@ enum Command {
         pattern: String,
         #[arg(long)]
         docs_host: Option<String>,
+        #[arg(long)]
+        limit: Option<u64>,
+        #[arg(long)]
+        cursor: Option<String>,
     },
     #[command(about = "Probe-writing and query-syntax playbook")]
     Guide {},
@@ -236,11 +240,15 @@ fn args_for(command: &Command) -> (String, Value) {
             repo,
             pattern,
             docs_host,
+            limit,
+            cursor,
         } => {
             let mut m = serde_json::Map::new();
             m.insert("repo".into(), json!(repo));
             m.insert("pattern".into(), json!(pattern));
             put(&mut m, "docs_host", opt_str(docs_host));
+            put(&mut m, "limit", limit.map(|n| json!(n)));
+            put(&mut m, "cursor", opt_str(cursor));
             ("oss_fetch_docs".into(), Value::Object(m))
         }
         Command::Guide {} => ("oss_guide".into(), json!({})),

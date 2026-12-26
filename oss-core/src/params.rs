@@ -126,6 +126,13 @@ pub struct FetchDocsParams {
     pub repo: String,
     pub pattern: String,
     pub docs_host: Option<String>,
+    #[serde(default = "docs_default_limit")]
+    pub limit: u64,
+    pub cursor: Option<String>,
+}
+
+fn docs_default_limit() -> u64 {
+    5
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -389,7 +396,7 @@ impl ToolParams for FetchFileParams {
 impl ToolParams for FetchDocsParams {
     const TOOL: &'static str = "oss_fetch_docs";
     fn known_fields() -> &'static [&'static str] {
-        &["repo", "pattern", "docs_host"]
+        &["repo", "pattern", "docs_host", "limit", "cursor"]
     }
 
     fn validate(self, input: Value) -> Result<Self, ToolError> {
@@ -397,7 +404,15 @@ impl ToolParams for FetchDocsParams {
             return Err(invalid(
                 "pattern",
                 "pattern must not be empty".to_string(),
-                "pass a text substring or /regex/, e.g. \"early close\"",
+                "pass words, a \"quoted phrase\" or /regex/, e.g. early close",
+                input,
+            ));
+        }
+        if !(1..=20).contains(&self.limit) {
+            return Err(invalid(
+                "limit",
+                format!("limit must be 1..=20, got {}", self.limit),
+                "use limit <= 20, or page with cursor",
                 input,
             ));
         }

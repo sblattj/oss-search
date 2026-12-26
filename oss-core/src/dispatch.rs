@@ -7,7 +7,7 @@ use crate::params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams,
     RepoTreeParams, ResponseFormat, SearchCodeParams, SearchReposParams, ToolParams,
 };
-use crate::shaping::{apply_response_format, sanitize_rows};
+use crate::shaping::{apply_response_format, sanitize_rows, sanitize_str, SanitizeReport};
 use crate::TOOL_NAMES;
 
 pub const BYTE_CAP: usize = 25_000;
@@ -140,7 +140,7 @@ fn move_back(cursor: &str, rows: usize) -> String {
 
 /// Enough of a row to look it up another way.
 fn row_name(row: &Value) -> String {
-    let parts: Vec<String> = ["repo", "path"]
+    let parts: Vec<String> = ["repo", "path", "page"]
         .iter()
         .filter_map(|key| row[*key].as_str())
         .map(|text| text.chars().take(300).collect())
@@ -165,12 +165,20 @@ fn finish(
         end_cursor,
         fewer_words,
         statuses,
+        mut warnings,
+        mut not_read,
+        mut other_pages,
     } = out;
     if let Some(fmt) = fmt {
         apply_response_format(&mut results, tool, mode, fmt);
     }
-    let report = sanitize_rows(&mut results);
-    let mut warnings = Vec::new();
+    let mut report = sanitize_rows(&mut results);
+    // Titles and file names are other people's text too.
+    let pages = other_pages.iter_mut().flat_map(|o| &mut o.pages);
+    let names = pages.flat_map(|p| p.title.iter_mut().chain([&mut p.page]));
+    for text in names.chain(&mut not_read).chain(&mut warnings) {
+        *text = sanitize_str(text, &mut report);
+    }
     if report.bidi_escaped > 0 {
         warnings.push(format!(
             "output sanitized: {} bidi override character(s) replaced with visible <U+XXXX> markers",
@@ -192,7 +200,10 @@ fn finish(
     } else {
         None
     };
-    let backend_status = statuses.unwrap_or_else(|| engine.backend_status(tool));
+    let mut backend_status = statuses.unwrap_or_else(|| engine.backend_status(tool));
+    for detail in backend_status.iter_mut().filter_map(|s| s.detail.as_mut()) {
+        *detail = sanitize_str(detail, &mut SanitizeReport::default());
+    }
     let incomplete = partial.then(|| incomplete_text(&backend_status));
     let envelope = Envelope {
         results,
@@ -202,6 +213,8 @@ fn finish(
         partial,
         incomplete,
         fewer_words,
+        not_read,
+        other_pages,
         backend_status,
         warnings,
         truncated: false,
@@ -235,6 +248,8 @@ mod tests {
                 partial: false,
                 incomplete: None,
                 fewer_words: None,
+                not_read: vec![],
+                other_pages: None,
                 backend_status: vec![BackendStatus::ok("stub")],
                 warnings: vec![],
                 truncated: false,

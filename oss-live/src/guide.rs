@@ -14,7 +14,7 @@ pub fn guide_document() -> Value {
             "oss_repo_profile: one-repo brief (ecosyste.ms + deps.dev merged)",
             "oss_repo_tree: file map via the GitHub trees API before guessing any path",
             "oss_fetch_file: byte-exact file read via the GitHub contents API, prefer line_range",
-            "oss_fetch_docs: readme search via ecosyste.ms metadata + GitHub raw contents, with Source: breadcrumbs",
+            "oss_fetch_docs: how do I do X with this project? Passages from its README, docs files and llms.txt site pages, ranked by the words of the question; \"quoted phrase\" or /regex/ for matching lines; not_read = what was left out, other_pages = what to open when the answer is weak",
         ],
         "query_grammar": {
             "text_dialect": {
@@ -67,6 +67,7 @@ pub fn guide_document() -> Value {
             "nuget": ".NET package search, at the address NuGet's service list gives",
             "ecosyste.ms": "repo/package metadata incl. dependents, stars, last push; 5000 req/hour per IP per service",
             "deps.dev": "exact package/version/advisory lookup across 7 systems",
+            "docs-site": "the llms.txt of the homepage a project names (or docs_host) and the text pages it lists; public https only, no login, no web pages (HTML)",
             "github-contents": "trees + contents APIs; 5000 req/hour authenticated, 60/hour anonymous; files <= 1 MB",
         },
         "rate_limit_traps": "an empty result set with an error backend_status is a fetch failure, not a negative finding; partial=true means at least one backend failed while others answered",
