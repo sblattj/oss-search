@@ -465,7 +465,10 @@ impl BackendClient for SourcegraphClient {
             .take()
             .map(|e| format!("Sourcegraph reported an error: {e}"))
             .or_else(|| {
-                let parts = [state.ran_out_of_time.take(), state.not_searched.take()];
+                // It says when it is through. Cut off on the way, or too long.
+                let no_end = !state.searched && !state.done;
+                let no_end = no_end.then(|| "its answer stopped before the end".to_string());
+                let parts = [state.ran_out_of_time.take(), state.not_searched.take(), no_end];
                 let what = parts.into_iter().flatten().collect::<Vec<_>>().join("; ");
                 if what.is_empty() {
                     return None;
@@ -539,6 +542,18 @@ mod tests {
         ResponseTemplate::new(200)
             .insert_header("content-type", "text/event-stream")
             .set_body_string(body.to_string())
+    }
+
+    /// It always ends its answer, so this one was cut off on the way.
+    #[tokio::test]
+    async fn answer_without_an_end_is_not_nothing_found() {
+        for body in ["", "event: progress\ndata: {\"done\":false}\n\n"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).respond_with(sse(body)).mount(&server).await;
+            let client = SourcegraphClient::with_base(server.uri(), None);
+            let resp = client.search_code("foo", &Filters::default()).await.unwrap();
+            assert_ne!(resp.status, Status::Ok, "{body:?}");
+        }
     }
 
     #[test]

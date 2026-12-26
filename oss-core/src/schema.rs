@@ -33,7 +33,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 30 },
                     "cursor": { "type": "string", "description": "Opaque cursor from a previous response's next_cursor." },
                     "fields": { "type": "array", "items": { "type": "string", "enum": ["what", "catch", "license", "recency", "stars", "urls"] }, "description": "Subset to return per row. Omitted fields still count toward total." },
-                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = narration rows; detailed adds follow-up-call fields (catch, recency details, urls)." }
+                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "description": "detailed (also when left out) = every field; concise = narration rows, without follow-up-call fields (catch, recency details, urls)." }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -55,7 +55,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "exclude_known": { "type": "string", "description": "Local corpus dir; marks repos already owned." },
                     "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "How long to wait for a source. Several probes get 5 s more in total. A source that takes longer is left out and named in backend_status and incomplete. The public Sourcegraph usually is, so by default expect no rows of it; ask for them with e.g. 30." },
                     "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same (wait_seconds may differ). Every row comes once. Paging reaches GitHub's first 1,000 matches for one probe, shared between several probes, plus what the other sources gave; backend_status says when there was more, and which probe or source failed and was left out. A row counts the matches read up to its page." },
-                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = aggregation rows only; detailed adds sample evidence and snippet lines." }
+                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "description": "detailed (also when left out) = every field; concise leaves out sample evidence, links and the lines around a match." }
                 },
                 "required": ["probes"],
                 "additionalProperties": false

@@ -58,6 +58,11 @@ impl Probe {
         !self.is_regex && self.pattern.trim().contains(char::is_whitespace)
     }
 
+    /// The line as a row shows it.
+    pub fn show(&self, line: &str) -> String {
+        around(line, self.finds.find(line).map_or(0, |found| found.start()))
+    }
+
     fn first_match<'a>(
         &self,
         lines: impl Iterator<Item = (Option<u64>, &'a str)>,

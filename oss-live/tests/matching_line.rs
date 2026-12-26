@@ -566,6 +566,7 @@ async fn number_of_an_older_copy_that_cannot_be_checked_says_so() {
         let row = &out["results"][0];
         assert_eq!(row["match_line"], json!(4), "{row}");
         assert!(row["note"].is_string(), "the warning goes with the number: {row}");
+        assert_eq!(row["snippet"], json!("spawn_zorb(2);"));
         let out = search(&server, json!({"probes": ["spawn_zorb"]})).await;
         assert_eq!(
             out["results"][0]["sample_evidence"],
@@ -659,4 +660,52 @@ async fn quoted_probe_counts_once_over_the_local_index_and_the_sources() {
     assert_eq!(row["hit_files"], json!(2), "{row}");
     assert_eq!(row["probes_hit"], json!(["\"pub fn spawn_zorb\""]), "{row}");
     assert_eq!(row["probe_breadth"], json!(1), "{row}");
+}
+
+/// The index cuts long lines at the end, the match can be behind that.
+#[tokio::test]
+async fn long_local_line_is_cut_around_the_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = format!("{}spawn_zorb();\n", "x ".repeat(400));
+    let engine: Engine = Arc::new(local(&dir, &[("acme/zorblat", "a.js", &line)]));
+    for (mode, field) in [("repos", "sample_evidence"), ("snippets", "snippet")] {
+        let out = ask(&engine, json!({"probes": ["spawn_zorb"], "mode": mode})).await.unwrap();
+        let shown = out["results"][0][field].as_str().unwrap();
+        assert!(shown.contains("x x spawn_zorb();") && shown.len() < 320, "{mode}: {shown}");
+    }
+}
+
+// ------------------------------------------- paging over a cut-off answer
+
+/// Sourcegraph gave some rows and stopped. Asked again it can give others, so
+/// a process that did not keep those rows must not go on with the cursor.
+#[tokio::test]
+async fn walk_over_a_cut_off_answer_needs_the_rows_it_started_with() {
+    let server = MockServer::start().await;
+    let row = r#"{"type":"content","repository":"github.com/acme/three","commit":"0123456789012345678901234567890123456789","path":"3.rs","lineMatches":[{"line":"spawn_zorb","lineNumber":0,"offsetAndLengths":[[0,10]]}]}"#;
+    let cut = format!(
+        "event: matches\ndata: [{row}]\n\nevent: progress\ndata: {{\"done\":true,\"skipped\":[{{\"reason\":\"shard-timeout\",\"title\":\"search timed out\",\"severity\":\"warn\"}}]}}\n\nevent: done\ndata: {{}}\n\n"
+    );
+    sourcegraph(&server, sourcegraph_events(&cut)).await;
+    github(&server, github_answer(&[("acme/one", "1.rs", &["spawn_zorb"])])).await;
+    others_find_nothing(&server).await;
+    for mode in ["repos", "snippets"] {
+        let first = live(&server).await;
+        let args = json!({"probes": ["spawn_zorb"], "mode": mode, "limit": 1});
+        let page = ask(&first, args.clone()).await.unwrap();
+        assert_eq!(page["total"], json!(2), "{page}");
+        let mut next = args;
+        next["cursor"] = page["next_cursor"].clone();
+        let rest = ask(&first, next.clone()).await.unwrap();
+        assert_ne!(rest["results"][0]["repo"], page["results"][0]["repo"]);
+
+        let ToolError::InvalidValue { field, message, correction, .. } =
+            ask(&live(&server).await, next).await.unwrap_err()
+        else {
+            panic!("not an invalid value")
+        };
+        assert_eq!(field, "cursor");
+        assert!(message.contains("sourcegraph"), "{message}");
+        assert!(correction.contains("wait_seconds: 30"), "{correction}");
+    }
 }

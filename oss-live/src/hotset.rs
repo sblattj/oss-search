@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use crate::LiveEngine;
 use crate::code_search::{query_error, Cursor};
-use crate::evidence::{LOOKUP_KEY, MAY_HAVE_MOVED};
+use crate::evidence::{Probe, LOOKUP_KEY, MAY_HAVE_MOVED};
 use crate::status;
 use crate::util::strip_probe_delimiters;
 
@@ -246,7 +246,7 @@ fn repo_rollup_rows(
                         "{}:{} ({MAY_HAVE_MOVED}) {} <- probe '{}'",
                         h.path,
                         m.line_no,
-                        m.line_text.trim(),
+                        m.line_text,
                         h.matched
                     )
                 })
@@ -276,7 +276,7 @@ fn snippet_rows(hits: &[FileHit]) -> Vec<Value> {
                 "start_line": 0,
                 "end_line": 0,
                 "match_line": first.line_no,
-                "snippet": first.line_text.trim(),
+                "snippet": first.line_text,
                 // The index can hold an older copy than the branch linked to.
                 "note": MAY_HAVE_MOVED,
                 "probe": hit.matched,
@@ -372,6 +372,7 @@ impl HotsetEngine {
         }
 
         let mut hits: Vec<FileHit> = merged.into_values().collect();
+        self.show_the_match(&mut hits);
         hits.sort_by_key(|hit| hit.place);
         let all_rows: Vec<Value> = match params.mode {
             CodeSearchMode::Repos => {
@@ -394,6 +395,22 @@ impl HotsetEngine {
             ));
         }
         Ok((all_rows, status))
+    }
+
+    /// The index cuts a long line at its end, and the match can be behind that.
+    fn show_the_match(&self, hits: &mut [FileHit]) {
+        for hit in hits {
+            let (Some(first), Ok(probe)) = (hit.matches.first_mut(), Probe::new(&hit.matched)) else {
+                continue;
+            };
+            let whole = first
+                .line_text
+                .ends_with('…')
+                .then(|| self.read_doc(self.find_doc(&hit.repo, &hit.path)?).ok())
+                .flatten()
+                .and_then(|text| Some(text.lines().nth(first.line_no as usize - 1)?.to_string()));
+            first.line_text = probe.show(whole.as_deref().unwrap_or(&first.line_text));
+        }
     }
 
     /// Reads the matching lines into the local rows of a page.

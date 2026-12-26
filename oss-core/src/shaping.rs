@@ -191,6 +191,7 @@ const CONCISE_KEEP_CODE: &[&str] = &[
     "start_line",
     "end_line",
     "match_line",
+    "snippet",
     "note",
     "backends",
 ];

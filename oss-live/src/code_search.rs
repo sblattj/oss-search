@@ -14,7 +14,9 @@
 //!
 //! A probe or source that fails is left out of the rest of the walk, and the
 //! cursor names it (`without:g2@1`): the other rows keep their places, and
-//! every later page still says what is missing.
+//! every later page still says what is missing. A source that was cut off with
+//! some rows would give others when asked again. The cursor counts those rows
+//! (`kept:s1@6`), and without them in memory it is turned down.
 //!
 //! A source gets `wait_seconds` per question. After that it is left out like
 //! one that failed, and its other probes are not asked either.
@@ -98,32 +100,49 @@ impl Source {
 /// What this walk goes on without: the first group whose answer failed.
 type Missing = BTreeMap<(Source, usize), u64>;
 
+/// Rows of answers that were cut off, by source and probe.
+type Kept = BTreeMap<(Source, usize), u64>;
+
+fn kept(answered: &Answered, missing: &Missing) -> Kept {
+    answered
+        .iter()
+        .filter(|((source, probe, page), resp)| {
+            *page == 1 && resp.status != Status::Ok && !failed(resp) && !missing.contains_key(&(*source, *probe))
+        })
+        .map(|((source, probe, _), resp)| ((*source, *probe), resp.hits.len() as u64))
+        .collect()
+}
+
 /// `off:N` in the first group, `off:N:group:G:after:R` in a later one, where R
 /// is the number of rows in the groups before it. `:without:g2@1,a1@1` follows
-/// when GitHub failed for probe 2, and grep.app for probe 1, in group 1.
+/// when GitHub failed for probe 2, and grep.app for probe 1, in group 1;
+/// `:kept:s1@6` when Sourcegraph was cut off after 6 rows for probe 1.
 pub(crate) struct Cursor {
     row: u64,
     pub group: u64,
     rows_before: u64,
     missing: Missing,
+    kept: Kept,
 }
 
 impl Cursor {
     pub fn parse(params: &SearchCodeParams) -> Result<Self, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
         let Some(text) = params.cursor.as_deref() else {
-            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new() });
+            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new(), kept: Kept::new() });
         };
         Self::read(text, params).ok_or_else(|| malformed_cursor(text, &input))
     }
 
     fn read(text: &str, params: &SearchCodeParams) -> Option<Self> {
-        let (place, without) = match text.split_once(":without:") {
-            Some((place, without)) => (place, Some(without)),
-            None => (text, None),
+        let split = |text: &'_ str, at: &str| match text.split_once(at) {
+            Some((before, after)) => (before.to_string(), Some(after.to_string())),
+            None => (text.to_string(), None),
         };
+        let (text, cut_off) = split(text, ":kept:");
+        let (place, without) = split(&text, ":without:");
         let (row, group, rows_before) = match place.split_once(":group:") {
-            None => (place, 1, 0),
+            None => (place.as_str(), 1, 0),
             Some((row, later)) => {
                 let (group, before) = later.split_once(":after:")?;
                 let group = digits(group).filter(|g| (2..=groups(params)).contains(g))?;
@@ -132,25 +151,31 @@ impl Cursor {
         };
         let row = digits(row.strip_prefix("off:")?)?;
         let mut missing = Missing::new();
-        for item in without.into_iter().flat_map(|w| w.split(',')) {
+        let item = |item: &str| {
             let source = Source::ALL.into_iter().find(|s| item.starts_with(s.letter()))?;
-            let (probe, since) = item[1..].split_once('@')?;
+            let (probe, number) = item[1..].split_once('@')?;
             let probe = digits(probe).filter(|p| (1..=params.probes.len() as u64).contains(p))?;
-            let last = if source == Source::Github { group } else { 1 };
-            let since = digits(since).filter(|g| (1..=last).contains(g))?;
-            missing.insert((source, probe as usize - 1), since);
+            Some(((source, probe as usize - 1), digits(number)?))
+        };
+        for text in without.iter().flat_map(|w| w.split(',')) {
+            let (key, since) = item(text)?;
+            let last = if key.0 == Source::Github { group } else { 1 };
+            missing.insert(key, Some(since).filter(|g| (1..=last).contains(g))?);
         }
-        Some(Cursor { row, group, rows_before, missing })
+        let kept = cut_off.iter().flat_map(|k| k.split(',')).map(item).collect::<Option<Kept>>()?;
+        Some(Cursor { row, group, rows_before, missing, kept })
     }
 
-    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing) -> String {
+    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing, kept: &Kept) -> String {
         let mut text = format!("off:{row}");
         if group > 1 {
             text += &format!(":group:{group}:after:{rows_before}");
         }
-        for (i, ((source, probe), since)) in missing.iter().enumerate() {
-            text += if i == 0 { ":without:" } else { "," };
-            text += &format!("{}{}@{since}", source.letter(), probe + 1);
+        for (name, items) in [(":without:", missing), (":kept:", kept)] {
+            for (i, ((source, probe), number)) in items.iter().enumerate() {
+                text += if i == 0 { name } else { "," };
+                text += &format!("{}{}@{number}", source.letter(), probe + 1);
+            }
         }
         text
     }
@@ -169,6 +194,7 @@ pub(crate) struct Group {
     /// cursor asks again.
     refused: bool,
     missing: Missing,
+    kept: Kept,
     /// GitHub had matches for this group, shown before or not.
     matched: bool,
     partial: bool,
@@ -189,12 +215,12 @@ impl Group {
         }
         let page = EngineOutput::window(&self.rows, cursor.row, limit, Value::clone);
         let end = cursor.row.min(page.total) + page.results.len() as u64;
-        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing);
+        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing, &self.kept);
         let total = cursor.rows_before.saturating_add(page.total);
         let next_cursor = if page.has_more {
             Some(end_cursor.clone())
         } else {
-            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing))
+            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing, &self.kept))
         };
         EngineOutput {
             total,
@@ -306,6 +332,19 @@ pub(crate) async fn group(
         .as_ref()
         .and_then(|_| inner.code_answers.lock().ok()?.take(&search))
         .unwrap_or_default();
+    let known = kept(&answered, &cursor.missing);
+    let lost: Vec<&str> =
+        cursor.kept.iter().filter(|(key, rows)| known.get(key) != Some(rows)).map(|((s, _), _)| s.name()).collect();
+    if let Some(source) = lost.first() {
+        return Err(ToolError::InvalidValue {
+            field: "cursor".to_string(),
+            message: format!(
+                "{source} was cut off in this search, and the rows it gave are no longer kept; asked again it can give others, which would shift the pages"
+            ),
+            input,
+            correction: "start over without a cursor; wait_seconds: 30 gives the source time to finish, a higher limit (up to 40) saves pages".to_string(),
+        });
+    }
     let first = if pages_overlap(params) { 1 } else { cursor.group };
     let probes = 0..probe_queries.len();
     let mut missing = cursor.missing.clone();
@@ -455,6 +494,7 @@ pub(crate) async fn group(
         status.detail = (!detail.is_empty()).then(|| detail.join("; "));
         statuses.push(status);
     }
+    let kept = kept(&answered, &missing);
     let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
@@ -470,7 +510,7 @@ pub(crate) async fn group(
         CodeSearchMode::Snippets => snippet_rows(&hits),
     };
     inner.record("oss_search_code", statuses.clone());
-    Ok(Group { rows, more, refused, missing, matched, partial, statuses })
+    Ok(Group { rows, more, refused, missing, kept, matched, partial, statuses })
 }
 
 /// A probe as named in a message: the size cap cannot shorten those.
