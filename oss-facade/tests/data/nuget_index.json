@@ -1,0 +1,81 @@
+{
+ "version": "3.0.0",
+ "resources": [
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/query",
+   "@type": "SearchQueryService"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/query",
+   "@type": "SearchQueryService"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/",
+   "@type": "SearchGalleryQueryService/3.0.0-rc"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/",
+   "@type": "SearchGalleryQueryService/3.0.0-rc"
+  },
+  {
+   "@id": "https://api.nuget.org/v3-flatcontainer/",
+   "@type": "PackageBaseAddress/3.0.0"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/query",
+   "@type": "SearchQueryService/3.0.0-rc"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/query",
+   "@type": "SearchQueryService/3.0.0-rc"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/query",
+   "@type": "SearchQueryService/3.5.0"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/query",
+   "@type": "SearchQueryService/3.5.0"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService/3.0.0-rc"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService/3.0.0-rc"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService/3.5.0"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService/3.5.0"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/query",
+   "@type": "SearchQueryService/3.0.0-beta"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/query",
+   "@type": "SearchQueryService/3.0.0-beta"
+  },
+  {
+   "@id": "https://azuresearch-usnc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService/3.0.0-beta"
+  },
+  {
+   "@id": "https://azuresearch-ussc.nuget.org/autocomplete",
+   "@type": "SearchAutocompleteService/3.0.0-beta"
+  }
+ ]
+}

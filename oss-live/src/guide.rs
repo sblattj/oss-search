@@ -9,7 +9,7 @@ pub fn guide_document() -> Value {
     json!({
         "engine": "live",
         "which_tool_when": [
-            "oss_search_repos: discovery: 'does a tool for X exist?' (npm + GitHub repo search in any language, enriched via ecosyste.ms, ranked with per-signal contributions that include the sources' own order; exact names first). For a need, pass a few short wordings in one call: query plus up to 3 `wordings`; projects that several find rank higher (wordings_matched). fewer_words in the answer = nothing matched every word or the query was too long, rows are looser matches (its note says for what); incomplete = a source failed, so an empty answer proves nothing",
+            "oss_search_repos: discovery: 'does a tool for X exist?' (npm, PyPI, crates.io and NuGet packages + GitHub repo search in any language, enriched via ecosyste.ms; `language` picks the registry, `registry` on a row names it; ranked with per-signal contributions that include the sources' own order; exact names first). For a need, pass a few short wordings in one call: query plus up to 3 `wordings`; projects that several find rank higher (wordings_matched). fewer_words in the answer = GitHub and npm had nothing for every word or the query was too long, their rows are looser matches (its note says for what); incomplete = a source failed, so an empty answer proves nothing",
             "oss_search_code: vetting — 'who actually implements idiom X?' (github + grep.app + sourcegraph code search, merged with per-backend attribution)",
             "oss_repo_profile: one-repo brief (ecosyste.ms + deps.dev merged)",
             "oss_repo_tree: file map via the GitHub trees API before guessing any path",
@@ -57,9 +57,12 @@ pub fn guide_document() -> Value {
         "live_backend_matrix": {
             "github": "code search: legacy syntax only (no regex/symbol:/boolean), needs GITHUB_TOKEN, 10 req/min client-side, 1000 results/query cap",
             "grep.app": "regex-capable corpus of ~1M popular repos; the legacy JSON endpoint is undocumented and often bot-challenged (429/HTML), tolerated as Unavailable, never faked; one answer per search, no pages",
-            "github-repos": "repository search (GET /search/repositories) feeds oss_search_repos with non-npm projects: language/min_stars/topic map to qualifiers; shares the 10 req/min client limiter; a rate limit shows as backend_status github error, never an empty result",
+            "github-repos": "repository search (GET /search/repositories) feeds oss_search_repos with projects of any language, packaged or not: language/min_stars/topic map to qualifiers; shares the 10 req/min client limiter; a rate limit shows as backend_status github error, never an empty result",
             "sourcegraph": "regex-capable code search over the public streaming API (/.api/search/stream); anonymous by default (rate limited, 429 -> Unavailable), set SOURCEGRAPH_TOKEN for higher limits; at most 100 matches per search and no pages",
             "npms.io": "npm package search + quality/popularity/maintenance scores; scores can be months stale",
+            "pypi": "Python packages by word, through ecosyste.ms because PyPI has no search for programs; matches only words in names, descriptions and keywords, and new packages appear after a delay",
+            "crates.io": "Rust crate search; at most 1 request per second, so several wordings take some seconds",
+            "nuget": ".NET package search, at the address NuGet's service list gives",
             "ecosyste.ms": "repo/package metadata incl. dependents, stars, last push; 5000 req/hour per IP per service",
             "deps.dev": "exact package/version/advisory lookup across 7 systems",
             "github-contents": "trees + contents APIs; 5000 req/hour authenticated, 60/hour anonymous; files <= 1 MB",

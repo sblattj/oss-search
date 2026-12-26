@@ -22,6 +22,9 @@ pub enum FacadeError {
     Ecosystems(String),
     #[error("npms error: {0}")]
     Npms(String),
+    /// crates.io, NuGet and the PyPI search; the text names the service.
+    #[error("{0}")]
+    Packages(String),
     #[error("unexpected response from {backend}: {detail}")]
     Decode { backend: &'static str, detail: String },
     #[error("invalid query: {0}")]

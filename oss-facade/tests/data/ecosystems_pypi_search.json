@@ -1,0 +1,49 @@
+{
+ "total": 126,
+ "results": [
+  {
+   "id": 2650970,
+   "name": "backoff",
+   "ecosystem": "pypi",
+   "status": "active",
+   "registry": "pypi.org",
+   "description": "Function decoration for backoff and retry",
+   "latest_release_number": "2.2.1",
+   "dependent_packages_count": 1340,
+   "package_url": "https://packages.ecosyste.ms/api/v1/registries/pypi.org/packages/backoff"
+  },
+  {
+   "id": 2902836,
+   "name": "retrying",
+   "ecosystem": "pypi",
+   "status": "active",
+   "registry": "pypi.org",
+   "description": "Retrying",
+   "latest_release_number": "1.4.2",
+   "dependent_packages_count": 512,
+   "package_url": "https://packages.ecosyste.ms/api/v1/registries/pypi.org/packages/retrying"
+  },
+  {
+   "id": 2634525,
+   "name": "aiohttp-retry",
+   "ecosystem": "pypi",
+   "status": "active",
+   "registry": "pypi.org",
+   "description": "Simple retry client for aiohttp",
+   "latest_release_number": "2.9.1",
+   "dependent_packages_count": 310,
+   "package_url": "https://packages.ecosyste.ms/api/v1/registries/pypi.org/packages/aiohttp-retry"
+  },
+  {
+   "id": 2967070,
+   "name": "waiter",
+   "ecosystem": "pypi",
+   "status": "active",
+   "registry": "pypi.org",
+   "description": "Delayed iteration for polling and retries.",
+   "latest_release_number": "1.6",
+   "dependent_packages_count": 3,
+   "package_url": "https://packages.ecosyste.ms/api/v1/registries/pypi.org/packages/waiter"
+  }
+ ]
+}

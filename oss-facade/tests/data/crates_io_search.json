@@ -1,0 +1,67 @@
+{
+ "crates": [
+  {
+   "name": "getopt3",
+   "description": "Zero dependency command line argument parser",
+   "downloads": 23589,
+   "recent_downloads": 828,
+   "repository": "https://gitlab.com/hsn10/getopt3.git",
+   "homepage": "https://gitlab.com/hsn10/getopt3",
+   "max_version": "2.6.1",
+   "max_stable_version": "2.6.1",
+   "exact_match": false,
+   "keywords": null
+  },
+  {
+   "name": "clap",
+   "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
+   "downloads": 1520660093,
+   "recent_downloads": 350882758,
+   "repository": "https://github.com/clap-rs/clap",
+   "homepage": null,
+   "max_version": "4.6.10",
+   "max_stable_version": "4.6.10",
+   "exact_match": false,
+   "keywords": null
+  },
+  {
+   "name": "fast_clap",
+   "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
+   "downloads": 18524,
+   "recent_downloads": 6517,
+   "repository": "https://github.com/frol/clap",
+   "homepage": null,
+   "max_version": "4.5.57",
+   "max_stable_version": "4.5.57",
+   "exact_match": false,
+   "keywords": null
+  },
+  {
+   "name": "clap_cryo",
+   "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
+   "downloads": 18746,
+   "recent_downloads": 2775,
+   "repository": "https://github.com/clap-rs/clap",
+   "homepage": null,
+   "max_version": "4.3.21-cryo",
+   "max_stable_version": null,
+   "exact_match": false,
+   "keywords": null
+  },
+  {
+   "name": "bpaf",
+   "description": "A simple Command Line Argument Parser with parser combinators",
+   "downloads": 11121173,
+   "recent_downloads": 2988254,
+   "repository": "https://github.com/pacak/bpaf",
+   "homepage": null,
+   "max_version": "0.9.29",
+   "max_stable_version": "0.9.29",
+   "exact_match": false,
+   "keywords": null
+  }
+ ],
+ "meta": {
+  "total": 3080
+ }
+}

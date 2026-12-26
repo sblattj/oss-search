@@ -28,8 +28,19 @@ impl Http {
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
+        Self::build(timeout, reqwest::redirect::Policy::default())
+    }
+
+    /// For services that count every request: following a redirect would send
+    /// a second one at once. It is an answer like any other here.
+    pub fn without_redirects(timeout: Duration) -> Self {
+        Self::build(timeout, reqwest::redirect::Policy::none())
+    }
+
+    fn build(timeout: Duration, redirects: reqwest::redirect::Policy) -> Self {
         let client = Client::builder()
             .timeout(timeout)
+            .redirect(redirects)
             .user_agent(concat!("oss-facade/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client construction cannot fail for valid config");
@@ -51,6 +62,20 @@ impl Http {
         headers: &[(&'static str, String)],
     ) -> Result<Response> {
         self.execute(Method::GET, url, None, headers, 1, false).await
+    }
+
+    /// One request and no more, whatever the answer. For services that count
+    /// every request: a repeat in here would escape the caller's pacing.
+    pub async fn get_unrepeated(
+        &self,
+        url: &str,
+        headers: &[(&'static str, String)],
+    ) -> Result<Response> {
+        let mut req = self.client.get(url);
+        for (key, value) in headers {
+            req = req.header(*key, value.as_str());
+        }
+        req.send().await.map_err(|e| transport_error(self, e))
     }
 
     pub async fn post_json(

@@ -144,12 +144,14 @@ opencode — `opencode.json` at the project root:
 ```
 
 `--live` enables the remote backends (GitHub REST code and repository search,
-grep.app via its MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms, npms.io);
+grep.app via its MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms, npms.io,
+crates.io, NuGet);
 without it `oss-mcp` serves an offline stub. `oss_search_repos` draws
-candidates from npms.io (npm packages) and GitHub repository search (any
-language) and scores both the same way: 40% is the order the sources answered in
-(mostly GitHub's), the rest is dependents, stars, recency, and license. A
-GitHub-only repo has no dependents signal.
+candidates from npms.io (npm packages), PyPI, crates.io, NuGet and GitHub
+repository search (any language) and scores all the same way: 40% is the order
+the sources answered in (mostly GitHub's) and how well a package fits the
+search, the rest is dependents, stars, recency, and license. A GitHub-only repo
+has no dependents signal.
 Without `GITHUB_TOKEN` repository search is limited to 10 requests/min.
 
 How to read an `oss_search_repos` answer:
@@ -160,7 +162,7 @@ How to read an `oss_search_repos` answer:
   scope matches comes next, as `"scoped"`. A dead namesake does not lead:
   under 100 packages depend on it, and it is archived, or had no push for two
   years and has under 1000 stars, or has under ten stars and no dependents.
-  Spell out the owner or scope and it leads anyway. A project without an npm
+  Spell out the owner or scope and it leads anyway. A project without a
   package counts as having no dependents, but data missing because a source
   failed never makes a project dead.
 - **Several wordings in one call.** Pass `wordings` (up to 3, next to `query`;
@@ -170,14 +172,25 @@ How to read an `oss_search_repos` answer:
   Each wording costs one GitHub search, a call never makes more than four, and
   a wording that a source did not search is named in `incomplete`. Without a
   GitHub token each wording adds about 6 s.
-- **One row per repository.** Further npm packages from the same repo are
+- **One row per repository.** Further packages from the same repo are
   listed in `other_packages` (`response_format: "detailed"`).
+- **`registry`** says where a row's `package` lives: `npm`, `pypi`,
+  `crates.io` or `nuget`. A `language` searches only its own registry (Python,
+  Rust, C#/F#/VB or .NET, JavaScript/TypeScript) and GitHub. Without one, a
+  language named in the query ("http client for rust") picks between PyPI,
+  crates.io and NuGet; with several, those after "in" do ("python linter in
+  rust"). A single query in GitHub's search syntax goes to GitHub and npm only.
+  A registry that is down or slow is named in `incomplete` and does not hold up
+  the others. PyPI has no search for programs, so its packages are found through
+  [ecosyste.ms](https://packages.ecosyste.ms): only words in a package's name,
+  description or keywords count, and a new package shows up after a delay.
 - **`fewer_words`** appears when nothing matched every word. Up to three
   shorter searches run in a fixed order (without filler words, the first half,
   the first two words); `used` says which words the results match. Those
-  results are looser matches. Quoted searches, qualifiers, and `NOT`/`OR` are
-  never loosened. With `wordings` fewer of them run, to stay within four
-  GitHub searches. A search longer than GitHub accepts (256, counting two extra
+  results are looser matches; rows from PyPI, crates.io and NuGet are searched
+  their own way and match some or all of the words. Quoted searches, qualifiers,
+  and `NOT`/`OR` are never loosened. With `wordings` fewer of them run, to stay
+  within four GitHub searches. A search longer than GitHub accepts (256, counting two extra
   for every word) starts with the first shorter one that fits; with `wordings`
   that one takes the place of the query and is searched next to them.
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
@@ -209,7 +222,7 @@ Structured JSON fields are canonical (arrays = OR, across fields = AND, `-` pref
 The repo ships its own evidence: `data/e2e/E2E-REPORT.md` (9/9 gate through the release binaries), golden-set eval (`data/e2e/eval/EVAL.md`), and the hot-set latency table (`data/e2e/hotset/LATENCY.md`).
 
 ```sh
-cargo test --workspace   # 546 tests
+cargo test --workspace   # the whole suite
 ```
 
 ## Workspace layout
@@ -217,7 +230,7 @@ cargo test --workspace   # 546 tests
 | Crate | Role |
 |---|---|
 | `oss-query` | query schema, strict text⇄structured grammar, typed errors, backend planning |
-| `oss-facade` | remote clients: GitHub, grep.app, Sourcegraph, deps.dev, ecosyste.ms, npms.io (rate-limited) |
+| `oss-facade` | remote clients: GitHub, grep.app, Sourcegraph, deps.dev, ecosyste.ms, npms.io, crates.io, NuGet, PyPI (rate-limited) |
 | `oss-corpus` | cloning, CAS blob store, dedup, license detection |
 | `oss-index` | positional-trigram index, regex planning, ranking, incremental updates |
 | `oss-semantic` | tree-sitter chunking, embeddings, vector store, RRF fusion, query routing |
