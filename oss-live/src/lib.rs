@@ -24,6 +24,7 @@ mod content;
 mod docs;
 mod guide;
 pub mod hotset;
+mod package_search;
 mod profile;
 mod repo_search;
 mod shorter_search;
@@ -42,8 +43,8 @@ use oss_core::{
 };
 use oss_facade::{
     DepsDevClient, EcosystemsClient, GitHubSearchClient, GithubContentClient, McpGrepAppClient,
-    NpmsClient, SourcegraphClient, DEPS_DEV_BASE, GITHUB_API_BASE, MCP_GREP_APP_BASE, NPMS_BASE,
-    PACKAGES_BASE, REPOS_BASE, SOURCEGRAPH_BASE,
+    NpmsClient, SourcegraphClient, CRATES_IO_BASE, DEPS_DEV_BASE, GITHUB_API_BASE,
+    MCP_GREP_APP_BASE, NPMS_BASE, NUGET_BASE, PACKAGES_BASE, REPOS_BASE, SOURCEGRAPH_BASE,
 };
 use oss_rank::Ranker;
 
@@ -60,6 +61,14 @@ pub struct LiveEngineConfig {
     pub ecosystems_repos_base: String,
     pub ecosystems_packages_base: String,
     pub deps_dev_base: String,
+    pub crates_io_base: String,
+    pub nuget_base: String,
+    /// Ask crates.io, NuGet and PyPI in `oss_search_repos`.
+    pub package_search: bool,
+    /// Time the package registries get for their searches; half as much again
+    /// for the lookups of what they found. Never more than what is left of
+    /// `repo_search_deadline`.
+    pub package_search_limit: std::time::Duration,
     pub github_token: Option<String>,
     /// Optional shell command printing a GitHub token (`GITHUB_TOKEN_COMMAND`).
     /// Supplies the token when `github_token` is unset and is re-run after a
@@ -79,6 +88,10 @@ pub struct LiveEngineConfig {
 /// 20 s of it then, so slow lookups after them may be cut short (and say so).
 pub const REPO_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Default for [`LiveEngineConfig::package_search_limit`]. The registries
+/// answer in one or two seconds; a slow one must not hold up the others.
+pub const PACKAGE_SEARCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
+
 impl Default for LiveEngineConfig {
     fn default() -> Self {
         Self {
@@ -89,6 +102,10 @@ impl Default for LiveEngineConfig {
             ecosystems_repos_base: REPOS_BASE.to_string(),
             ecosystems_packages_base: PACKAGES_BASE.to_string(),
             deps_dev_base: DEPS_DEV_BASE.to_string(),
+            crates_io_base: CRATES_IO_BASE.to_string(),
+            nuget_base: NUGET_BASE.to_string(),
+            package_search: true,
+            package_search_limit: PACKAGE_SEARCH_LIMIT,
             github_token: std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()),
             github_token_command: std::env::var(oss_facade::GITHUB_TOKEN_COMMAND_ENV)
                 .ok()
@@ -111,7 +128,13 @@ impl LiveEngineConfig {
             npms_base: base.clone(),
             ecosystems_repos_base: base.clone(),
             ecosystems_packages_base: base.clone(),
-            deps_dev_base: base,
+            deps_dev_base: base.clone(),
+            crates_io_base: base.clone(),
+            nuget_base: base,
+            // Off here: a test that wants the registries turns them on and
+            // gives them answers.
+            package_search: false,
+            package_search_limit: PACKAGE_SEARCH_LIMIT,
             github_token: Some("test-token".to_string()),
             github_token_command: None,
             sourcegraph_token: None,
@@ -129,6 +152,7 @@ pub(crate) struct Inner {
     pub npms: NpmsClient,
     pub ecosystems: EcosystemsClient,
     pub deps_dev: DepsDevClient,
+    pub registries: Option<package_search::Registries>,
     pub ranker: Ranker,
     pub repo_search_deadline: std::time::Duration,
     pub github_token: oss_facade::GithubToken,
@@ -219,6 +243,10 @@ impl LiveEngine {
                     ),
                 )
             };
+            let ecosystems = EcosystemsClient::with_bases(
+                &config.ecosystems_repos_base,
+                &config.ecosystems_packages_base,
+            );
             Inner {
                 github,
                 grep_app: McpGrepAppClient::with_base(&config.grep_app_base),
@@ -228,11 +256,11 @@ impl LiveEngine {
                 ),
                 github_content,
                 npms: NpmsClient::with_base(&config.npms_base),
-                ecosystems: EcosystemsClient::with_bases(
-                    &config.ecosystems_repos_base,
-                    &config.ecosystems_packages_base,
-                ),
                 deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
+                registries: config
+                    .package_search
+                    .then(|| package_search::Registries::new(&config, &ecosystems)),
+                ecosystems,
                 ranker: Ranker::new(repo_search::signal_weights()),
                 repo_search_deadline: config.repo_search_deadline,
                 github_token: token,
@@ -278,7 +306,7 @@ impl Default for LiveEngine {
 /// process: honest placeholders naming the backends that WOULD be consulted.
 fn untouched_status(tool: &str) -> Vec<BackendStatus> {
     let backends: &[&str] = match tool {
-        "oss_search_repos" => &["npms.io", "github", "ecosyste.ms"],
+        "oss_search_repos" => &["npms.io", "github", "ecosyste.ms", "pypi", "crates.io", "nuget"],
         "oss_search_code" => &["github", "grep.app", "sourcegraph"],
         "oss_repo_profile" => &["ecosyste.ms", "deps.dev"],
         "oss_repo_tree" | "oss_fetch_file" => &["github-contents"],

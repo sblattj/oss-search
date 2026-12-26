@@ -30,17 +30,18 @@ use oss_core::FewerWords;
 use oss_core::ToolError;
 use oss_core::{SearchReposParams, SortMode};
 use oss_facade::{
-    BackendClient, EcosystemsPackageMeta, EcosystemsRepoMeta, Filters, GitHubRepoHit, Hit,
+    BackendClient, EcosystemsPackageMeta, EcosystemsRepoMeta, Filters, GitHubRepoHit, Registry, Hit,
     RepoSearchFilters, RepoSort,
 };
 use oss_rank::{Candidate, CandidateSource, RankResult, RankerConfig, RepoSignals};
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
+use crate::package_search::{self, registry_of_language, same_name, Package};
 use crate::shorter_search::{is_deliberate, shorter_searches, MAX_SHORTER};
 use crate::status;
 use crate::util::{
-    activity, days_since, is_known_forge, license_class, repo_from_link, star_tier,
+    activity, days_since, is_forge_page, is_known_forge, license_class, repo_from_link, star_tier,
 };
 use crate::Inner;
 
@@ -69,6 +70,9 @@ enum NameMatch {
 /// the same projects first.
 const GITHUB_ORDER: f64 = 0.3;
 const NPMS_ORDER: f64 = 0.1;
+/// How much a registry package's fit with the search counts for, within the
+/// share of the two above.
+const PACKAGE_ORDER: f64 = 0.3;
 
 /// The place (from 0) that is worth half of the first place.
 const HALF_WAY: f64 = 5.0;
@@ -112,12 +116,23 @@ fn order_score(places: &[Place], asked: usize) -> f64 {
 }
 
 struct CandidateRow {
-    /// npm package name; `None` for GitHub-only candidates.
+    /// Package name; `None` for GitHub-only candidates.
     package: Option<String>,
-    /// Further npm packages published from the same repository.
-    other_packages: Vec<String>,
+    /// The registry of `package`; `None` is npm.
+    registry: Option<Registry>,
+    /// Further packages published from the same repository.
+    other_packages: Vec<(Option<Registry>, String)>,
+    /// How well the package fits by [`package_search`]; 0 for npm packages.
+    package_fit: f64,
+    /// The searches of the call whose words a package registry found it by.
+    package_wordings: Vec<usize>,
+    /// Named exactly like the search, in the language that was asked for.
+    asked_by_name: bool,
     description: Option<String>,
-    npm_url: Option<String>,
+    /// The package's page on its registry.
+    package_url: Option<String>,
+    /// The page the package calls its project, when that is no known repository.
+    project_page: Option<String>,
     npm_license: Option<String>,
     npms_score: Option<f64>,
     package_meta: Option<EcosystemsPackageMeta>,
@@ -135,11 +150,16 @@ struct CandidateRow {
     package_unknown: bool,
 }
 
-/// GitHub language qualifier for the npm-flavoured aliases this tool accepts.
+/// GitHub language qualifier for the aliases this tool accepts.
 fn github_language(lang: &str) -> String {
-    match lang.to_ascii_lowercase().as_str() {
+    match lang.trim().to_ascii_lowercase().as_str() {
         "js" | "node" | "nodejs" | "npm" => "JavaScript".to_string(),
         "ts" => "TypeScript".to_string(),
+        "py" | "python3" | "pypi" | "pip" => "Python".to_string(),
+        "rs" | "crate" | "crates" | "crates.io" | "cargo" => "Rust".to_string(),
+        "cs" | "csharp" | ".net" | "dotnet" | "nuget" => "C#".to_string(),
+        "fsharp" => "F#".to_string(),
+        "vb" | "vb.net" | "visual basic" => "Visual Basic .NET".to_string(),
         _ => lang.to_string(),
     }
 }
@@ -206,6 +226,18 @@ fn repo_key(repo: &(String, String)) -> String {
 }
 
 /// Is `name` a full scoped npm name, `@scope/name`?
+/// npm holds nothing for a language that has a registry of its own.
+fn asks_npm(inner: &Inner, params: &SearchReposParams) -> bool {
+    inner.registries.is_none()
+        || params.language.as_deref().and_then(registry_of_language).is_none()
+}
+
+/// Languages whose packages are on npm.
+fn is_npm_language(language: &str) -> bool {
+    let npm = ["javascript", "js", "typescript", "ts", "node", "nodejs", "npm"];
+    npm.contains(&github_language(language).to_ascii_lowercase().as_str())
+}
+
 fn is_scoped_name(name: &str) -> bool {
     name.strip_prefix('@')
         .and_then(|n| n.split_once('/'))
@@ -241,7 +273,13 @@ fn is_dead_namesake(row: &CandidateRow) -> bool {
         _ if row.package_unknown => return false,
         known => known.unwrap_or(0),
     };
-    let Some(repo) = &row.repo_meta else { return false };
+    // Often used without being a dependency: tools, and most of NuGet.
+    if row.package_fit > 0.65 {
+        return false;
+    }
+    let Some(repo) = &row.repo_meta else {
+        return row.registry.is_some() && dependents == 0;
+    };
     let stars_under = |n: u64| repo.stargazers_count.is_some_and(|s| s < n);
     let days = repo.pushed_at.as_deref().and_then(days_since);
     repo.archived == Some(true)
@@ -269,10 +307,25 @@ fn lookup_keys<'a>(hits: impl Iterator<Item = &'a Hit>, wanted: &str) -> Vec<(Na
     .collect()
 }
 
+/// [`package_match`], with the names each registry takes for the same.
+fn package_match_in(registry: Option<Registry>, package: &str, wanted: &str) -> NameMatch {
+    match registry {
+        Some(registry) if same_name(registry, package, wanted) => NameMatch::Exact,
+        Some(_) => NameMatch::None,
+        None => package_match(package, wanted),
+    }
+}
+
+/// How the package shown on a row matches the search.
+fn lead_match(row: &CandidateRow, wanted: &str) -> NameMatch {
+    package_match_in(row.registry, row.package.as_deref().unwrap_or(""), wanted)
+}
+
 fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let mut best = NameMatch::None;
-    for package in row.package.iter().chain(&row.other_packages) {
-        best = best.min(package_match(package, wanted));
+    let lead = row.package.iter().map(|name| (row.registry, name));
+    for (registry, name) in lead.chain(row.other_packages.iter().map(|(r, name)| (*r, name))) {
+        best = best.min(package_match_in(registry, name, wanted));
     }
     // On an unknown host the link may be any web page, not a repository.
     let is_repo = |host: &str| is_known_forge(host) || row.repo_meta.is_some();
@@ -288,7 +341,7 @@ fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
 fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let best = bare_name_match(row, wanted);
     // Owner or scope spelled out: there is only one such project, dead or not.
-    let spelled_out = wanted.contains('/') && best == NameMatch::Exact;
+    let spelled_out = best == NameMatch::Exact && (wanted.contains('/') || row.asked_by_name);
     let unchecked = row.skipped && row.package_meta.is_none() && row.repo_meta.is_none();
     if best != NameMatch::None && !spelled_out && (unchecked || is_dead_namesake(row)) {
         return NameMatch::None;
@@ -386,6 +439,7 @@ fn parse_cursor(
 /// One search over all sources, ranked and filtered.
 struct Found {
     rows: Vec<CandidateRow>,
+    asked: Asked,
     partial: bool,
     statuses: Vec<BackendStatus>,
 }
@@ -413,27 +467,45 @@ fn fits_github(words: &str) -> bool {
     text.chars().count() + extra <= GITHUB_MAX_CHARS
 }
 
-fn quoted(words: &[String]) -> String {
+pub(crate) fn quoted(words: &[String]) -> String {
     words.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")
 }
 
+/// What the search of the repositories gave: rows, and whether it failed
+/// somewhere. `who` was asked.
+struct Repositories {
+    who: &'static str,
+    found: bool,
+    partial: bool,
+}
+
 /// Say what was searched when the answer is not for the search as typed.
-fn fewer_words(sent: &[String], found: &Found, too_long: bool) -> FewerWords {
+fn fewer_words(sent: &[String], from: &Repositories, too_long: bool, with_packages: bool) -> FewerWords {
+    let who = from.who;
     let why = if too_long {
         "The search is longer than GitHub accepts, so it was not sent whole.".to_string()
+    } else if with_packages {
+        format!("{who} had nothing for all the words.")
     } else {
         "Nothing matched all the words.".to_string()
     };
     let last = sent.last().cloned().unwrap_or_default();
-    let (used, note) = if !found.rows.is_empty() {
-        let note = format!("{why} These are looser matches, found with only: `{last}`.");
+    let some_or_all = "Rows from package registries match some or all of the words";
+    let (used, note) = if from.found {
+        let note = if with_packages {
+            format!("{why} {some_or_all}; rows from {who} are looser matches, found with only: `{last}`.")
+        } else {
+            format!("{why} These are looser matches, found with only: `{last}`.")
+        };
         (Some(last), note)
-    } else if found.partial {
+    } else if from.partial {
         let mut note = format!("{why} The shorter search `{last}` did not get a full answer.");
         if sent.len() > 1 {
             note += &format!(" These found nothing: {}.", quoted(&sent[..sent.len() - 1]));
         }
         (None, note)
+    } else if with_packages {
+        (None, format!("{why} {some_or_all}. These shorter searches found nothing at {who}: {}.", quoted(sent)))
     } else {
         (None, format!("{why} These shorter searches found nothing: {}.", quoted(sent)))
     };
@@ -442,7 +514,8 @@ fn fewer_words(sent: &[String], found: &Found, too_long: bool) -> FewerWords {
 
 pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
-    let mut asked = wordings(params);
+    let as_typed = wordings(params);
+    let mut asked = as_typed.clone();
     let mut steps = shorter_searches(&params.query);
     // A query GitHub would reject is replaced by its first shorter form that
     // fits: next to the other wordings, or alone as the first step.
@@ -475,15 +548,36 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     };
     let mut step = first;
     let mut lookups = Lookups::default();
-    let mut found = loop {
-        let words = if step == 0 { &asked } else { &steps[step - 1..step] };
-        let found = search_once(inner, params, words, deadline, &mut lookups).await;
-        let answered_nothing = found.rows.is_empty() && !found.partial;
-        if !answered_nothing || params.cursor.is_some() || step == steps.len() {
-            break found;
+    let repositories = async {
+        loop {
+            let words = if step == 0 { &asked } else { &steps[step - 1..step] };
+            let found = search_once(inner, params, words, deadline, &mut lookups).await;
+            let answered_nothing = found.rows.is_empty() && !found.partial;
+            if !answered_nothing || params.cursor.is_some() || step == steps.len() {
+                break found;
+            }
+            step += 1;
         }
-        step += 1;
     };
+    // The registries shorten the search their own way, so they are asked once,
+    // beside the loop: neither waits for the other or changes what it does.
+    let (mut found, packages) = tokio::join!(
+        repositories,
+        package_search::search(
+            inner.registries.as_ref(),
+            &inner.ecosystems,
+            &as_typed,
+            params.language.as_deref(),
+            deadline,
+        ),
+    );
+    let from = Repositories {
+        who: if asks_npm(inner, params) { "GitHub and npm" } else { "GitHub" },
+        found: !found.rows.is_empty(),
+        partial: found.partial,
+    };
+    add_packages(inner, params, &mut found, packages);
+    let with_packages = found.rows.iter().any(|r| r.registry.is_some());
 
     let fewer_words = match (&replaced, step) {
         (None, 0) => None,
@@ -498,7 +592,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
             // A later page sends only the search it belongs to.
             let mut sent: Vec<String> = replaced.into_iter().filter(|_| first == 0).collect();
             sent.extend_from_slice(&steps[first.max(1) - 1..step]);
-            Some(fewer_words(&sent, &found, too_long))
+            Some(fewer_words(&sent, &from, too_long, with_packages))
         }
     };
 
@@ -540,6 +634,118 @@ fn found_by_query(row: &CandidateRow) -> bool {
 
 fn same_words(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Merge what the package registries found into the rows of GitHub and npm.
+fn add_packages(
+    inner: &Inner,
+    params: &SearchReposParams,
+    found: &mut Found,
+    packages: package_search::Found,
+) {
+    let mut statuses = packages.statuses;
+    if params.topic.is_some() {
+        for status in &mut statuses {
+            add_note(status, "topic filter is not supported here; applied to GitHub results only");
+        }
+    }
+    found.statuses.extend(statuses);
+    found.partial |= packages.partial;
+    if packages.name_unknown {
+        // The package that would show a project is alive may be the missing one.
+        for row in found.rows.iter_mut().filter(|r| r.package.is_none()) {
+            row.package_unknown = true;
+        }
+    }
+    let wanted = wanted_name(params);
+    if packages.packages.is_empty() {
+        if packages.name_unknown {
+            rank_and_filter(inner, params, &wanted, found.asked, &mut found.rows);
+        }
+        return;
+    }
+    let mut rows = std::mem::take(&mut found.rows);
+    for package in packages.packages {
+        let mut row = package_row(package);
+        row.asked_by_name =
+            params.language.is_some() && lead_match(&row, &wanted) == NameMatch::Exact;
+        rows.push(row);
+    }
+    found.rows = one_row_per_repo(rows, &wanted);
+    if params.min_stars.is_some_and(|min| min > 0) {
+        for registry in Registry::ALL {
+            let unknown = |r: &&CandidateRow| {
+                r.registry == Some(registry)
+                    && r.repo_meta.as_ref().is_none_or(|m| m.stargazers_count.is_none())
+            };
+            let count = found.rows.iter().filter(unknown).count();
+            let status = found.statuses.iter_mut().find(|s| s.backend == registry.label());
+            if let Some(status) = status.filter(|_| count > 0) {
+                let packages = if count == 1 { "package" } else { "packages" };
+                add_note(status, &format!("min_stars left out {count} {packages} whose stars are unknown"));
+            }
+        }
+    }
+    rank_and_filter(inner, params, &wanted, found.asked, &mut found.rows);
+}
+
+fn package_row(package: Package) -> CandidateRow {
+    let Package { hit, meta, unknown, fit, wordings, .. } = package;
+    let mut sources = vec![hit.registry.label()];
+    if meta.is_some() || hit.registry == Registry::Pypi {
+        sources.push("ecosyste.ms");
+    }
+    let mut meta = meta.unwrap_or_else(|| EcosystemsPackageMeta {
+        latest_release_number: hit.latest_version.clone(),
+        ..EcosystemsPackageMeta::default()
+    });
+    meta.dependent_packages_count = meta.dependent_packages_count.or(hit.dependents);
+    let known = |repo: &EcosystemsRepoMeta| repo.full_name.is_some() || repo.html_url.is_some();
+    let repo_meta = meta.repo_metadata.take().filter(known).map(|mut repo| {
+        // There it is the address of an API, not of the repository.
+        repo.repository_url = repo.html_url.clone();
+        repo
+    });
+    // NuGet's link may be any web page, and two projects can share one.
+    let links = [meta.repository_url.as_deref(), hit.repository.as_deref()];
+    let full_name = repo_meta.as_ref().and_then(|m| m.full_name.as_deref());
+    let same_path = |path: &str| full_name.is_some_and(|name| name.eq_ignore_ascii_case(path));
+    let repo = match repo_meta.as_ref().and_then(|m| m.html_url.as_deref()) {
+        Some(link) => repo_from_link(link)
+            .filter(|(host, path)| same_path(path) || (is_known_forge(host) && !is_forge_page(host, path))),
+        // Without its address a name alone does not say on which forge it is.
+        None => links.into_iter().flatten().filter_map(repo_from_link).find(|(host, path)| {
+            is_known_forge(host) && !is_forge_page(host, path) && (full_name.is_none() || same_path(path))
+        }),
+    };
+    let project_page = links
+        .into_iter()
+        .flatten()
+        .find(|link| link.starts_with("http") && repo_from_link(link).is_some())
+        .filter(|_| repo.is_none())
+        .map(str::to_string);
+    CandidateRow {
+        package: Some(hit.name),
+        registry: Some(hit.registry),
+        other_packages: Vec::new(),
+        package_fit: fit,
+        package_wordings: wordings,
+        asked_by_name: false,
+        description: hit.description,
+        package_url: Some(hit.url),
+        project_page,
+        npm_license: None,
+        npms_score: None,
+        package_unknown: unknown && meta.dependent_packages_count.unwrap_or(0) == 0,
+        package_meta: Some(meta),
+        repo_meta,
+        repo,
+        sources,
+        npms_places: Vec::new(),
+        github_places: Vec::new(),
+        rank: None,
+        skipped: false,
+    }
 }
 
 /// The query and the other wordings, each once.
@@ -684,12 +890,13 @@ async fn search_once(
         },
         limit: Some(pool),
     };
+    let ask_npm = asks_npm(inner, params);
     // Each source answers one wording after the other; the query goes first,
     // so a limit hits the other wordings before it.
     let (npms_answers, gh_answers) = tokio::join!(
         async {
             let mut answers: Vec<Answer<Hit>> = Vec::new();
-            for text in words {
+            for text in words.iter().filter(|_| ask_npm) {
                 let asked = inner.npms.search_code(text, &npms_filters);
                 answers.push(match timeout_at(deadline, asked).await {
                     Err(_) => Answer::down(timed_out()),
@@ -773,7 +980,8 @@ async fn search_once(
 
     // npms.io does not index every package. A full scoped name is specific
     // enough to ask the registry data for it directly.
-    if is_scoped_name(&wanted)
+    if asks_npm(inner, params)
+        && is_scoped_name(&wanted)
         && !npms_hits
             .iter()
             .any(|h| h.repo.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&wanted)))
@@ -823,9 +1031,14 @@ async fn search_once(
     for (i, hit) in npms_hits.iter().enumerate() {
         rows.push(CandidateRow {
             package: hit.repo.clone(),
+            registry: None,
+            package_fit: 0.0,
+            package_wordings: Vec::new(),
+            asked_by_name: false,
             other_packages: Vec::new(),
             description: Some(hit.snippet.clone()).filter(|d| !d.is_empty()),
-            npm_url: hit.url.clone(),
+            package_url: hit.url.clone(),
+            project_page: None,
             npm_license: hit.license.clone(),
             npms_score: hit.score,
             package_meta: None,
@@ -968,9 +1181,14 @@ async fn search_once(
         }
         rows.push(CandidateRow {
             package: None,
+            registry: None,
+            package_fit: 0.0,
+            package_wordings: Vec::new(),
+            asked_by_name: false,
             other_packages: Vec::new(),
             description: gh.description.clone(),
-            npm_url: None,
+            package_url: None,
+            project_page: None,
             npm_license: None,
             npms_score: None,
             package_meta: None,
@@ -987,24 +1205,38 @@ async fn search_once(
         });
     }
 
+    if params.language.as_deref().is_some_and(is_npm_language) {
+        for row in &mut rows {
+            let name = row.package.as_deref().unwrap_or("");
+            row.asked_by_name = package_match(name, &wanted) == NameMatch::Exact;
+        }
+    }
     rank_and_filter(inner, params, &wanted, asked, &mut rows);
     Found {
         rows,
         partial: npms_failed || gh_failed || failed > 0,
-        statuses: vec![npms_status, gh_status, eco_status],
+        asked,
+        statuses: if ask_npm {
+            vec![npms_status, gh_status, eco_status]
+        } else {
+            vec![gh_status]
+        },
     }
 }
 
 /// Only the first page of each source is ranked; say so when there was more.
 fn note_more(mut status: BackendStatus, more: bool) -> BackendStatus {
     if more {
-        let note = "has more matches than were ranked; narrow the search to see others";
-        status.detail = Some(match status.detail.take() {
-            Some(d) => format!("{d}; {note}"),
-            None => note.to_string(),
-        });
+        add_note(&mut status, "has more matches than were ranked; narrow the search to see others");
     }
     status
+}
+
+fn add_note(status: &mut BackendStatus, note: &str) {
+    status.detail = Some(match status.detail.take() {
+        Some(d) => format!("{d}; {note}"),
+        None => note.to_string(),
+    });
 }
 
 /// Fold packages published from one repository into one row. The package that
@@ -1032,15 +1264,31 @@ fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> 
             let lead = (0..group.len())
                 .min_by_key(|&i| {
                     (
-                        package_match(group[i].package.as_deref().unwrap_or(""), wanted),
+                        group[i].package.is_none(),
+                        lead_match(&group[i], wanted),
                         std::cmp::Reverse(signals_for(&group[i]).dependents_count),
                     )
                 })
                 .unwrap_or(0);
             let mut row = group.remove(lead);
             for other in group {
-                row.other_packages.extend(other.package);
+                row.other_packages.extend(other.package.map(|name| (other.registry, name)));
+                row.other_packages.extend(other.other_packages);
                 row.npms_places.extend(other.npms_places);
+                // GitHub's own numbers are fresher than a copy of them.
+                if other.sources.contains(&"github") && !row.sources.contains(&"github") {
+                    row.repo_meta = other.repo_meta.clone().or(row.repo_meta.take());
+                }
+                row.github_places.extend(other.github_places);
+                row.package_fit = row.package_fit.max(other.package_fit);
+                row.package_wordings.extend(other.package_wordings);
+                row.asked_by_name |= other.asked_by_name;
+                row.description = row.description.take().or(other.description);
+                for source in other.sources {
+                    if !row.sources.contains(&source) {
+                        row.sources.push(source);
+                    }
+                }
                 row.package_unknown |= other.package_unknown;
                 if row.repo_meta.is_none() {
                     row.repo_meta = other.repo_meta;
@@ -1060,13 +1308,18 @@ struct Asked {
 
 /// Add the sources' own order to a signal score. The contributions still sum
 /// to the score, and the maintenance gate covers all of it.
-fn add_source_order(rank: &mut RankResult, github: f64, npms: f64) {
+fn add_source_order(rank: &mut RankResult, github: f64, npms: f64, packages: f64) {
     let c = &mut rank.contributions;
     for never_known in ["centrality", "awesome_list", "hn_mentions", "maintenance_gate"] {
         c.remove(never_known);
     }
     c.insert("github_order".into(), github);
     c.insert("npms_order".into(), npms);
+    if packages > 0.0 {
+        // All sources together count for no more than the first place in each.
+        let left = GITHUB_ORDER + NPMS_ORDER - github - npms;
+        c.insert("package_order".into(), packages.min(left));
+    }
     let whole: f64 = c.values().sum();
     c.insert("maintenance_gate".into(), whole * (rank.maintenance_gate - 1.0));
     rank.score = c.values().sum();
@@ -1087,10 +1340,12 @@ fn rank_and_filter(
             .and_then(|m| m.repository_url.clone())
             .or_else(|| row.repo.as_ref().map(|(host, path)| format!("https://{host}/{path}")))
             .unwrap_or_else(|| {
-                format!(
-                    "https://www.npmjs.com/package/{}",
-                    row.package.clone().unwrap_or_default()
-                )
+                row.package_url.clone().filter(|_| row.registry.is_some()).unwrap_or_else(|| {
+                    format!(
+                        "https://www.npmjs.com/package/{}",
+                        row.package.clone().unwrap_or_default()
+                    )
+                })
             });
         let cand = Candidate::new(repo_url)
             .with_signals(signals_for(row))
@@ -1101,6 +1356,7 @@ fn rank_and_filter(
             &mut rank,
             known * GITHUB_ORDER * order_score(&row.github_places, asked.github),
             known * NPMS_ORDER * order_score(&row.npms_places, asked.npms),
+            known * PACKAGE_ORDER * row.package_fit,
         );
         row.rank = Some(rank);
     }
@@ -1122,10 +1378,14 @@ fn rank_and_filter(
         });
     }
     if let Some(lang) = &params.language {
-        let lang = lang.to_ascii_lowercase();
-        let npm_langs = ["javascript", "js", "typescript", "ts", "node", "nodejs", "npm"];
-        if !npm_langs.contains(&lang.as_str()) {
+        let own_registry = registry_of_language(lang);
+        let lang = github_language(lang).to_ascii_lowercase();
+        if !is_npm_language(&lang) {
             rows.retain(|r| {
+                // A Python package may well be written in Rust.
+                if r.registry.is_some() && r.registry == own_registry {
+                    return true;
+                }
                 r.repo_meta
                     .as_ref()
                     .and_then(|m| m.language.clone())
@@ -1135,7 +1395,9 @@ fn rank_and_filter(
     }
     match params.sort {
         // Stable: within exact, scoped and other names the score decides.
-        SortMode::Fitness => rows.sort_by_key(|r| name_match(r, wanted)),
+        // A package of that name in the language asked for goes before others
+        // that only share the name.
+        SortMode::Fitness => rows.sort_by_key(|r| (name_match(r, wanted), !r.asked_by_name)),
         SortMode::Stars => rows.sort_by_key(|r| {
             std::cmp::Reverse(
                 r.repo_meta
@@ -1214,7 +1476,8 @@ fn row_json(row: &CandidateRow, name_match: NameMatch, asked: usize) -> Value {
             .as_ref()
             .and_then(|m| m.html_url.clone().or_else(|| m.repository_url.clone()))
             .or_else(|| row.repo.as_ref().map(|(host, path)| format!("https://{host}/{path}")))
-            .or_else(|| row.npm_url.clone()),
+            .or_else(|| row.project_page.clone())
+            .or_else(|| row.package_url.clone()),
         "sources": row.sources,
     });
     match name_match {
@@ -1225,12 +1488,24 @@ fn row_json(row: &CandidateRow, name_match: NameMatch, asked: usize) -> Value {
     if asked > 1 {
         let mut by: Vec<usize> =
             row.npms_places.iter().chain(&row.github_places).map(|p| p.wording).collect();
+        by.extend(&row.package_wordings);
         by.sort_unstable();
         by.dedup();
         out["wordings_matched"] = json!(by.len());
     }
+    let registry_name = |registry: Option<Registry>| registry.map_or("npm", Registry::label);
+    if row.package.is_some() {
+        out["registry"] = json!(registry_name(row.registry));
+    }
     if !row.other_packages.is_empty() {
-        out["other_packages"] = json!(row.other_packages);
+        let names = row.other_packages.iter().map(|(registry, name)| {
+            if *registry == row.registry {
+                name.clone()
+            } else {
+                format!("{name} ({})", registry_name(*registry))
+            }
+        });
+        out["other_packages"] = names.collect();
     }
     out
 }

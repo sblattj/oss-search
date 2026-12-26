@@ -87,6 +87,23 @@ pub fn is_known_forge(host: &str) -> bool {
 /// `github:a/b`, bare `a/b` (GitHub), a trailing `.git`, `/tree/<branch>/...`,
 /// `#readme`. Links on other hosts keep their whole path; they may be a
 /// self-hosted forge or any web page, see [`is_known_forge`].
+/// Is `path` on a known forge a page of the forge itself, such as the list of
+/// an organisation's projects, and not a repository?
+pub fn is_forge_page(host: &str, path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let pages: &[&str] = match host {
+        "github.com" => &[
+            "orgs", "users", "sponsors", "marketplace", "topics", "apps", "settings", "features",
+            "collections", "search", "about", "enterprise", "explore", "trending", "login",
+        ],
+        "gitlab.com" => &["groups", "users", "explore", "dashboard", "help", "search"],
+        "codeberg.org" => &["explore", "org", "user"],
+        "bitbucket.org" => &["account", "dashboard", "product"],
+        _ => &[],
+    };
+    pages.contains(&first.as_str())
+}
+
 pub fn repo_from_link(link: &str) -> Option<(String, String)> {
     let link = link.trim();
     let link = link.strip_prefix("git+").unwrap_or(link);
@@ -226,6 +243,14 @@ mod tests {
         ] {
             assert_eq!(repo_from_link(link), None, "{link}");
         }
+    }
+
+    #[test]
+    fn pages_of_a_forge_are_no_repositories() {
+        assert!(is_forge_page("github.com", "orgs/acme"));
+        assert!(is_forge_page("gitlab.com", "groups/acme/zorb"));
+        assert!(!is_forge_page("github.com", "acme/orgs"));
+        assert!(!is_forge_page("git.zorb.example", "orgs/acme"));
     }
 
     #[test]

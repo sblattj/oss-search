@@ -1,0 +1,95 @@
+{
+ "totalHits": 182,
+ "data": [
+  {
+   "id": "Moq",
+   "version": "4.21.0",
+   "description": "Moq is the most popular and friendly mocking framework for .NET.",
+   "projectUrl": "https://github.com/moq/moq",
+   "licenseUrl": "https://www.nuget.org/packages/Moq/4.21.0/license",
+   "tags": [
+    "moq",
+    "tdd",
+    "mocking",
+    "mocks",
+    "unittesting",
+    "agile",
+    "unittest"
+   ],
+   "totalDownloads": 1376956346
+  },
+  {
+   "id": "FakeItEasy",
+   "version": "9.0.1",
+   "description": "It's faking amazing! The easy mocking library for .NET that works great in C# and VB.NET alike. No need to know the difference between a stub, a mock or a spy, everything's a fake! The easy to use, refactoring friendly API makes faking a breeze.",
+   "projectUrl": "https://fakeiteasy.github.io/",
+   "licenseUrl": "https://www.nuget.org/packages/FakeItEasy/9.0.1/license",
+   "tags": [
+    "TDD",
+    "unittesting",
+    "mocks",
+    "mocking",
+    "fakes",
+    "faking",
+    "stubs",
+    "stubbing",
+    "spy",
+    "spies",
+    "doubles",
+    "isolation",
+    "substitutes",
+    "substitution"
+   ],
+   "totalDownloads": 88990124
+  },
+  {
+   "id": "Moq.EntityFrameworkCore",
+   "version": "11.0.0.2",
+   "description": "Library that provides methods that will help you with mocking Entity Framework Core. Easily mock DbSet and DbContext for unit testing with Moq.",
+   "projectUrl": "https://github.com/MichalJankowskii/Moq.EntityFrameworkCore",
+   "licenseUrl": "https://www.nuget.org/packages/Moq.EntityFrameworkCore/11.0.0.2/license",
+   "tags": [
+    "Moq",
+    "mocking",
+    "EF",
+    "EntityFramework",
+    "DbSet",
+    "DbContext",
+    "unit-test",
+    "testing",
+    "framework",
+    "TDD",
+    "BDD",
+    "EntityFrameworkCore",
+    "EFCore",
+    "mock",
+    "unittest"
+   ],
+   "totalDownloads": 25682682
+  },
+  {
+   "id": "JustMock",
+   "version": "2026.4.1209.634",
+   "description": "The most powerful free mocking library available for .NET developers.",
+   "projectUrl": "https://github.com/telerik/JustMockLite",
+   "licenseUrl": "https://www.nuget.org/packages/JustMock/2026.4.1209.634/license",
+   "tags": [
+    "tdd",
+    "mocking",
+    "mocks",
+    "mock",
+    "aaa",
+    "unittest",
+    "unittesting",
+    "unit-testing",
+    "testing",
+    "fake",
+    "faking",
+    "stub",
+    "stubbing",
+    "isolation"
+   ],
+   "totalDownloads": 4502059
+  }
+ ]
+}

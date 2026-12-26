@@ -170,6 +170,8 @@ pub fn sanitize_rows(rows: &mut [Value]) -> SanitizeReport {
 
 const CONCISE_KEEP_REPOS: &[&str] = &[
     "repo",
+    "package",
+    "registry",
     "name_match",
     "wordings_matched",
     "stars",

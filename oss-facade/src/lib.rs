@@ -1,4 +1,5 @@
 pub mod cooldown;
+mod crates_io;
 mod deps_dev;
 mod ecosystems;
 mod error;
@@ -7,6 +8,9 @@ mod github_content;
 mod grep_app;
 mod http;
 mod npms;
+mod nuget;
+mod packages;
+mod pypi;
 mod rate;
 mod sourcegraph;
 mod token;
@@ -18,6 +22,7 @@ pub(crate) fn error_snippet(body: &str) -> String {
 }
 
 pub use cooldown::{format_wait, skipped_reason, Cooldown, DEFAULT_COOLDOWN, MAX_COOLDOWN, SHORT_RETRY_MAX};
+pub use crates_io::{CratesIoClient, CRATES_IO_BASE, CRATES_IO_SPACING};
 pub use deps_dev::{DepsAdvisory, DepsDevClient, DepsVersionDetails, DepsVersionInfo, DEPS_DEV_BASE};
 pub use ecosystems::{
     EcosystemsClient, EcosystemsPackage, EcosystemsPackageMeta, EcosystemsRepo, EcosystemsRepoMeta,
@@ -34,6 +39,9 @@ pub use github_content::{
 pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_BASE};
 pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
 pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
+pub use nuget::{NugetClient, NUGET_BASE};
+pub use packages::{PackageHit, PackageOrder, PackagePage, Registry, PACKAGE_USER_AGENT};
+pub use pypi::{is_gone, PypiClient};
 pub use rate::RateLimiter;
 pub use sourcegraph::{SourcegraphClient, SOURCEGRAPH_BASE, SOURCEGRAPH_DEADLINE};
 pub use token::{

@@ -41,6 +41,13 @@ impl EcosystemsClient {
         }
     }
 
+    /// PyPI word search at the same service. A rate limit the lookups met
+    /// pauses it too, not the other way round: the lookups serve every
+    /// registry, and find out for themselves.
+    pub fn pypi_search(&self) -> crate::PypiClient {
+        crate::PypiClient::after(&self.packages_base, self.packages_cooldown.clone())
+    }
+
     pub async fn repository(&self, owner: &str, repo: &str) -> Result<EcosystemsRepo> {
         self.repository_on("github.com", owner, repo).await
     }
@@ -273,7 +280,21 @@ pub struct EcosystemsPackageMeta {
     pub latest_release_number: Option<String>,
     pub latest_release_published_at: Option<String>,
     pub versions_count: Option<u64>,
+    /// Set when something is wrong with it, `removed` for one.
+    pub status: Option<String>,
     pub first_release_published_at: Option<String>,
+    /// What ecosyste.ms knows about the repository, in the same answer.
+    #[serde(deserialize_with = "readable_or_none")]
+    pub repo_metadata: Option<EcosystemsRepoMeta>,
+}
+
+/// An extra that cannot be read must not cost the package it comes with.
+fn readable_or_none<'de, D>(input: D) -> std::result::Result<Option<EcosystemsRepoMeta>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(input)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 #[async_trait::async_trait]
@@ -616,5 +637,22 @@ mod tests {
         }
         let ok = client.search_code("react", &Filters::default()).await.unwrap();
         assert_eq!(ok.status, Status::Ok);
+    }
+
+    #[test]
+    fn an_unreadable_repository_does_not_cost_the_package() {
+        let read = |repo: serde_json::Value| {
+            serde_json::from_value::<EcosystemsPackageMeta>(
+                serde_json::json!({"name": "zorb", "repo_metadata": repo}),
+            )
+            .unwrap()
+        };
+        let good = read(serde_json::json!({"full_name": "acme/zorb", "stargazers_count": 7}));
+        assert_eq!(good.repo_metadata.unwrap().stargazers_count, Some(7));
+        for odd in [serde_json::json!({"topics": null}), serde_json::json!("x"), serde_json::json!(null)] {
+            let meta = read(odd);
+            assert_eq!(meta.name.as_deref(), Some("zorb"));
+            assert!(meta.repo_metadata.is_none());
+        }
     }
 }

@@ -10,7 +10,7 @@ use hotset::HotsetAction;
 #[command(name = "oss-cli", version, about = "Agent-facing OSS search over the 7-tool surface")]
 struct Cli {
     /// Use the live engine (real backends: github, grep.app, npms.io,
-    /// ecosyste.ms, deps.dev). Default is the offline stub engine.
+    /// crates.io, NuGet, PyPI through ecosyste.ms, deps.dev). Default is the offline stub engine.
     #[arg(long)]
     live: bool,
     #[command(subcommand)]

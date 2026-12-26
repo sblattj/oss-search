@@ -16,7 +16,7 @@ pub(crate) const MAX_SHORTER: usize = 3;
 
 /// Words that rarely appear in a project's name or description but make every
 /// search that contains them stricter.
-const FILLER: &[&str] = &[
+pub(crate) const FILLER: &[&str] = &[
     "a", "an", "and", "the", "for", "with", "of", "in", "on", "to", "using", "via", "by", "from",
     "that", "is", "are", "library", "libraries", "framework", "frameworks", "tool", "tools",
     "toolkit", "package", "packages", "module", "engine", "software", "system", "app",
