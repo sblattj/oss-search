@@ -318,3 +318,50 @@ async fn a_failed_source_is_said_and_the_others_still_answer() {
     assert_eq!(out["partial"], true);
     assert!(out["incomplete"].as_str().unwrap().contains("docs-site"), "{out}");
 }
+
+#[tokio::test]
+async fn a_weak_or_empty_answer_names_pages_to_open() {
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("docs/part{i}.md"), format!("# Part {i}\n\nThe pool is a thing of part {i}.")))
+        .collect();
+    files.push(("docs/eviction.md".into(), "# Eviction\n\nOld things go first.".into()));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let world = World::new("", &files).await;
+
+    // Weak: one common word is found, the rare ones are not.
+    let args = json!({"repo": "acme/zorb", "pattern": "pool quiesce backpressure hysteresis", "limit": 2});
+    let engine = world.engine().await;
+    let out = ask(&engine, args.clone()).await.unwrap();
+    let pages = out["other_pages"]["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 15, "{out}");
+    let shown: Vec<&Value> = out["results"].as_array().unwrap().iter().map(|r| &r["page"]).collect();
+    assert!(pages.iter().all(|p| !shown.contains(&&p["page"])), "{out}");
+    assert!(pages[0]["title"].as_str().unwrap().starts_with("Part "), "{out}");
+    let note = out["other_pages"]["note"].as_str().unwrap();
+    assert!(note.starts_with("15 of ") && note.contains("oss_fetch_file"), "{note}");
+    assert!(out["warnings"].to_string().contains("does not show that the docs lack it"), "{out}");
+
+    // Only the first page of an answer has them.
+    let mut second = args;
+    second["cursor"] = out["next_cursor"].clone();
+    let second = ask(&engine, second).await.unwrap();
+    assert!(second.get("other_pages").is_none(), "{second}");
+
+    // Empty: nothing matches, and the pages are still named. The site's own
+    // titles are cleaned like any other text.
+    let small = World::new("https://docs.zorb.example", &[("docs/pool.md", "# Pool\n\nIt holds ten.")]).await;
+    let index: String = (0..20).map(|i| format!("- [Lease \u{202e}{i}](/lease{i}.md)\n")).collect();
+    on(&small.site, "/llms.txt", text(&index)).await;
+    let out = small.ask("hysteresis").await;
+    assert_eq!(out["results"].as_array().unwrap().len(), 0);
+    assert!(out["warnings"].to_string().contains("no match in the "), "{out}");
+    let named = out["other_pages"].to_string();
+    assert!(named.contains("https://docs.zorb.example/lease1"), "{named}");
+    assert!(named.contains("Lease <U+202E>"), "{named}");
+    assert!(!named.contains('\u{202e}'), "{named}");
+
+    // A clear answer needs none.
+    let out = world.ask("eviction").await;
+    assert_eq!(out["results"][0]["page"], "docs/eviction.md", "{out}");
+    assert!(out.get("other_pages").is_none(), "{out}");
+}

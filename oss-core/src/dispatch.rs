@@ -7,7 +7,7 @@ use crate::params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams,
     RepoTreeParams, ResponseFormat, SearchCodeParams, SearchReposParams, ToolParams,
 };
-use crate::shaping::{apply_response_format, sanitize_rows};
+use crate::shaping::{apply_response_format, sanitize_rows, sanitize_str};
 use crate::TOOL_NAMES;
 
 pub const BYTE_CAP: usize = 25_000;
@@ -166,11 +166,18 @@ fn finish(
         statuses,
         mut warnings,
         not_read,
+        mut other_pages,
     } = out;
     if let Some(fmt) = fmt {
         apply_response_format(&mut results, tool, mode, fmt);
     }
-    let report = sanitize_rows(&mut results);
+    let mut report = sanitize_rows(&mut results);
+    // Titles are other people's text too.
+    for page in other_pages.iter_mut().flat_map(|o| &mut o.pages) {
+        for text in page.title.iter_mut().chain([&mut page.page]) {
+            *text = sanitize_str(text, &mut report);
+        }
+    }
     if report.bidi_escaped > 0 {
         warnings.push(format!(
             "output sanitized: {} bidi override character(s) replaced with visible <U+XXXX> markers",
@@ -203,6 +210,7 @@ fn finish(
         incomplete,
         fewer_words,
         not_read,
+        other_pages,
         backend_status,
         warnings,
         truncated: false,
@@ -237,6 +245,7 @@ mod tests {
                 incomplete: None,
                 fewer_words: None,
                 not_read: vec![],
+                other_pages: None,
                 backend_status: vec![BackendStatus::ok("stub")],
                 warnings: vec![],
                 truncated: false,

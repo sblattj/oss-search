@@ -10,9 +10,9 @@ mod shaping;
 mod stub;
 
 pub use dispatch::{call_tool, BYTE_CAP};
-pub use doc_search::{DocMatches, DocPage, DocQuery};
+pub use doc_search::{COVERED, DocMatches, DocPage, DocQuery};
 pub use engine::{cursor_offset, malformed_cursor, EngineOutput, SearchEngine};
-pub use envelope::{BackendState, BackendStatus, Envelope, FewerWords};
+pub use envelope::{BackendState, BackendStatus, Envelope, FewerWords, OtherPage, OtherPages};
 pub use error::ToolError;
 pub use params::{
     CodeSearchMode, FetchDocsParams, FetchFileParams, GuideParams, LineRange, RepoProfileParams,

@@ -14,7 +14,7 @@ pub fn guide_document() -> Value {
             "oss_repo_profile: one-repo brief (ecosyste.ms + deps.dev merged)",
             "oss_repo_tree: file map via the GitHub trees API before guessing any path",
             "oss_fetch_file: byte-exact file read via the GitHub contents API, prefer line_range",
-            "oss_fetch_docs: how do I do X with this project? Passages from its README, docs files and llms.txt site pages, ranked by the words of the question; \"quoted phrase\" or /regex/ for matching lines; not_read = what was left out",
+            "oss_fetch_docs: how do I do X with this project? Passages from its README, docs files and llms.txt site pages, ranked by the words of the question; \"quoted phrase\" or /regex/ for matching lines; not_read = what was left out, other_pages = what to open when the answer is weak",
         ],
         "query_grammar": {
             "text_dialect": {

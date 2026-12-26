@@ -38,17 +38,30 @@ pub struct DocMatches {
     /// The best passage has at least half of the searched words in its headings
     /// or its page name, so it is likely about them and not a mere mention.
     pub on_topic: bool,
+    pub pages_read: usize,
 }
 
+/// Below this much coverage the best passage may well not be the answer.
+pub const COVERED: f64 = 0.75;
+
 impl DocMatches {
+    /// Nothing found, or nothing that has most of what was searched for.
+    pub fn is_weak(&self) -> bool {
+        self.rows.is_empty() || self.coverage < COVERED
+    }
+
     /// One page of the rows, saying which words were found nowhere.
     pub fn page(&self, offset: u64, limit: u64) -> EngineOutput {
         let mut warnings = Vec::new();
         if !self.words_nowhere.is_empty() {
             warnings.push(format!("none of the pages read has: {}", self.words_nowhere.join(", ")));
         }
-        if self.coverage < 0.5 && !self.rows.is_empty() {
-            warnings.push("weak answer: no passage has most of the words searched".to_string());
+        if self.is_weak() {
+            let what = if self.rows.is_empty() { "no match" } else { "weak match: the best passage lacks some of the main words" };
+            warnings.push(format!(
+                "{what} in the {} pages read. This does not show that the docs lack it: they may use other words, or be on a page or site that was not read (see not_read)",
+                self.pages_read
+            ));
         }
         EngineOutput { warnings, ..EngineOutput::window(&self.rows, offset, limit, Value::clone) }
     }
@@ -99,10 +112,11 @@ impl DocQuery {
     }
 
     pub fn search(&self, repo: &str, pages: &[DocPage]) -> DocMatches {
-        match self {
+        let found = match self {
             Self::Lines(matcher, _) => matching_lines(matcher, repo, pages),
             Self::Words(terms) => best_sections(terms, repo, pages),
-        }
+        };
+        DocMatches { pages_read: pages.len(), ..found }
     }
 }
 
@@ -387,7 +401,7 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
             })
         })
         .collect();
-    DocMatches { rows, lines_matched: 0, words_nowhere, coverage, on_topic }
+    DocMatches { rows, words_nowhere, coverage, on_topic, ..DocMatches::default() }
 }
 
 /// The last heading of a section and how its text begins, without marks.

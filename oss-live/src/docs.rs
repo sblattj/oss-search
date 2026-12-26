@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use oss_core::{
     cursor_offset, malformed_cursor, BackendState, BackendStatus, DocMatches, DocPage, DocQuery,
-    EngineOutput, FetchDocsParams, ToolError,
+    shorten, EngineOutput, FetchDocsParams, OtherPage, OtherPages, ToolError, COVERED,
 };
 use oss_facade::{
     follow_link, same_site, web_address, FacadeError, PageError, RequestBudget, TEXTS_PER_REQUEST,
@@ -36,7 +36,6 @@ const ROUNDS: [(usize, usize); 2] = [(12, 6), (16, 6)];
 /// Docs files per round when GitHub gives many in one request, which it does
 /// only with a token.
 const BULK_ROUNDS: [usize; 2] = [TEXTS_PER_REQUEST, 2 * TEXTS_PER_REQUEST];
-const COVERED: f64 = 0.75;
 /// Requests for them, repeats to a busy server included.
 const MAX_FILE_REQUESTS: usize = 70;
 /// Files asked from the API, which allows few requests, after the file server
@@ -46,6 +45,8 @@ const MAX_API_FILES: usize = 6;
 const MAX_SITE_REQUESTS: usize = 30;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_NOT_READ: usize = 8;
+/// Pages named for a reader to open when the answer is weak.
+const MAX_OTHER_PAGES: usize = 15;
 
 type NotRead = Vec<String>;
 
@@ -81,6 +82,8 @@ pub(crate) struct Recent {
 
 struct Answer {
     found: DocMatches,
+    /// Known pages without a passage in `found`: unread ones first, by name.
+    rest: Vec<OtherPage>,
     statuses: Vec<BackendStatus>,
     not_read: NotRead,
     partial: bool,
@@ -156,13 +159,42 @@ pub(crate) async fn run(inner: &Inner, params: &FetchDocsParams) -> Result<Engin
     }
     let page = answer.found.page(cursor.map_or(0, |(offset, _)| offset), params.limit);
     let with_id = |cursor: Option<String>| cursor.map(|c| format!("{c}~{id}"));
+    let other_pages = (cursor.is_none() && answer.found.is_weak()).then(|| other_pages(&answer, page.results.len()));
     Ok(EngineOutput {
+        other_pages: other_pages.flatten(),
         partial: answer.partial,
         next_cursor: with_id(page.next_cursor),
         end_cursor: with_id(page.end_cursor),
         statuses: Some(answer.statuses.clone()),
         not_read: answer.not_read.clone(),
         ..page
+    })
+}
+
+/// Pages to open when the first `shown` passages do not answer: those with a
+/// weaker passage, then `rest`.
+fn other_pages(answer: &Answer, shown: usize) -> Option<OtherPages> {
+    let page_of = |row: &Value| row["page"].as_str().unwrap_or_default().to_string();
+    let (first, later) = answer.found.rows.split_at(shown);
+    let mut seen: HashSet<String> = first.iter().map(page_of).collect();
+    let with_passage = later.iter().filter(|row| row["source"] != "llms.txt").map(|row| OtherPage {
+        title: row["heading"].as_str().and_then(|h| h.split(" > ").next()).map(str::to_string),
+        page: page_of(row),
+    });
+    let mut pages: Vec<OtherPage> =
+        with_passage.chain(answer.rest.iter().cloned()).filter(|p| seen.insert(p.page.clone())).collect();
+    let known = pages.len();
+    pages.retain(|p| p.page.len() <= 300);
+    pages.truncate(MAX_OTHER_PAGES);
+    for page in &mut pages {
+        page.title = page.title.take().filter(|t| !t.is_empty()).map(|t| shorten(&t, 80));
+    }
+    (!pages.is_empty()).then(|| OtherPages {
+        note: format!(
+            "{} of {known} other known pages, best guess first. Open a path with oss_fetch_file; a web address needs a web fetch tool of your own",
+            pages.len()
+        ),
+        pages,
     })
 }
 
@@ -273,6 +305,13 @@ async fn look_up(
             *entry = status::degraded(backend, detail);
         }
     }
+    let unread_links = links[links_asked..].iter().map(|(_, l)| (l.title.clone(), l.url.clone()));
+    let read_pages = pages.iter().filter(|p| p.source != "llms.txt").map(|p| (String::new(), p.page.clone()));
+    let rest = unread_links
+        .chain(unread_files.iter().map(|p| (String::new(), p.to_string())))
+        .chain(read_pages)
+        .map(|(title, page)| OtherPage { title: Some(title), page })
+        .collect();
     let mut left_out = project.not_read.clone();
     let left = unread_files.len();
     if left > 0 {
@@ -294,6 +333,7 @@ async fn look_up(
     }
     Ok(Answer {
         found,
+        rest,
         partial: statuses.iter().any(|s| s.status != BackendState::Ok),
         statuses,
         not_read,
