@@ -114,7 +114,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "repo": { "type": "string", "description": "owner/name of the project, or of the repository its docs are kept in." },
                     "pattern": { "type": "string", "description": "Words or a question: matched word by word, in any order and form. \"a quoted phrase\" or /regex/ (both case-insensitive) list the matching lines of the pages read instead." },
                     "docs_host": { "type": "string", "description": "Docs site to use instead of the homepage the project names, e.g. docs.example.com. Public https only; read when it has an llms.txt." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 },
                     "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same: the next best passages of the pages read." }
                 },
                 "required": ["repo", "pattern"],
