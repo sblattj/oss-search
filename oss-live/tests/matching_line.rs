@@ -383,6 +383,37 @@ async fn plain_probe_next_to_a_regex_stays_plain() {
     assert!(sent[1].contains("patternType:regexp"), "{sent:?}");
 }
 
+// ---------------------------------------------------------------- one owner only
+
+/// `vercel/` is what the tool's own description offers: every source gets it,
+/// and a row of another owner is not shown.
+#[tokio::test]
+async fn owner_filter_reaches_every_source() {
+    for filter in ["vercel/", "vercel"] {
+        let server = MockServer::start().await;
+        let found: &[(&str, &str, &[&str])] =
+            &[("Vercel/one", "1.rs", &["spawn_zorb"]), ("notvercel/two", "2.rs", &["spawn_zorb"])];
+        github(&server, github_answer(found)).await;
+        others_find_nothing(&server).await;
+
+        let out = search(&server, json!({"probes": ["spawn_zorb"], "repo_filter": filter})).await;
+
+        assert_eq!(sent_queries(&server, "/search/code").await, ["spawn_zorb user:vercel"], "{filter}");
+        let sourcegraph = sent_queries(&server, "/.api/search/stream").await;
+        assert!(sourcegraph[0].contains(r"repo:^github\.com/vercel/"), "{filter}: {sourcegraph:?}");
+        let requests = server.received_requests().await.unwrap();
+        let bodies = requests.iter().filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok());
+        let grep_repos: Vec<Value> = bodies
+            .filter(|b| b["method"] == json!("tools/call"))
+            .map(|b| b["params"]["arguments"]["repo"].clone())
+            .collect();
+        assert_eq!(grep_repos, [json!("vercel/")], "{filter}");
+        let rows = out["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{filter}: {rows:?}");
+        assert!(rows[0].to_string().contains("Vercel/one"), "{filter}: {rows:?}");
+    }
+}
+
 // ----------------------------------------------------------------- slow sources
 
 const HANGS: Duration = Duration::from_secs(120);

@@ -317,12 +317,15 @@ pub(crate) async fn group(
     }
 
     // 2. Shared filters; only GitHub has pages.
+    let (owner, repo) = match params.repo_filter.as_deref().map(|f| f.trim_end_matches('/')) {
+        None | Some("") => (None, None),
+        Some(name) if name.contains('/') => (None, Some(name.to_string())),
+        Some(owner) => (Some(owner.to_string()), None),
+    };
     let filters = Filters {
         language: params.language.clone(),
-        repo: params
-            .repo_filter
-            .clone()
-            .filter(|f| f.contains('/') && !f.ends_with('/')),
+        repo,
+        user: owner,
         path: params.path.clone(),
         limit: Some(GROUP_SIZE as u32),
         offset: Some(0),
@@ -619,6 +622,11 @@ async fn ask_all<C: BackendClient>(
             Ok(resp) => resp,
             Err(e) => BackendResponse::unavailable(e.to_string(), Duration::ZERO),
         };
+        // grep.app finds a name inside another: `ai/` is in `openai/` too.
+        if let Some(owner) = &filters.user {
+            let of_owner = |repo: &str| repo.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case(owner));
+            resp.hits.retain(|h| h.repo.as_deref().is_none_or(of_owner));
+        }
         // Say how long the caller waits, not what was left of that.
         if let Status::TooSlow { waited, .. } = &mut resp.status {
             *waited = wait;

@@ -314,6 +314,8 @@ impl McpGrepAppClient {
         }
         if let Some(repo) = &filters.repo {
             arguments["repo"] = serde_json::json!(repo);
+        } else if let Some(owner) = filters.org.as_ref().or(filters.user.as_ref()) {
+            arguments["repo"] = serde_json::json!(format!("{owner}/"));
         }
         if let Some(path) = &filters.path {
             arguments["path"] = serde_json::json!(path);
