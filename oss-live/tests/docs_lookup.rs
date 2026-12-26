@@ -177,6 +177,36 @@ async fn a_lookup_sends_few_requests_and_a_second_one_fewer() {
 }
 
 #[tokio::test]
+async fn more_pages_are_read_when_the_first_ones_do_not_answer() {
+    let mut files: Vec<(String, String)> =
+        (0..15).map(|i| (format!("docs/pool{i}.md"), "# Pool\n\nAbout the pool.".into())).collect();
+    files.push(("docs/settings.md".into(), "# Settings\n\nThe pool drains with `drain`.".into()));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let world = World::new("", &files).await;
+    let out = world.ask("drain pool").await;
+    assert_eq!(out["results"][0]["page"], "docs/settings.md", "{out}");
+    assert!(out.get("not_read").is_none(), "{out}");
+}
+
+#[tokio::test]
+async fn a_file_the_file_server_does_not_give_comes_from_the_api() {
+    let world = World::new("", &[]).await;
+    let tree = json!({"sha": "x", "truncated": false, "tree": [{"path": "docs/pool.md", "type": "blob"}]});
+    world.github.reset().await;
+    on(&world.github, "/repos/acme/zorb/git/trees/HEAD", ResponseTemplate::new(200).set_body_json(tree)).await;
+    let file = json!({"path": "docs/pool.md", "size": 9, "encoding": "base64", "content": "cG9vbCBvZiB0ZW4="});
+    let answer = ResponseTemplate::new(200).set_body_json(file);
+    on(&world.github, "/repos/acme/zorb/contents/docs/pool.md", answer).await;
+    on(&world.github, "/acme/zorb/HEAD/docs/pool.md", ResponseTemplate::new(503)).await;
+    // ecosyste.ms knows the project but no homepage.
+    let meta = json!({"full_name": "acme/zorb", "metadata": {"files": {}}});
+    on(&world.github, "/api/v1/repositories/lookup", ResponseTemplate::new(200).set_body_json(meta)).await;
+    let out = world.ask("pool").await;
+    assert_eq!(out["results"][0]["quote"], "pool of ten", "{out}");
+    assert_eq!(out["partial"], false);
+}
+
+#[tokio::test]
 async fn paging_shows_every_passage_once() {
     let body: String = (0..30).map(|i| format!("## Pool {i}\n\npool text {i} {}\n\n", "more ".repeat(300))).collect();
     let world = World::new("", &[("docs/pool.md", &body)]).await;

@@ -10,6 +10,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,14 +28,17 @@ use crate::Inner;
 
 /// Longest one lookup may take; what is unread by then is said so.
 const LOOKUP_TIME: Duration = Duration::from_secs(25);
-/// Docs files fetched per lookup.
-const MAX_FILES: usize = 12;
+/// Pages read per lookup, as (docs files, site pages). The second round is only
+/// for a search that the first pages do not clearly answer.
+const ROUNDS: [(usize, usize); 2] = [(12, 6), (16, 6)];
+const COVERED: f64 = 0.75;
 /// Requests for them, repeats to a busy server included.
-const MAX_FILE_REQUESTS: usize = 40;
-/// Site pages fetched per lookup.
-const MAX_SITE_PAGES: usize = 6;
+const MAX_FILE_REQUESTS: usize = 70;
+/// Files asked from the API, which allows few requests, after the file server
+/// failed.
+const MAX_API_FILES: usize = 6;
 /// Requests to the docs site per lookup, redirects included.
-const MAX_SITE_REQUESTS: usize = 20;
+const MAX_SITE_REQUESTS: usize = 30;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_NOT_READ: usize = 8;
 
@@ -188,60 +192,96 @@ async fn look_up(
         }
     };
 
-    let files = choose_files(&project.files, query);
-    let links = choose_links(&project.links, query);
-    let file_budget = RequestBudget::new(MAX_FILE_REQUESTS);
-    let (from_repo, from_site) = tokio::join!(
-        in_parallel(files.iter().map(|path| read_file(inner, &project, path, &file_budget, by))),
-        in_parallel(links.iter().map(|link| read_link(inner, link, &site_budget, by))),
-    );
-
-    let mut not_read = project.not_read.clone();
-    let left = project.files.len() - files.len();
-    if left > 0 {
-        not_read.push(format!(
-            "{left} of {} docs files in the repository: only the {} whose names fit the search best were read",
-            project.files.len(),
-            files.len()
-        ));
-    }
-    let left = project.links.len() - links.len();
-    if left > 0 {
-        not_read.push(format!("{left} of {} pages listed in llms.txt, for the same reason", project.links.len()));
-    }
-    let mut pages: Vec<DocPage> = project.readme.iter().cloned().collect();
+    let files = rank_files(&project.files, query);
+    let links = rank_links(&project.links, &files[..files.len().min(ROUNDS[0].0)], query);
+    let budgets = Budgets {
+        files: RequestBudget::new(MAX_FILE_REQUESTS),
+        api: AtomicUsize::new(MAX_API_FILES),
+        site: site_budget,
+    };
+    let mut not_read = Vec::new();
     let mut statuses = project.statuses.clone();
-    for (backend, read) in [("github-contents", from_repo), ("docs-site", from_site)] {
-        let asked = read.len();
-        let mut failed = Vec::new();
-        for page in read {
-            match page {
-                Ok(page) => pages.push(page),
-                Err((url, why)) => {
-                    if matches!(why, PageError::Failed(_)) {
-                        failed.push(why.to_string());
+    let mut pages: Vec<DocPage> = project.readme.iter().chain(&project.indexes).cloned().collect();
+    let (mut files_asked, mut links_asked) = (0, 0);
+    let mut failed: [Vec<String>; 2] = Default::default();
+    let mut found = DocMatches::default();
+    for (round, (more_files, more_links)) in ROUNDS.into_iter().enumerate() {
+        let some_files = &files[files_asked..files.len().min(files_asked + more_files)];
+        // First only pages that are named like the search.
+        let some_links: Vec<&Link> = links[links_asked..]
+            .iter()
+            .take(more_links)
+            .take_while(|(score, _)| round > 0 || *score > 0.0)
+            .map(|(_, link)| *link)
+            .collect();
+        if round > 0 && some_files.is_empty() && some_links.is_empty() {
+            break;
+        }
+        files_asked += some_files.len();
+        links_asked += some_links.len();
+        let (from_repo, from_site) = tokio::join!(
+            in_parallel(some_files.iter().map(|path| read_file(inner, &project, path, &budgets, by))),
+            in_parallel(some_links.iter().map(|link| read_link(inner, link, &budgets.site, by))),
+        );
+        for (read, failed) in [from_repo, from_site].into_iter().zip(&mut failed) {
+            for page in read {
+                match page {
+                    Ok(page) => pages.push(page),
+                    Err((url, why)) => {
+                        if matches!(why, PageError::Failed(_)) {
+                            failed.push(why.to_string());
+                        }
+                        not_read.push(format!("{url}: {why}"));
                     }
-                    not_read.push(format!("{url}: {why}"));
                 }
             }
         }
-        if let (Some(why), Some(entry)) = (failed.first(), statuses.iter_mut().find(|s| s.backend == backend)) {
-            let before = entry.detail.take().map(|d| format!("; {d}")).unwrap_or_default();
-            *entry = status::degraded(backend, format!("{} of {asked} pages failed, first: {why}{before}", failed.len()));
+        found = query.search(&project.repo, &pages);
+        if found.on_topic && found.coverage >= COVERED || Instant::now() >= by {
+            break;
         }
     }
-    pages.extend(project.indexes.iter().cloned());
+    for (backend, asked, failed) in
+        [("github-contents", files_asked, &failed[0]), ("docs-site", links_asked, &failed[1])]
+    {
+        if let (Some(why), Some(entry)) = (failed.first(), statuses.iter_mut().find(|s| s.backend == backend)) {
+            let before = entry.detail.take().map(|d| format!("; {d}")).unwrap_or_default();
+            let detail = format!("{} of {asked} pages failed, first: {why}{before}", failed.len());
+            *entry = status::degraded(backend, detail);
+        }
+    }
+    let mut left_out = project.not_read.clone();
+    let left = files.len() - files_asked;
+    if left > 0 {
+        left_out.push(format!(
+            "{left} of {} docs files in the repository: only the {files_asked} whose names fit the search best were read",
+            files.len()
+        ));
+    }
+    let left = links.len() - links_asked;
+    if left > 0 {
+        left_out.push(format!("{left} of {} pages listed in llms.txt, for the same reason", project.links.len()));
+    }
+    left_out.append(&mut not_read);
+    let mut not_read = left_out;
     if not_read.len() > MAX_NOT_READ {
         let more = not_read.len() - (MAX_NOT_READ - 1);
         not_read.truncate(MAX_NOT_READ - 1);
         not_read.push(format!("{more} more pages"));
     }
     Ok(Answer {
-        found: query.search(&project.repo, &pages),
+        found,
         partial: statuses.iter().any(|s| s.status != BackendState::Ok),
         statuses,
         not_read,
     })
+}
+
+/// What one lookup may still ask for.
+struct Budgets {
+    files: RequestBudget,
+    api: AtomicUsize,
+    site: RequestBudget,
 }
 
 async fn in_parallel<T>(work: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
@@ -392,7 +432,9 @@ async fn open_project(
             .filter(|p| p.rsplit('/').next() == Some("llms.txt") && !skipped_folder(p))
             .min_by_key(|p| p.matches('/').count())
     {
-        match read_file(inner, &project, path, &RequestBudget::new(5), by).await {
+        let budgets =
+            Budgets { files: RequestBudget::new(5), api: AtomicUsize::new(1), site: RequestBudget::new(0) };
+        match read_file(inner, &project, path, &budgets, by).await {
             Ok(page) => indexes.push(DocPage { source: "llms.txt", ..page }),
             Err((url, why)) => not_read.push(format!("{url}: {why}")),
         }
@@ -567,30 +609,42 @@ fn name_parts(path: &str) -> String {
     last.into_iter().take(2).collect::<Vec<_>>().join(" ")
 }
 
-fn choose_files(files: &[String], query: &DocQuery) -> Vec<String> {
+/// The docs files, the one named most like the search first.
+fn rank_files<'a>(files: &'a [String], query: &DocQuery) -> Vec<&'a String> {
     let names: Vec<(String, String)> = files.iter().map(|p| (name_parts(p), p.clone())).collect();
     let mut order: Vec<(f64, &String)> =
         query.score_names(&names).iter().zip(files).map(|(s, p)| (s * docs_weight(p), p)).collect();
     // Without a match in the name, the general pages come first.
     let depth = |p: &String| (docs_weight(p) < 1.0, p.matches('/').count(), p.len());
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| depth(a.1).cmp(&depth(b.1))));
-    order.into_iter().take(MAX_FILES).map(|(_, p)| p.clone()).collect()
+    order.into_iter().map(|(_, p)| p).collect()
 }
 
-fn choose_links(links: &[Link], query: &DocQuery) -> Vec<Link> {
-    let path = |l: &Link| l.url.splitn(4, '/').nth(3).unwrap_or("").to_string();
-    let names: Vec<(String, String)> =
-        links.iter().map(|l| (format!("{} {}", l.title, name_parts(&path(l))), l.about.clone())).collect();
-    let mut order: Vec<(f64, usize)> = query
+fn link_path(link: &Link) -> &str {
+    link.url.splitn(4, '/').nth(3).unwrap_or("")
+}
+
+/// The pages of an index, best name first, without those that are read from
+/// the repository already.
+fn rank_links<'a>(links: &'a [Link], files: &[&String], query: &DocQuery) -> Vec<(f64, &'a Link)> {
+    let plain = |path: &str| -> String {
+        name_parts(path).to_lowercase().chars().filter(|c| c.is_alphabetic()).collect()
+    };
+    let from_repo: HashSet<String> = files.iter().map(|p| plain(p)).collect();
+    let names: Vec<(String, String)> = links
+        .iter()
+        .map(|l| (format!("{} {}", l.title, name_parts(link_path(l))), l.about.clone()))
+        .collect();
+    let mut order: Vec<(f64, &Link)> = query
         .score_names(&names)
         .into_iter()
-        .enumerate()
+        .zip(links)
+        .filter(|(_, l)| !from_repo.contains(&plain(link_path(l))))
         // Everything in one file: megabytes, and the pages are listed anyway.
-        .map(|(i, s)| (if links[i].url.contains("llms-full") { 0.0 } else { s }, i))
-        .filter(|(s, _)| *s > 0.0)
+        .filter(|(_, l)| !l.url.contains("llms-full"))
         .collect();
-    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    order.into_iter().take(MAX_SITE_PAGES).map(|(_, i)| links[i].clone()).collect()
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    order
 }
 
 // ----------------------------------------------------------- reading pages
@@ -617,13 +671,25 @@ async fn read_file(
     inner: &Inner,
     project: &Project,
     path: &str,
-    budget: &RequestBudget,
+    budgets: &Budgets,
     by: Instant,
 ) -> ReadPage {
     let url = format!("{}/blob/HEAD/{}", project.html_url, path.replace(' ', "%20"));
     remembered(inner, &url, async {
-        let read = inner.pages.github_file(&inner.github_raw_base, &project.repo, path, MAX_PAGE_BYTES, budget);
-        let text = page_by(by, read).await?.text;
+        let read = inner.pages.github_file(&inner.github_raw_base, &project.repo, path, MAX_PAGE_BYTES, &budgets.files);
+        let read = page_by(by, read).await.map(|page| page.text);
+        let text = match (read, split_repo(&project.repo)) {
+            // Busy, or a private repository: the API may still have it.
+            (Err(why @ (PageError::Failed(_) | PageError::NotFound)), Some((owner, name)))
+                if budgets.api.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() =>
+            {
+                match asked_by(by, inner.github_content.file_contents(owner, name, path, None)).await {
+                    Ok(Some(file)) => file.text,
+                    _ => return Err(why),
+                }
+            }
+            (read, _) => read?,
+        };
         Ok(DocPage { page: path.to_string(), url: url.clone(), source: "docs folder", text })
     })
     .await
@@ -686,8 +752,16 @@ mod tests {
         files.push("docs/concepts/validators/index.md".into());
         files.push("docs/blog/validators.md".into());
         let query = DocQuery::new("field validation", &Value::Null).unwrap();
-        let chosen = choose_files(&files, &query);
-        assert_eq!(chosen.len(), MAX_FILES);
-        assert_eq!(chosen[0], "docs/concepts/validators/index.md");
+        let ranked = rank_files(&files, &query);
+        assert_eq!(ranked.len(), 52);
+        assert_eq!(ranked[..2], ["docs/concepts/validators/index.md", "docs/blog/validators.md"]);
+        let link = |url: &str| Link { title: "Validators".into(), url: url.into(), about: String::new() };
+        let links = [
+            link("https://zorb.example/concepts/validators/"),
+            link("https://zorb.example/llms-full.txt"),
+            link("https://zorb.example/api/validators.md"),
+        ];
+        let ranked = rank_links(&links, &ranked[..2], &query);
+        assert_eq!(ranked.iter().map(|(_, l)| l.url.as_str()).collect::<Vec<_>>(), ["https://zorb.example/api/validators.md"]);
     }
 }

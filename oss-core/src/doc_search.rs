@@ -29,16 +29,24 @@ pub struct DocMatches {
     pub lines_matched: usize,
     /// Searched words that are on none of the pages.
     pub words_nowhere: Vec<String>,
+    /// How much of the search the best covered passage has, 0 to 1. Rare words
+    /// count more.
+    pub coverage: f64,
+    /// The best passage has at least half of the searched words in its headings
+    /// or its page name, so it is likely about them and not a mere mention.
+    pub on_topic: bool,
 }
 
 impl DocMatches {
     /// One page of the rows, saying which words were found nowhere.
     pub fn page(&self, offset: u64, limit: u64) -> EngineOutput {
-        let warnings = if self.words_nowhere.is_empty() {
-            Vec::new()
-        } else {
-            vec![format!("none of the pages read has: {}", self.words_nowhere.join(", "))]
-        };
+        let mut warnings = Vec::new();
+        if !self.words_nowhere.is_empty() {
+            warnings.push(format!("none of the pages read has: {}", self.words_nowhere.join(", ")));
+        }
+        if self.coverage < 0.5 && !self.rows.is_empty() {
+            warnings.push("weak answer: no passage has most of the words searched".to_string());
+        }
         EngineOutput { warnings, ..EngineOutput::window(&self.rows, offset, limit, Value::clone) }
     }
 }
@@ -243,7 +251,8 @@ fn related(vocabulary: &HashSet<&str>, stem: &str) -> Vec<(String, f64)> {
 }
 
 /// A score per text, and the searched words that are in none of them.
-fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>) {
+/// The last number is how much of the search the best covered text has, 0 to 1.
+fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>, f64) {
     let vocabulary: HashSet<&str> = docs.iter().flat_map(|d| d.weight.keys().map(String::as_str)).collect();
     let average = docs.iter().map(|d| d.len).sum::<f64>().max(1.0) / docs.len().max(1) as f64;
     let mut nowhere = Vec::new();
@@ -273,6 +282,7 @@ fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>) {
         columns.push((telling, weights, whole));
     }
     let all_telling: f64 = columns.iter().map(|(t, ..)| t).sum::<f64>().max(f64::MIN_POSITIVE);
+    let mut best_covered = 0.0f64;
     let scores = docs
         .iter()
         .enumerate()
@@ -295,19 +305,24 @@ fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>) {
                     sum += 0.25 * (pair[0].0 + pair[1].0);
                 }
             }
+            best_covered = best_covered.max(covered / all_telling);
             sum * (0.3 + 0.7 * covered / all_telling)
         })
         .collect();
-    (scores, nowhere)
+    (scores, nowhere, best_covered)
 }
 
 fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
     let mut pieces: Vec<(usize, Section, f64)> = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_on: HashMap<String, usize> = HashMap::new();
     for (p, page) in pages.iter().enumerate() {
         for section in sections(page) {
             let plain: String = section.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if seen.insert(plain) {
+            // The site and the repository often hold the same page, with small
+            // differences in links and code marks.
+            let twin = seen_on.insert(opening(&section), p).is_some_and(|other| other != p);
+            if seen.insert(plain) && !twin {
                 let prior = match page.source {
                     "llms.txt" if section.mostly_links() => 0.5,
                     _ if section.mostly_links() => 0.7,
@@ -321,7 +336,7 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
         .iter()
         .map(|(p, s, _)| Indexed::new(&s.heading, &page_name(&pages[*p].page), &s.text))
         .collect();
-    let (scores, words_nowhere) = score(terms, &docs);
+    let (scores, words_nowhere, coverage) = score(terms, &docs);
     let mut order: Vec<(f64, usize)> = scores
         .iter()
         .zip(&pieces)
@@ -343,6 +358,11 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
         *earlier += 1;
     }
     order.sort_by(best_first);
+    let on_topic = order.first().is_some_and(|(_, i)| {
+        let (p, section, _) = &pieces[*i];
+        let title = Indexed::new(&section.heading, &page_name(&pages[*p].page), "");
+        score(terms, &[title]).1.len() * 2 <= terms.len()
+    });
     let rows = order
         .iter()
         .map(|(_, i)| {
@@ -360,7 +380,18 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
             })
         })
         .collect();
-    DocMatches { rows, lines_matched: 0, words_nowhere }
+    DocMatches { rows, lines_matched: 0, words_nowhere, coverage, on_topic }
+}
+
+/// The last heading of a section and how its text begins, without marks.
+fn opening(section: &Section) -> String {
+    let title = section.heading.rsplit(" > ").next().unwrap_or("");
+    let text = section.text.lines().filter(|l| fence_mark(l).is_none()).map(without_links);
+    std::iter::once(title.to_string())
+        .chain(text)
+        .flat_map(|line| line.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<_>>())
+        .take(title.len() + 160)
+        .collect()
 }
 
 /// The telling part of a path or address.
@@ -393,6 +424,8 @@ fn matching_lines(matcher: &LineMatcher, repo: &str, pages: &[DocPage]) -> DocMa
             }));
         }
     }
+    found.on_topic = !found.rows.is_empty();
+    found.coverage = if found.rows.is_empty() { 0.0 } else { 1.0 };
     found
 }
 
@@ -450,22 +483,26 @@ fn heading_at(lines: &[&str], i: usize, rst: bool, adoc: bool) -> Option<(usize,
         .then(|| (known.find(mark).unwrap_or(0) + 1, title.to_string(), 2))
 }
 
-/// `Title {/*its-id*/}` and `Title {#its-id}` name their own anchor.
-fn title_and_anchor(raw: &str) -> (String, String) {
-    let (title, own) = match raw.rsplit_once('{') {
-        Some((title, id)) if id.ends_with('}') && (id.starts_with("/*") || id.starts_with('#')) => {
-            (title.trim(), Some(id.trim_matches(|c| "}/*# ".contains(c)).to_string()))
-        }
-        _ => (raw, None),
-    };
+/// `[text](address)` as `text`.
+fn without_links(text: &str) -> String {
     let mut plain = String::new();
-    let mut rest = title;
+    let mut rest = text;
     while let Some((before, after)) = rest.split_once("](") {
         plain.push_str(&before.replacen('[', "", 1));
         rest = after.split_once(')').map_or("", |(_, r)| r);
     }
-    plain.push_str(rest);
-    let plain = plain.replace(['`', '*'], "");
+    plain + rest
+}
+
+/// `Title {/*its-id*/}` and `Title {#its-id}` name their own anchor.
+fn title_and_anchor(raw: &str) -> (String, String) {
+    let (title, own) = match raw.rsplit_once('{') {
+        Some((title, id)) if id.ends_with('}') && (id.starts_with("/*") || id.trim_start().starts_with('#')) => {
+            (title.trim(), Some(id.trim_matches(|c| "}/*# ".contains(c)).to_string()))
+        }
+        _ => (raw, None),
+    };
+    let plain = without_links(title).replace(['`', '*'], "");
     let slug = || {
         plain
             .to_lowercase()
@@ -628,6 +665,28 @@ mod tests {
         }
         assert!(find("\"router the on\"", &pages).is_empty());
         assert!(DocQuery::new("/cho(se/", &Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_page_held_twice_is_shown_once() {
+        let site = SERVER.replace("`with_state(state)`", "[`with_state(state)`](/api)");
+        let mut twin = page("https://zorb.example/server.md", &site);
+        twin.source = "docs site";
+        let rows = find("sharing state", &[page("docs/server.md", SERVER), twin]);
+        assert_eq!(rows.iter().filter(|r| r["heading"] == "Server > Sharing state").count(), 1);
+        // The same heading over other text stays.
+        let other = page("docs/other.md", "# Server\n\n## Sharing state\n\nState is shared by a channel.\n");
+        assert_eq!(find("sharing state", &[page("docs/server.md", SERVER), other]).len(), 2);
+    }
+
+    #[test]
+    fn a_weak_answer_says_so() {
+        let ask = |pattern: &str| {
+            let query = DocQuery::new(pattern, &Value::Null).unwrap();
+            query.search("acme/zorb", &[page("docs/server.md", SERVER)]).page(0, 5).warnings
+        };
+        assert_eq!(ask("server zeppelin airship hangar").len(), 2);
+        assert!(ask("sharing state").is_empty());
     }
 
     #[test]
