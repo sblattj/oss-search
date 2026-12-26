@@ -122,7 +122,7 @@ pub struct FetchDocsParams {
 }
 
 fn docs_default_limit() -> u64 {
-    8
+    5
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

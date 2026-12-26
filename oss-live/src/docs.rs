@@ -352,12 +352,8 @@ async fn open_project(
     let (meta, meta_status) = match asked_by(by, inner.ecosystems.repository_lookup(&lookup_url)).await {
         Ok(Some(meta)) => (Some(meta), status::ok("ecosyste.ms")),
         Ok(None) => {
-            return Err(ToolError::NotFound {
-                kind: "repo",
-                name: asked_repo,
-                input: input.clone(),
-                correction: "call oss_search_repos to find the exact owner/name first".into(),
-            });
+            let detail = "does not know this repository, so the project's site is unknown";
+            (None, BackendStatus { detail: Some(detail.into()), ..status::ok("ecosyste.ms") })
         }
         Err(e) => (None, status::unavailable("ecosyste.ms", format!("{e}; the project's site is unknown"))),
     };
@@ -391,6 +387,18 @@ async fn open_project(
     let tree = asked_by(by, inner.github_content.tree(owner, name, "HEAD", true));
     let (readme, tree, (mut indexes, site_status, mut not_read)) =
         tokio::join!(readme, tree, read_indexes(inner, name, site.as_deref(), budget, by));
+
+    // ecosyste.ms misses new and moved repositories; only GitHub can say that
+    // there is none.
+    let unknown = meta.is_none() && meta_status.status == BackendState::Ok;
+    if unknown && matches!((&readme, &tree), (Ok(None), Ok(None))) {
+        return Err(ToolError::NotFound {
+            kind: "repo",
+            name: asked_repo,
+            input: input.clone(),
+            correction: "call oss_search_repos to find the exact owner/name first".into(),
+        });
+    }
 
     let mut problems: Vec<String> = Vec::new();
     let mut done: Vec<String> = Vec::new();
@@ -591,10 +599,13 @@ const DOCS_FOLDERS: &[&str] = &[
     "reference", "learn", "tutorial", "tutorials", "handbook", "wiki",
 ];
 const SKIPPED_FOLDERS: &[&str] = &[
-    "node_modules", "vendor", "third_party", "third-party", "test", "tests", "__tests__", "testdata",
-    "fixtures", "__fixtures__", "snapshots", "versioned_docs", "dist", "build", "target", "changelogs",
-    "i18n", "locales", "locale", "translations", "_includes", "templates",
+    "node_modules", "vendor", "third_party", "third-party", "__tests__", "testdata", "__fixtures__",
+    "snapshots", "versioned_docs", "changelogs", "i18n", "locales", "locale", "translations", "_includes",
 ];
+/// Skipped too, except below a docs folder: `docs/test/` is about testing, and
+/// `doc/build/` can hold the pages themselves.
+const SKIPPED_OUTSIDE_DOCS: &[&str] =
+    &["test", "tests", "fixtures", "dist", "build", "target", "templates", "deps", "extern", "external"];
 const SKIPPED_NAMES: &[&str] = &[
     "changelog", "changes", "history", "releases", "license", "licence", "code_of_conduct",
     "code-of-conduct", "contributing", "contributors", "security", "authors", "governance", "agents",
@@ -621,8 +632,11 @@ fn is_aside(path: &str) -> bool {
 
 fn skipped_folder(path: &str) -> bool {
     let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders).to_ascii_lowercase();
+    let mut in_docs = false;
     folders.split('/').any(|f| {
-        SKIPPED_FOLDERS.contains(&f) || LANGUAGES.contains(&f) || f.starts_with("changelog") || (f.starts_with('.') && f.len() > 1)
+        in_docs |= DOCS_FOLDERS.contains(&f);
+        (!in_docs && SKIPPED_OUTSIDE_DOCS.contains(&f))
+            || SKIPPED_FOLDERS.contains(&f) || LANGUAGES.contains(&f) || f.starts_with("changelog") || (f.starts_with('.') && f.len() > 1)
     })
 }
 
@@ -837,7 +851,7 @@ mod tests {
 
     #[test]
     fn docs_files_are_told_from_the_rest() {
-        for path in ["docs/a.md", "axum/src/docs/routing/with_state.md", "src/content/learn/x.md", "doc/usage.rst", "docs/faq.txt"] {
+        for path in ["docs/a.md", "axum/src/docs/routing/with_state.md", "src/content/learn/x.md", "doc/usage.rst", "docs/faq.txt", "doc/build/orm/x.rst", "docs/test/mocks.md"] {
             assert_eq!(docs_weight(path), 1.0, "{path}");
         }
         assert_eq!(docs_weight("packages/zorb/README.md"), 0.6);
@@ -846,7 +860,7 @@ mod tests {
         }
         for path in [
             "src/main.rs", "CHANGELOG.md", "docs/changelog.md", "docs/zh/a.md", "docs/a.zh-cn.md", "README_ja.md",
-            "node_modules/x/README.md", "tests/docs/a.md", ".github/x.md", "requirements.txt",
+            "node_modules/x/README.md", "tests/docs/a.md", "deps/x/README.md", ".github/x.md", "requirements.txt",
             "docs/requirements.txt", "changelog/12.bugfix.rst", "docs/llms.txt", "docs/versioned_docs/a.md",
         ] {
             assert_eq!(docs_weight(path), 0.0, "{path}");

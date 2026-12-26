@@ -105,6 +105,24 @@ async fn an_answer_comes_from_the_docs_folder() {
 }
 
 #[tokio::test]
+async fn only_github_can_say_that_a_repository_is_not_there() {
+    let world = World::new("", &[("docs/pool.md", "# Pool\n\nSet the pool size.")]).await;
+    world.github.reset().await;
+    on(&world.github, "/api/v1/repositories/lookup", ResponseTemplate::new(404)).await;
+    let engine = world.engine().await;
+    let args = json!({"repo": "acme/zorb", "pattern": "pool size"});
+    let missing = ask(&engine, args.clone()).await.unwrap_err();
+    assert!(matches!(missing, oss_core::ToolError::NotFound { .. }), "{missing:?}");
+
+    let tree = json!({"sha": "x", "truncated": false, "tree": [{"path": "docs/pool.md", "type": "blob", "size": 30}]});
+    on(&world.github, "/repos/acme/zorb/git/trees/HEAD", ResponseTemplate::new(200).set_body_json(tree)).await;
+    on(&world.github, "/acme/zorb/HEAD/docs/pool.md", text("# Pool\n\nSet the pool size.")).await;
+    let out = ask(&world.engine().await, args).await.unwrap();
+    assert_eq!(out["results"][0]["page"], "docs/pool.md", "{out}");
+    assert!(out.to_string().contains("does not know this repository"), "{out}");
+}
+
+#[tokio::test]
 async fn a_homepage_that_points_inside_is_never_contacted() {
     let private = MockServer::start().await;
     Mock::given(method("GET")).respond_with(text("- [Secret](/secret.md)")).expect(0).mount(&private).await;
