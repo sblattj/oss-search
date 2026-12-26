@@ -117,13 +117,20 @@ pub(crate) fn build_query(query: &str, filters: &Filters, count: u32) -> Result<
         ));
     }
     let mut parts: Vec<String> = Vec::new();
-    // Literal mode keeps the whole text (spaces included) as one literal
-    // string; regexp mode splits on spaces, so spaces become `\s`.
+    // Bare words are read as operators and filters (`file not found`,
+    // `type: x`), hence `content:`. In quotes the text is one literal string;
+    // a regex has none around it, so its spaces become `\s` and a quote it
+    // starts with is escaped.
     if filters.regexp {
-        parts.push(pattern.split_whitespace().collect::<Vec<_>>().join("\\s"));
+        let mut regex = pattern.split_whitespace().collect::<Vec<_>>().join("\\s");
+        if let Some(quote @ ('"' | '\'')) = regex.chars().next() {
+            regex.replace_range(..1, &format!("\\x{:02x}", quote as u32));
+        }
+        parts.push(format!("content:{regex}"));
         parts.push("patternType:regexp".to_string());
     } else {
-        parts.push(pattern.to_string());
+        let text = pattern.replace('\\', "\\\\").replace('"', "\\\"");
+        parts.push(format!("content:\"{text}\""));
         parts.push("patternType:literal".to_string());
     }
     parts.push("type:file".to_string());
@@ -146,6 +153,10 @@ pub(crate) fn build_query(query: &str, filters: &Filters, count: u32) -> Result<
         parts.push(format!("file:\\.{}$", regex_escape(v.trim_start_matches('.'))));
     }
     parts.push(format!("count:{count}"));
+    // Sourcegraph gives up by itself after 10 to 20 s unless told to go on.
+    if let Some(wait) = filters.timeout.filter(|wait| wait.as_secs() > 10) {
+        parts.push(format!("timeout:{}s", wait.as_secs()));
+    }
     Ok(parts.join(" "))
 }
 
@@ -541,7 +552,7 @@ mod tests {
         let q = build_query("spawn worker", &f, 10).unwrap();
         assert_eq!(
             q,
-            "spawn worker patternType:literal type:file lang:rust repo:tokio-rs/tokio file:src/ count:10"
+            "content:\"spawn worker\" patternType:literal type:file lang:rust repo:tokio-rs/tokio file:src/ count:10"
         );
     }
 
@@ -555,11 +566,38 @@ mod tests {
             ..Filters::default()
         };
         let q = build_query("use(Effect|Memo)\\( x", &f, 5).unwrap();
-        assert!(q.starts_with("use(Effect|Memo)\\(\\sx patternType:regexp"), "{q}");
+        assert!(q.starts_with("content:use(Effect|Memo)\\(\\sx patternType:regexp"), "{q}");
         assert!(q.contains("repo:^github\\.com/a\\.b/"), "{q}");
         assert!(q.contains("file:\\.rs$"), "{q}");
         assert!(q.contains("file:(^|/)lib\\.rs$"), "{q}");
         assert!(q.ends_with("count:5"), "{q}");
+    }
+
+    /// Bare words are read as operators and filters: `file not found` means
+    /// "has file, lacks found". Checked with Sourcegraph's parseSearchQuery.
+    #[test]
+    fn phrase_is_not_read_as_operators_or_filters() {
+        let start = |pattern: &str, regexp| {
+            let q = build_query(pattern, &Filters { regexp, ..Filters::default() }, 5).unwrap();
+            q.split(" patternType:").next().unwrap().to_string()
+        };
+        assert_eq!(start("file not found", false), r#"content:"file not found""#);
+        assert_eq!(start("type: module", false), r#"content:"type: module""#);
+        assert_eq!(start(r#"say "hi" \n"#, false), r#"content:"say \"hi\" \\n""#);
+        // In quotes a regex would be plain text.
+        assert_eq!(start("not found[0-9]", true), r"content:not\sfound[0-9]");
+        assert_eq!(start(r#""text""#, true), r#"content:\x22text""#);
+    }
+
+    /// Sourcegraph gives up by itself after 10 to 20 s when not told.
+    #[test]
+    fn longer_wait_is_passed_on() {
+        let query = |seconds| {
+            let timeout = Some(Duration::from_secs(seconds));
+            build_query("foo", &Filters { timeout, ..Filters::default() }, 5).unwrap()
+        };
+        assert!(query(30).ends_with(" timeout:30s"), "{}", query(30));
+        assert!(!query(5).contains("timeout:"), "{}", query(5));
     }
 
     #[test]

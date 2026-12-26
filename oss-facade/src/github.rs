@@ -494,15 +494,19 @@ impl BackendClient for GitHubSearchClient {
             self.limiter.acquire().await;
             return self.ask_code_search(&self.http, &url, offset, warnings, start).await;
         };
-        // Two waits with a limit each: for our own pace, then for GitHub.
-        if tokio::time::timeout(limit, self.limiter.acquire()).await.is_err() {
+        // One limit for all of it. The token first: a command that is slow to
+        // print it would use up a permit for nothing.
+        let end = Instant::now() + limit;
+        if tokio::time::timeout_at(end, self.token.get()).await.is_err() {
+            return Ok(BackendResponse::too_slow(limit, false));
+        }
+        if tokio::time::timeout_at(end, self.limiter.acquire()).await.is_err() {
             return Ok(BackendResponse::too_slow(limit, true));
         }
-        let start = Instant::now();
         // Longer than ours, so that the limit is always told the same way.
         let http = self.http.with_limit(limit + Duration::from_secs(1));
         let asked = self.ask_code_search(&http, &url, offset, warnings, start);
-        match tokio::time::timeout(limit, asked).await {
+        match tokio::time::timeout_at(end, asked).await {
             Ok(answer) => answer,
             Err(_) => Ok(BackendResponse::too_slow(limit, false)),
         }
@@ -954,6 +958,25 @@ mod tests {
         assert!(matches!(resp.status, Status::Unavailable { .. }));
         let received = server.received_requests().await.unwrap().len();
         assert_eq!(received, 3);
+    }
+
+    /// Waiting for a permit and for the answer share the one limit.
+    #[tokio::test]
+    async fn our_own_pace_counts_as_waiting() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let limiter = RateLimiter::burst(1, Duration::from_secs(2));
+        limiter.acquire().await;
+        let client = GitHubSearchClient::with_base_and_limiter(server.uri(), Some("tok".into()), limiter);
+        let wait = |seconds| Filters { timeout: Some(Duration::from_secs(seconds)), ..Filters::default() };
+        let slow = |seconds, own_pace| Status::TooSlow { waited: Duration::from_secs(seconds), own_pace };
+        assert_eq!(client.search_code("foo", &wait(1)).await.unwrap().status, slow(1, true));
+        let start = std::time::Instant::now();
+        assert_eq!(client.search_code("foo", &wait(4)).await.unwrap().status, slow(4, false));
+        assert!(start.elapsed() < Duration::from_millis(4700), "{:?}", start.elapsed());
     }
 
     #[tokio::test(start_paused = true)]

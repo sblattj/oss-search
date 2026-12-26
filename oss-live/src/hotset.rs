@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 
 use crate::LiveEngine;
 use crate::code_search::{query_error, Cursor};
+use crate::evidence::{LOOKUP_KEY, MAY_HAVE_MOVED};
 use crate::status;
 use crate::util::strip_probe_delimiters;
 
@@ -242,10 +243,10 @@ fn repo_rollup_rows(
             let sample = hits.iter().find_map(|h| {
                 h.matches.first().map(|m| {
                     format!(
-                        "{}:{} {} <- probe '{}'",
+                        "{}:{} ({MAY_HAVE_MOVED}) {} <- probe '{}'",
                         h.path,
                         m.line_no,
-                        m.line_text,
+                        m.line_text.trim(),
                         h.matched
                     )
                 })
@@ -271,10 +272,13 @@ fn snippet_rows(hits: &[FileHit]) -> Vec<Value> {
             Some(json!({
                 "repo": hit.repo,
                 "path": hit.path,
-                "locator": hit.path,
+                "locator": format!("{}:{}", hit.path, first.line_no),
                 "start_line": 0,
                 "end_line": 0,
                 "match_line": first.line_no,
+                "snippet": first.line_text.trim(),
+                // The index can hold an older copy than the branch linked to.
+                "note": MAY_HAVE_MOVED,
                 "probe": hit.matched,
                 "lines": [],
                 "backends": [LOCAL_INDEX_BACKEND],
@@ -395,9 +399,9 @@ impl HotsetEngine {
     /// Reads the matching lines into the local rows of a page.
     fn fill_snippets(&self, page: &mut [Value]) {
         for row in page {
-            // The local copy can be older than the file a source found.
-            let is_local = row["backends"].as_array().is_some_and(|b| b.contains(&json!(LOCAL_INDEX_BACKEND)));
-            if !is_local {
+            // The rows with the line of a source have no `lines`: the local
+            // copy can be older than the file it found.
+            if !row["lines"].is_array() {
                 continue;
             }
             let (Some(repo), Some(path), Some(line)) =
@@ -411,7 +415,6 @@ impl HotsetEngine {
             let file_lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
             let snip = format_snippet(path, &file_lines, line, DEFAULT_CONTEXT_LINES);
             row["lines"] = json!(snip.lines);
-            row["locator"] = json!(snip.locator);
             row["start_line"] = json!(snip.start_line);
             row["end_line"] = json!(snip.end_line);
         }
@@ -801,6 +804,28 @@ fn merge_local_remote(mut rows: Vec<Value>, remote: Vec<Value>, mode: CodeSearch
     rows
 }
 
+/// The line of a source goes with a link to the version it is in, so it beats
+/// the one of the local copy. Line, number and link are taken together.
+fn take_evidence(local: &mut Value, remote: &Value) {
+    let has_line = |row: &Value| {
+        row["snippet"].is_string()
+            || (row["sample_evidence"].is_string()
+                && row.get(LOOKUP_KEY).is_none_or(|wanted| !wanted["text"].is_null()))
+    };
+    if has_line(local) && !has_line(remote) {
+        return;
+    }
+    let (Some(local), Some(remote)) = (local.as_object_mut(), remote.as_object()) else { return };
+    const TAKEN: [&str; 8] =
+        ["sample_evidence", "locator", "probe", "match_line", "snippet", "note", "url", LOOKUP_KEY];
+    for key in TAKEN.into_iter().chain(["lines", "start_line", "end_line"]) {
+        local.remove(key);
+        if let Some(value) = remote.get(key) {
+            local.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 fn union_into(local: &mut Value, remote: &Value) {
     let mut backends: Vec<Value> = local["backends"].as_array().cloned().unwrap_or_default();
     for b in remote["backends"].as_array().unwrap_or(&Vec::new()) {
@@ -821,9 +846,7 @@ fn union_into(local: &mut Value, remote: &Value) {
         local["probes_hit"] = Value::Array(probes.clone());
         local["probe_breadth"] = json!(probes.len());
     }
-    if local["sample_evidence"].is_null() && !remote["sample_evidence"].is_null() {
-        local["sample_evidence"] = remote["sample_evidence"].clone();
-    }
+    take_evidence(local, remote);
     if local["hit_files"].is_u64() && remote["hit_files"].is_u64() {
         local["hit_files"] =
             json!(local["hit_files"].as_u64().unwrap_or(0) + remote["hit_files"].as_u64().unwrap_or(0));
@@ -1057,7 +1080,7 @@ mod tests {
             .find(|r| r["path"] == "src/lib.rs")
             .unwrap_or_else(|| panic!("no src/lib.rs snippet row: {rows:?}"));
         assert!(
-            row["locator"].as_str().unwrap().starts_with("src/lib.rs:L"),
+            row["locator"].as_str().unwrap() == format!("src/lib.rs:{}", row["match_line"]),
             "locator: {}",
             row["locator"]
         );

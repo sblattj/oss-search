@@ -339,7 +339,7 @@ async fn phrase_is_searched_as_a_phrase_on_every_source() {
         let out = search(&server, json!({"probes": [probe]})).await;
         assert_eq!(sent_queries(&server, "/search/code").await, ["\"pub fn spawn_zorb\""]);
         let sourcegraph = sent_queries(&server, "/.api/search/stream").await;
-        assert!(sourcegraph[0].starts_with("pub fn spawn_zorb patternType:literal"), "{sourcegraph:?}");
+        assert!(sourcegraph[0].starts_with("content:\"pub fn spawn_zorb\" patternType:literal"), "{sourcegraph:?}");
         assert_eq!(sent_to_grep(&server).await, [("pub fn spawn_zorb".to_string(), false)]);
         let text = out["results"][0]["sample_evidence"].as_str().unwrap();
         assert!(text.starts_with("src/a.rs:5 pub fn spawn_zorb(n: u8) {}"), "{text}");
@@ -409,7 +409,7 @@ async fn source_that_hangs_is_named_and_not_waited_for() {
         let asked = match slow {
             "github" => sent_queries(&server, "/search/code").await.len(),
             "sourcegraph" => sent_queries(&server, "/.api/search/stream").await.len(),
-            _ => 1,
+            _ => sent_to_grep(&server).await.len(),
         };
         assert_eq!(asked, 1, "{slow}: asked again after it was too slow");
         assert_eq!(out["results"].as_array().unwrap().len(), 2, "{slow}");
@@ -422,6 +422,53 @@ async fn source_that_hangs_is_named_and_not_waited_for() {
             assert_eq!(status(&out, name)["status"], json!("ok"), "{slow}: {name}");
         }
     }
+}
+
+/// Failed answers take time too: five of them are not five waits.
+#[tokio::test]
+async fn source_that_fails_slowly_for_every_probe_is_cut_off() {
+    let server = MockServer::start().await;
+    sourcegraph(&server, ResponseTemplate::new(504).set_delay(Duration::from_secs(4))).await;
+    others_find_nothing(&server).await;
+    let engine = live(&server).await;
+    let start = Instant::now();
+    let probes = ["zorb_one", "zorb_two", "zorb_three", "zorb_four", "zorb_five"];
+    let out = ask(&engine, json!({"probes": probes})).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(13), "took {:?}", start.elapsed());
+    assert_eq!(status(&out, "sourcegraph")["status"], json!("error"));
+}
+
+/// The usual case: GitHub and grep.app have nothing, Sourcegraph is slow.
+#[tokio::test]
+async fn nothing_found_is_not_final_while_a_source_was_left_out() {
+    let server = MockServer::start().await;
+    sourcegraph(&server, ResponseTemplate::new(200).set_delay(HANGS)).await;
+    others_find_nothing(&server).await;
+    let engine = live(&server).await;
+    for mode in ["repos", "snippets"] {
+        for format in ["concise", "detailed"] {
+            let args = json!({"probes": ["spawn_zorb"], "mode": mode, "response_format": format});
+            let out = ask(&engine, args).await.unwrap();
+            assert_eq!((&out["results"], &out["partial"]), (&json!([]), &json!(true)));
+            let told = out["incomplete"].as_str().unwrap();
+            for part in ["incomplete", "sourcegraph", "too slow", "wait_seconds: 30", "before concluding something does not exist"] {
+                assert!(told.contains(part), "{part}: {told}");
+            }
+        }
+    }
+}
+
+/// Rows were shown already: starting over would cost them.
+#[tokio::test]
+async fn slow_later_page_is_asked_for_with_the_same_cursor() {
+    let server = MockServer::start().await;
+    github(&server, ResponseTemplate::new(200).set_delay(HANGS)).await;
+    others_find_nothing(&server).await;
+    let args = json!({"probes": ["spawn_zorb"], "mode": "snippets", "cursor": "off:0:group:2:after:100"});
+    let out = search(&server, args).await;
+    let told = detail(&out, "github");
+    assert!(told.contains("pass the same cursor again with wait_seconds: 30"), "{told}");
+    assert!(!told.contains("start over"), "{told}");
 }
 
 /// What the answer says to do does bring the rows, also over 10 seconds.
@@ -515,6 +562,10 @@ async fn number_of_an_older_copy_that_cannot_be_checked_says_so() {
         let row = &out["results"][0];
         assert_eq!((&row["match_line"], &row["snippet"]), (&json!(4), &json!("spawn_zorb(2);")), "{row}");
         assert!(row["note"].as_str().unwrap_or_default().contains("may have moved"), "{row}");
+        let out = search(&server, json!({"probes": ["spawn_zorb"], "mode": "snippets", "response_format": "concise"})).await;
+        let row = &out["results"][0];
+        assert_eq!(row["match_line"], json!(4), "{row}");
+        assert!(row["note"].is_string(), "the warning goes with the number: {row}");
         let out = search(&server, json!({"probes": ["spawn_zorb"]})).await;
         assert_eq!(
             out["results"][0]["sample_evidence"],
@@ -558,16 +609,42 @@ async fn row_of_a_source_never_gets_the_text_of_the_local_copy() {
     assert!(row["lines"].is_null(), "{row}");
 }
 
+/// Both have the file: the line shown is the one of the linked version.
+#[tokio::test]
+async fn line_of_a_source_beats_the_one_of_the_local_copy() {
+    let server = MockServer::start().await;
+    sourcegraph(&server, sourcegraph_match("acme/zorblat", "src/a.rs", "pub fn spawn_zorb(n: u8) {}", 6)).await;
+    others_find_nothing(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = merged(&server, local(&dir, &[("acme/zorblat", "src/a.rs", "pub fn spawn_zorb() {}\n")])).await;
+    let out = ask(&engine, json!({"probes": ["spawn_zorb"], "mode": "snippets"})).await.unwrap();
+    let row = &out["results"][0];
+    assert_eq!(row["backends"], json!(["local_index", "sourcegraph"]), "{row}");
+    assert_eq!((&row["locator"], &row["match_line"]), (&json!("src/a.rs:7"), &json!(7)), "{row}");
+    assert_eq!(row["snippet"], json!("pub fn spawn_zorb(n: u8) {}"));
+    assert!(row["note"].is_null() && row["lines"].is_null() && row["_lookup"].is_null(), "{row}");
+    assert!(!row["url"].as_str().unwrap().contains("/blob/main/"), "{row}");
+    let out = ask(&engine, json!({"probes": ["spawn_zorb"]})).await.unwrap();
+    assert_eq!(
+        out["results"][0]["sample_evidence"],
+        json!("src/a.rs:7 pub fn spawn_zorb(n: u8) {} <- probe 'spawn_zorb'")
+    );
+}
+
 #[tokio::test]
 async fn local_row_names_the_probe_its_line_matches() {
     let dir = tempfile::tempdir().unwrap();
     let engine: Engine = Arc::new(local(&dir, &[("acme/zorblat", "a.rs", "fn zorb_loop() {}\nfn blarg_init() {}\n")]));
     let probes = json!(["zorb_loop", "blarg_init"]);
     let out = ask(&engine, json!({"probes": probes})).await.unwrap();
-    assert_eq!(out["results"][0]["sample_evidence"], json!("a.rs:1 fn zorb_loop() {} <- probe 'zorb_loop'"));
+    assert_eq!(out["results"][0]["sample_evidence"], json!("a.rs:1 (line may have moved) fn zorb_loop() {} <- probe 'zorb_loop'"));
     let out = ask(&engine, json!({"probes": probes, "mode": "snippets"})).await.unwrap();
     assert_eq!(out["results"][0]["match_line"], json!(1));
     assert_eq!(out["results"][0]["probe"], json!("zorb_loop"));
+    assert_eq!(out["results"][0]["snippet"], json!("fn zorb_loop() {}"));
+    assert_eq!(out["results"][0]["locator"], json!("a.rs:1"));
+    // The index holds an older copy than the branch the row links to.
+    assert_eq!(out["results"][0]["note"], json!("line may have moved"));
 }
 
 #[tokio::test]

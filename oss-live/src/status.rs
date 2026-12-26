@@ -42,9 +42,12 @@ fn brief(detail: String) -> String {
     oss_core::shorten(&detail, 380)
 }
 
+const ASK_AGAIN: &str = "no rows shown: pass the same cursor again";
+
 /// What is missing because we did not wait, and how to get it. The start must
-/// say it all: `incomplete` quotes 160 characters.
-fn too_slow(responses: &[&BackendResponse]) -> Option<String> {
+/// say it all: `incomplete` quotes 160 characters. `ask_again`: this page has no
+/// rows and its cursor stays good.
+fn too_slow(responses: &[&BackendResponse], ask_again: bool) -> Option<String> {
     let slow: Vec<(&Duration, &bool, usize)> = responses
         .iter()
         .filter_map(|r| match &r.status {
@@ -66,6 +69,14 @@ fn too_slow(responses: &[&BackendResponse]) -> Option<String> {
     } else {
         format!("too slow: no answer within {seconds} s{which}, so its rows are missing")
     };
+    if ask_again {
+        let how = match seconds {
+            s if s < 30.0 => " with wait_seconds: 30",
+            s if s < 50.0 => " with wait_seconds: 50",
+            _ => " later",
+        };
+        return Some(format!("{ASK_AGAIN}{how}; {what}"));
+    }
     let how = match seconds {
         s if s < 30.0 => "start over (no cursor) with wait_seconds: 30 to get them",
         s if s < 50.0 => "start over (no cursor) with wait_seconds: 50, or narrow with repo_filter, path or language",
@@ -76,7 +87,18 @@ fn too_slow(responses: &[&BackendResponse]) -> Option<String> {
 
 /// Aggregate one backend's per-probe responses into a single status:
 /// all Ok -> Ok; all Unavailable -> Error; mixed -> Degraded.
-pub(crate) fn aggregate(backend: &str, responses: &[&BackendResponse]) -> BackendStatus {
+/// `ask_again`: its failure leaves this page without rows, and says so first,
+/// since `incomplete` quotes only the start.
+pub(crate) fn aggregate(backend: &str, responses: &[&BackendResponse], ask_again: bool) -> BackendStatus {
+    let mut status = sum_up(backend, responses, ask_again);
+    if ask_again && !status.detail.as_ref().is_some_and(|d| d.starts_with(ASK_AGAIN)) {
+        let detail: Vec<String> = [ASK_AGAIN.to_string()].into_iter().chain(status.detail.take()).collect();
+        status.detail = Some(detail.join("; "));
+    }
+    status
+}
+
+fn sum_up(backend: &str, responses: &[&BackendResponse], ask_again: bool) -> BackendStatus {
     let mut ok_n = 0usize;
     let mut unavail_n = 0usize;
     let mut degraded_n = 0usize;
@@ -95,7 +117,7 @@ pub(crate) fn aggregate(backend: &str, responses: &[&BackendResponse]) -> Backen
             Status::TooSlow { .. } => {}
         }
     }
-    if let Some(reason) = too_slow(responses) {
+    if let Some(reason) = too_slow(responses, ask_again) {
         let has_rows = responses.iter().any(|r| r.status == Status::Ok || !r.hits.is_empty());
         let other = first_reason.map(|other| format!("; {other}")).unwrap_or_default();
         let say = if has_rows { degraded } else { unavailable };

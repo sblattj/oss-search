@@ -27,7 +27,9 @@ const SHOWN: usize = 200;
 /// What of that may come before the match in a longer line.
 const BEFORE_MATCH: usize = 60;
 /// Holds what to look up until the page is cut. Never in an answer.
-const LOOKUP_KEY: &str = "_lookup";
+pub(crate) const LOOKUP_KEY: &str = "_lookup";
+
+pub(crate) const MAY_HAVE_MOVED: &str = "line may have moved";
 
 /// A probe and what it finds. Case does not count, as at the sources.
 pub(crate) struct Probe {
@@ -128,7 +130,7 @@ impl Evidence {
     fn write(&self, row: &mut Value, mode: CodeSearchMode, path: &str, nothing: &str) {
         let note = match &self.line {
             Some(Line { number: Some(_), .. }) if self.sure => None,
-            Some(Line { number: Some(_), .. }) => Some("line may have moved"),
+            Some(Line { number: Some(_), .. }) => Some(MAY_HAVE_MOVED),
             Some(_) => Some("line number unknown"),
             None => Some(nothing),
         };

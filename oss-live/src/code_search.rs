@@ -285,11 +285,11 @@ pub(crate) async fn group(
             .clone()
             .filter(|f| f.contains('/') && !f.ends_with('/')),
         path: params.path.clone(),
-        timeout: Some(params.wait_seconds.map_or(inner.code_search_wait, Duration::from_secs)),
         limit: Some(GROUP_SIZE as u32),
         offset: Some(0),
         ..Filters::default()
     };
+    let wait = params.wait_seconds.map_or(inner.code_search_wait, Duration::from_secs);
     // 3. Fan out: GitHub and grep.app always; Sourcegraph when the plan
     //    selected it (Unavailable tolerated for every backend). A search
     //    without a cursor is a new one and asks everybody.
@@ -322,9 +322,9 @@ pub(crate) async fn group(
     let sourcegraph =
         if sourcegraph_planned { to_ask(Source::Sourcegraph, 1..=1) } else { Vec::new() };
     let (github, grep, sourcegraph) = tokio::join!(
-        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters),
-        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters),
-        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters),
+        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters, wait),
+        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters, wait),
+        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters, wait),
     );
 
     // 4. A failed answer. On the first page of its group nothing was shown
@@ -406,8 +406,9 @@ pub(crate) async fn group(
             continue;
         }
         let resps = answers(source);
-        let mut status =
-            status::aggregate(source.name(), &resps.iter().map(|r| &**r).collect::<Vec<_>>());
+        let resps_of: Vec<&BackendResponse> = resps.iter().map(|r| &**r).collect();
+        let ask_again = refused && failures.keys().any(|(s, _, _)| *s == source);
+        let mut status = status::aggregate(source.name(), &resps_of, ask_again);
         let mut say = Vec::new();
         match source {
             Source::Github => {
@@ -450,11 +451,7 @@ pub(crate) async fn group(
                 without.join(", ")
             ));
         }
-        // What to do comes first: `incomplete` quotes only the start.
-        let refusal = (refused && failures.keys().any(|(s, _, _)| *s == source))
-            .then(|| "no rows shown: pass the same cursor again".to_string());
-        let detail: Vec<String> =
-            refusal.into_iter().chain(status.detail.take()).chain(say).collect();
+        let detail: Vec<String> = status.detail.take().into_iter().chain(say).collect();
         status.detail = (!detail.is_empty()).then(|| detail.join("; "));
         statuses.push(status);
     }
@@ -522,7 +519,8 @@ impl MergedHit {
     }
 }
 
-/// What a source may take for all probes of one page, beyond its time for one.
+/// What a source may take for all probes and pages of one call, beyond its time
+/// for one.
 const EXTRA_WAIT: Duration = Duration::from_secs(5);
 
 /// Asks one after the other. After a failed page the pages behind it are of no
@@ -533,34 +531,40 @@ async fn ask_all<C: BackendClient>(
     asks: Vec<Ask>,
     probes: &[(Probe, Query)],
     filters: &Filters,
+    wait: Duration,
 ) -> Vec<(Ask, BackendResponse)> {
+    let extra = if asks.len() > 1 { EXTRA_WAIT } else { Duration::ZERO };
+    let end = Instant::now() + wait + extra;
     let mut out: Vec<(Ask, BackendResponse)> = Vec::with_capacity(asks.len());
     for ask in asks {
         let (_, probe, page) = ask;
         if out.iter().any(|((_, _, before), resp)| *before < page && failed(resp)) {
             break;
         }
-        let same_page = || out.iter().filter(|((_, _, other), _)| *other == page).map(|(_, r)| r);
-        let slow = same_page().find_map(|resp| match resp.status {
-            Status::TooSlow { waited, own_pace } => Some(BackendResponse::too_slow(waited, own_pace)),
+        let slow = out.iter().find_map(|(_, resp)| match resp.status {
+            Status::TooSlow { own_pace, .. } => Some(own_pace),
             _ => None,
         });
-        if let Some(slow) = slow {
-            out.push((ask, slow));
+        let left = end.saturating_duration_since(Instant::now());
+        if slow.is_some() || left.is_zero() {
+            out.push((ask, BackendResponse::too_slow(wait, slow.unwrap_or(false))));
             continue;
         }
-        let used: Duration = same_page().map(|resp| resp.elapsed).sum();
         let probe = &probes[probe].0;
         let filters = Filters {
             offset: Some(((page - 1) * GROUP_SIZE) as u32),
             regexp: probe.is_regex,
-            timeout: filters.timeout.map(|wait| wait.min((wait + EXTRA_WAIT).saturating_sub(used))),
+            timeout: Some(wait.min(left)),
             ..filters.clone()
         };
-        let resp = match client.search_code(&probe.pattern, &filters).await {
+        let mut resp = match client.search_code(&probe.pattern, &filters).await {
             Ok(resp) => resp,
             Err(e) => BackendResponse::unavailable(e.to_string(), Duration::ZERO),
         };
+        // Say how long the caller waits, not what was left of that.
+        if let Status::TooSlow { waited, .. } = &mut resp.status {
+            *waited = wait;
+        }
         out.push((ask, resp));
     }
     out

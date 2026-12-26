@@ -172,7 +172,7 @@ How to read an `oss_search_repos` answer:
   for every word) starts with the first shorter one that fits.
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
   limit, or ran out of time, and names it. An empty answer with `incomplete`
-  does not mean there is nothing. One call takes at most 30 s.
+  does not mean there is nothing. One `oss_search_repos` call takes at most 30 s.
   Having no local index is not a failure; one that cannot be read is.
 
 `oss_search_code` answers with these on top:
@@ -182,17 +182,23 @@ How to read an `oss_search_repos` answer:
   `mode: "snippets"` in `snippet`, `match_line` and `locator`. GitHub sends no
   line numbers and grep.app counts those of an older copy, so the files of the
   rows shown are read once, for 2 s at most. A row says so when its line or
-  number is still not known, or when the line may have moved.
+  number is still not known, or when the line may have moved, as it can in
+  every row that only the local index found.
 - **Several words are one exact phrase**, with or without quotes around them.
   GitHub ignores the punctuation in a phrase and has no regex search; the
   answer says so. Quotes that belong to the code go into a regex: `/"text"/`.
 - **A slow source is left out after 5 s** and named in `backend_status` and
   `incomplete`; the others answer as usual. Search again with
   `wait_seconds: 30` (1 to 50, `--wait-seconds` in the CLI) to get its rows
-  too. The public Sourcegraph is often that slow.
+  too. All probes of a call together get 5 s more than one, and the line
+  numbers up to 2 s.
+- **By default there are usually no Sourcegraph rows.** The public Sourcegraph
+  mostly took 12 to over 50 s in December 2026, or did not answer at all.
+  `wait_seconds: 30` asks for its rows. Whether it is faster with a token was
+  not tested.
 
-The CLI prints the last two as `note:` lines on stderr too. Sourcegraph answers anonymously; set
-`SOURCEGRAPH_TOKEN` for higher rate limits.
+The CLI prints `incomplete` and `fewer_words` as `note:` lines on stderr too.
+Sourcegraph answers anonymously; set `SOURCEGRAPH_TOKEN` for higher rate limits.
 
 A long-running server whose GitHub token gets rotated (a refreshed `gh` login,
 for example) can read it from a command instead: set
