@@ -33,7 +33,7 @@ oss-mcp
   "mcpServers": {
     "oss-search": {
       "command": "npx",
-      "args": ["oss-mcp"]
+      "args": ["-y", "oss-search"]
     }
   }
 }
