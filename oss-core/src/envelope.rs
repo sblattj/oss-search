@@ -1,5 +1,20 @@
-use crate::shaping::shorten;
+use crate::shaping::{sanitize_str, shorten, SanitizeReport};
 use serde::Serialize;
+
+/// Room for everything around the payload in the MCP line: the JSON-RPC frame
+/// and the caller's request id.
+const FRAME: usize = 400;
+/// The longest request id, as JSON, that fits [`FRAME`].
+pub const MAX_REQUEST_ID: usize = 256;
+
+/// Bytes `payload` takes in the line that is sent. The payload travels as a
+/// JSON string inside JSON, so each of its quotes and backslashes costs one
+/// more byte there.
+pub fn wire_len(payload: &impl Serialize) -> usize {
+    let Ok(text) = serde_json::to_string(payload) else { return usize::MAX };
+    let escaped = text.bytes().filter(|b| matches!(b, b'"' | b'\\')).count();
+    text.len() + escaped + FRAME
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,7 +81,26 @@ pub struct Envelope<T> {
 
 impl<T: Serialize + Clone> Envelope<T> {
     pub fn serialized_len(&self) -> usize {
-        serde_json::to_vec(self).map(|b| b.len()).unwrap_or(usize::MAX)
+        wire_len(self)
+    }
+
+    /// Everything next to the rows can repeat text from outside: a source's
+    /// error, the caller's own words.
+    pub(crate) fn sanitize_notices(mut self) -> Self {
+        let clean = |text: &mut String| *text = sanitize_str(text, &mut SanitizeReport::default());
+        self.incomplete.iter_mut().for_each(clean);
+        self.warnings.iter_mut().for_each(clean);
+        self.note.iter_mut().for_each(clean);
+        for status in &mut self.backend_status {
+            clean(&mut status.backend);
+            status.detail.iter_mut().for_each(clean);
+        }
+        if let Some(words) = &mut self.fewer_words {
+            words.used.iter_mut().for_each(clean);
+            words.tried.iter_mut().for_each(clean);
+            clean(&mut words.note);
+        }
+        self
     }
 
     /// Everything but the rows can quote the caller's own text. Dropping rows
@@ -210,6 +244,17 @@ mod tests {
                 assert!(env.results.len() < sizes.len());
             }
         }
+    }
+
+    #[test]
+    fn rows_full_of_quotes_fit_inside_the_line() {
+        let mut env = env_with_sizes(&[]);
+        env.results = (0..400).map(|n| serde_json::json!({"n": n, "text": r#""a\"b" "#.repeat(20)})).collect();
+        let env = env.enforce_byte_budget(25_000);
+        let payload = serde_json::to_string(&env).unwrap();
+        let line = serde_json::to_string(&payload).unwrap();
+        assert!(line.len() + MAX_REQUEST_ID < 25_000, "{} bytes", line.len());
+        assert!(line.len() > 23_000 && env.truncated, "{} bytes", line.len());
     }
 
     #[test]

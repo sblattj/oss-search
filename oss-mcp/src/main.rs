@@ -1,6 +1,8 @@
+mod transport;
+
 use std::sync::Arc;
 
-use oss_core::{SearchEngine, StubEngine};
+use oss_core::{sanitize_str, shorten, SanitizeReport, SearchEngine, StubEngine};
 use oss_live::hotset::{BrokenIndexEngine, HotsetEngine, MergedEngine};
 use oss_live::LiveEngine;
 use oss_mcp::version::VERSION;
@@ -11,7 +13,6 @@ use rmcp::model::{
     ServerCapabilities, ServerInfo, TextContent, Tool,
 };
 use rmcp::service::{QuitReason, RequestContext, RoleServer};
-use rmcp::transport::io::stdio;
 use rmcp::ServiceExt;
 use serde_json::Value;
 
@@ -181,6 +182,8 @@ fn main() {
     let (live, engine_flag) = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(problem) => {
+            // It quotes the argument, which can be anything.
+            let problem = shorten(&sanitize_str(&problem, &mut SanitizeReport::default()), 300);
             eprintln!("oss-mcp: {problem}\n\n{USAGE}");
             std::process::exit(2);
         }
@@ -255,7 +258,7 @@ fn main() {
         .build()
         .expect("tokio runtime");
     runtime.block_on(async move {
-        let transport = stdio();
+        let transport = transport::GuardedStdio::new(tokio::io::stdin(), tokio::io::stdout());
         let server = match handler.serve(transport).await {
             Ok(server) => server,
             Err(e) => {

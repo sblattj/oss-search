@@ -152,8 +152,10 @@ pub fn sanitize_value(v: &mut Value, report: &mut SanitizeReport) {
             }
         }
         Value::Object(map) => {
-            for (_, val) in map.iter_mut() {
-                sanitize_value(val, report);
+            let entries = std::mem::take(map);
+            for (key, mut val) in entries {
+                sanitize_value(&mut val, report);
+                map.insert(sanitize_str(&key, report), val);
             }
         }
         _ => {}

@@ -2200,6 +2200,7 @@ dependencies = [
  "oss-index",
  "oss-live",
  "rmcp",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

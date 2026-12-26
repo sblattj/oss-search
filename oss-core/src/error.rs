@@ -131,10 +131,10 @@ impl ToolError {
         crate::shaping::sanitize_value(&mut v, &mut crate::shaping::SanitizeReport::default());
         // The caller's own text can be any length, in the echo and quoted in the
         // message. If that is not enough the echo goes, never the advice.
-        if v.to_string().len() > crate::BYTE_CAP {
+        if crate::wire_len(&v) > crate::BYTE_CAP {
             shorten_strings(&mut v, 2_000);
         }
-        if v.to_string().len() > crate::BYTE_CAP {
+        if crate::wire_len(&v) > crate::BYTE_CAP {
             v["error"]["input_echo"] = Value::String("left out: too long to repeat".to_string());
         }
         v

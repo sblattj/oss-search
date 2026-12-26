@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use oss_core::{call_tool, SearchEngine, StubEngine};
+use oss_core::{call_tool, sanitize_str, shorten, SanitizeReport, SearchEngine, StubEngine, BYTE_CAP};
 use serde_json::{json, Value};
 
 mod hotset;
@@ -239,8 +239,28 @@ fn args_for(command: &Command) -> (String, Value) {
     }
 }
 
+/// Indented for a person, unless that takes it over the size limit an agent
+/// was promised: then on one line, with the same content.
+fn render(payload: &Value) -> String {
+    let pretty = serde_json::to_string_pretty(payload).expect("serialize answer");
+    if pretty.len() < BYTE_CAP { pretty } else { payload.to_string() }
+}
+
+/// clap quotes a bad argument as it came, at any length.
+fn parse_cli() -> Cli {
+    Cli::try_parse().unwrap_or_else(|error| {
+        let text = error.render().to_string();
+        let clean = shorten(&sanitize_str(&text, &mut SanitizeReport::default()), 4_000);
+        if !error.use_stderr() || clean == text {
+            error.exit();
+        }
+        eprintln!("{clean}");
+        std::process::exit(error.exit_code());
+    })
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     if let Command::Hotset { action } = &cli.command {
         let code = match action {
             HotsetAction::Build(args) => hotset::run(args),
@@ -269,16 +289,10 @@ fn main() {
                     eprintln!("note: {text}");
                 }
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).expect("serialize envelope")
-            );
+            println!("{}", render(&payload));
         }
         Err(e) => {
-            eprintln!(
-                "{}",
-                serde_json::to_string_pretty(&e.to_json()).expect("serialize error")
-            );
+            eprintln!("{}", render(&e.to_json()));
             std::process::exit(1);
         }
     }

@@ -10,6 +10,8 @@ use crate::params::{
 use crate::shaping::{apply_response_format, sanitize_rows};
 use crate::TOOL_NAMES;
 
+/// The most one answer may take, in the line the MCP server sends (see
+/// [`crate::wire_len`]).
 pub const BYTE_CAP: usize = 25_000;
 /// The part of that which text around the rows may take.
 const NOTICE_CAP: usize = 8_000;
@@ -207,7 +209,7 @@ fn finish(
         note,
         next_cursor,
     };
-    let envelope = cap_and_move_cursor(envelope.shorten_notices(NOTICE_CAP), end_cursor);
+    let envelope = cap_and_move_cursor(envelope.sanitize_notices().shorten_notices(NOTICE_CAP), end_cursor);
     Ok(serde_json::to_value(&envelope).unwrap_or(Value::Null))
 }
 
