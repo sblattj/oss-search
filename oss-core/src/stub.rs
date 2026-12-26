@@ -465,8 +465,8 @@ impl SearchEngine for StubEngine {
         let mut snippet_rows: Vec<Value> = Vec::new();
         let mut repo_rows: Vec<Value> = Vec::new();
         for r in &corpus {
-            if let Some(filter) = &params.repo_filter
-                && !r.repo.starts_with(filter.as_str()) && r.repo != *filter {
+            if let Some(filter) = params.repo_filter.as_deref().and_then(crate::RepoFilter::parse)
+                && !filter.allows(&r.repo) {
                     continue;
                 }
             if let Some(lang) = &params.language

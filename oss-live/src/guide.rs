@@ -58,8 +58,8 @@ pub fn guide_document() -> Value {
         },
         "live_backend_matrix": {
             "github": "code search: legacy syntax only (no regex/symbol:/boolean), needs GITHUB_TOKEN, 10 req/min client-side, 1000 results/query cap",
-            "grep.app": "regex-capable corpus of ~1M popular repos; the legacy JSON endpoint is undocumented and often bot-challenged (429/HTML), tolerated as Unavailable, never faked; one answer per search, no pages",
-            "github-repos": "repository search (GET /search/repositories) feeds oss_search_repos with projects of any language, packaged or not: language/min_stars/topic map to qualifiers; shares the 10 req/min client limiter; a rate limit shows as backend_status github error, never an empty result",
+            "grep.app": "regex-capable corpus of ~1M popular repos, asked through its public MCP address; a refusal shows as backend_status grep.app error, never as an empty result; one answer per search, no pages",
+            "github-repos": "repository search (GET /search/repositories) feeds oss_search_repos with projects of any language, packaged or not: language/min_stars/topic map to qualifiers; at most 10 searches a minute, 30 with GITHUB_TOKEN, counted apart from code search; a rate limit shows as backend_status github error, never an empty result",
             "sourcegraph": "regex-capable code search over the public streaming API (/.api/search/stream); anonymous by default (rate limited, 429 -> Unavailable), set SOURCEGRAPH_TOKEN for higher limits; at most 100 matches per search and no pages; usually too slow for the default 5 s, ask for its rows with wait_seconds: 30",
             "npms.io": "npm package search + quality/popularity/maintenance scores; scores can be months stale",
             "pypi": "Python packages by word, through ecosyste.ms because PyPI has no search for programs; matches only words in names, descriptions and keywords, and new packages appear after a delay",

@@ -794,6 +794,11 @@ impl<H> Answer<H> {
     }
 }
 
+/// How long after its start a call still waits for our own limit of GitHub
+/// searches a minute. A permit can take a minute to come back, and the lookups
+/// need the time.
+const PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 const TOO_LONG: &str = "not asked: the search is longer than it accepts, use fewer words";
 
 /// One status for a source over all wordings; it names the wordings that were
@@ -892,6 +897,7 @@ async fn search_once(
             SortMode::Updated => RepoSort::Updated,
         },
         limit: Some(pool),
+        permit_by: Some(deadline - inner.repo_search_deadline + PERMIT_WAIT),
     };
     let ask_npm = asks_npm(inner, params);
     // Each source answers one wording after the other; the query goes first,

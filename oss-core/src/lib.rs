@@ -6,6 +6,7 @@ mod error;
 mod line_matcher;
 mod params;
 mod probe;
+mod repo_filter;
 mod schema;
 mod shaping;
 mod stub;
@@ -22,6 +23,7 @@ pub use params::{
     RepoTreeParams, ResponseFormat, SearchCodeParams, SearchReposParams, SortMode, ToolParams,
     REPO_FIELDS,
 };
+pub use repo_filter::RepoFilter;
 pub use schema::{schema_for, tool_specs, ToolSpec, TOOL_NAMES};
 pub use shaping::{
     apply_response_format, cap_line, clamp_context_lines, format_snippet, sanitize_multiline,

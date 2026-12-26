@@ -13,6 +13,9 @@ use crate::BackendClient;
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 pub const GITHUB_CODE_SEARCH_RPM: u32 = 10;
+/// GitHub's own limits for repository search, with and without a token.
+pub const GITHUB_REPO_SEARCH_RPM: u32 = 30;
+pub const GITHUB_REPO_SEARCH_RPM_ANONYMOUS: u32 = 10;
 /// GitHub's minute, and a second for requests that take unequally long to
 /// reach it.
 pub const GITHUB_CODE_SEARCH_WINDOW: Duration = Duration::from_secs(61);
@@ -28,6 +31,7 @@ pub struct GitHubSearchClient {
     token: GithubToken,
     limiter: RateLimiter,
     /// Code search and repository search are separate GitHub quotas.
+    repo_limiter: RateLimiter,
     code_cooldown: Cooldown,
     repo_cooldown: Cooldown,
 }
@@ -39,6 +43,7 @@ impl GitHubSearchClient {
             GithubToken::from_env(),
             RateLimiter::burst(GITHUB_CODE_SEARCH_RPM, GITHUB_CODE_SEARCH_WINDOW),
         )
+        .with_own_repo_limit()
     }
 
     pub fn with_base(base: impl Into<String>, token: Option<String>) -> Self {
@@ -63,10 +68,22 @@ impl GitHubSearchClient {
             http: Http::with_timeout(DEFAULT_TIMEOUT),
             base: base.into(),
             token,
+            repo_limiter: limiter.clone(),
             limiter,
             code_cooldown: Cooldown::new(),
             repo_cooldown: Cooldown::new(),
         }
+    }
+
+    /// Repository search counts by itself, as it does at GitHub. Without this
+    /// it takes its permits from the code search limiter.
+    pub fn with_own_repo_limit(mut self) -> Self {
+        self.repo_limiter = RateLimiter::burst(self.repo_rpm(), GITHUB_CODE_SEARCH_WINDOW);
+        self
+    }
+
+    fn repo_rpm(&self) -> u32 {
+        if self.token.is_configured() { GITHUB_REPO_SEARCH_RPM } else { GITHUB_REPO_SEARCH_RPM_ANONYMOUS }
     }
 }
 
@@ -185,6 +202,9 @@ pub struct RepoSearchFilters {
     pub topic: Option<String>,
     pub sort: RepoSort,
     pub limit: Option<u32>,
+    /// Do not wait longer than this for the client's own limit of searches a
+    /// minute: the answer is `Unavailable` then, and GitHub was not asked.
+    pub permit_by: Option<Instant>,
 }
 
 /// One repository from GitHub repository search.
@@ -284,8 +304,7 @@ pub fn build_repo_query(query: &str, filters: &RepoSearchFilters) -> Result<Stri
 }
 
 impl GitHubSearchClient {
-    /// GitHub repository search (`GET /search/repositories`). Shares the
-    /// client's rate limiter with code search. Rate-limit and auth failures
+    /// GitHub repository search (`GET /search/repositories`). Rate-limit and auth failures
     /// come back as `Status::Unavailable`, never as an empty `Ok` result.
     /// Works unauthenticated (10 req/min) but a token raises it to 30.
     pub async fn search_repos(
@@ -329,7 +348,23 @@ impl GitHubSearchClient {
                     start.elapsed(),
                 ));
             }
-            self.limiter.acquire().await;
+            let permit = self.repo_limiter.acquire();
+            let in_time = match filters.permit_by {
+                None => {
+                    permit.await;
+                    true
+                }
+                Some(end) => tokio::time::timeout_at(end, permit).await.is_ok(),
+            };
+            if !in_time {
+                return Ok(GitHubRepoSearchResponse::unavailable(
+                    format!(
+                        "not asked: this server makes at most {} GitHub searches a minute; try again in a minute",
+                        self.repo_rpm()
+                    ),
+                    start.elapsed(),
+                ));
+            }
             let resp = match self.http.get_once(&url, &headers).await {
                 Ok(resp) => resp,
                 Err(FacadeError::RateLimited { retry_after }) => {

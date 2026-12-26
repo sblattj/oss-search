@@ -414,6 +414,89 @@ async fn owner_filter_reaches_every_source() {
     }
 }
 
+/// The filter as it is told to callers: an owner or one whole repository, in
+/// any case. Every source gets it, and rows of other repositories stay out.
+#[tokio::test]
+async fn repository_filter_means_that_repository_only() {
+    let server = MockServer::start().await;
+    let found = |repo: &str| sourcegraph_match(repo, "3.rs", "spawn_zorb", 0);
+    sourcegraph(&server, found("acme/three-native")).await;
+    others_find_nothing(&server).await;
+    let out = search(&server, json!({"probes": ["spawn_zorb"], "repo_filter": " Acme/Three "})).await;
+    assert_eq!(out["results"], json!([]), "a part of a name is not the name");
+    assert_eq!(sent_queries(&server, "/search/code").await, ["spawn_zorb repo:Acme/Three"]);
+    let sent = sent_queries(&server, "/.api/search/stream").await;
+    assert!(sent[0].contains(r"repo:^github\.com/Acme/Three$"), "{sent:?}");
+}
+
+/// Anything else would search everywhere, or go to a source as its syntax.
+#[tokio::test]
+async fn unusable_repository_filter_is_refused() {
+    let server = MockServer::start().await;
+    others_find_nothing(&server).await;
+    let engine = live(&server).await;
+    for filter in ["/", "//", "a/b/c", "/vercel", "foo bar", "vercel language:rust", "a/b*"] {
+        let refused = ask(&engine, json!({"probes": ["spawn_zorb"], "repo_filter": filter})).await;
+        let error = refused.expect_err(filter).to_json().to_string();
+        assert!(error.contains("repo_filter") && error.contains("vercel/"), "{filter}: {error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn local_index_takes_the_whole_owner_name_too() {
+    let server = MockServer::start().await;
+    others_find_nothing(&server).await;
+    let text = "fn spawn_zorb() {}\n";
+    let files = [("openai/x", "a.rs", text), ("ai/y", "b.rs", text), ("ai/yy", "b.rs", text), ("other/main", "c.rs", text)];
+    for (filter, wanted) in [("ai/", vec!["ai/y", "ai/yy"]), ("AI", vec!["ai/y", "ai/yy"]), ("ai/Y", vec!["ai/y"])] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = merged(&server, local(&dir, &files)).await;
+        let args = json!({"probes": ["spawn_zorb"], "mode": "repos", "repo_filter": filter});
+        let out = ask(&engine, args).await.unwrap();
+        let mut repos: Vec<&str> = out["results"].as_array().unwrap().iter().map(|r| r["repo"].as_str().unwrap()).collect();
+        repos.sort();
+        assert_eq!(repos, wanted, "{filter}");
+    }
+}
+
+/// The same search made anew in between must not change what an older cursor
+/// goes on with.
+#[tokio::test]
+async fn cursor_goes_on_with_the_answers_it_was_made_from() {
+    let server = MockServer::start().await;
+    let repos = |names: &[&str]| -> ResponseTemplate {
+        let files: Vec<(&str, &str, &[&str])> = names.iter().map(|n| (*n, "1.rs", &["spawn_zorb"][..])).collect();
+        github_answer(&files)
+    };
+    let get = |answer: ResponseTemplate| Mock::given(method("GET")).and(path("/search/code")).respond_with(answer);
+    get(repos(&["acme/one", "acme/two", "acme/three"])).up_to_n_times(1).with_priority(1).mount(&server).await;
+    get(repos(&["acme/a", "acme/b", "acme/one", "acme/two", "acme/three"])).with_priority(2).mount(&server).await;
+    others_find_nothing(&server).await;
+    let engine = live(&server).await;
+    let args = json!({"probes": ["spawn_zorb"], "mode": "repos", "limit": 1});
+    let first = ask(&engine, args.clone()).await.unwrap();
+    let anew = ask(&engine, args.clone()).await.unwrap();
+    for (start, wanted) in [(first, vec!["acme/one", "acme/two", "acme/three"]),
+                            (anew, vec!["acme/a", "acme/b", "acme/one", "acme/two", "acme/three"])] {
+        let (mut seen, mut page) = (Vec::new(), start);
+        loop {
+            seen.push(page["results"][0]["repo"].as_str().unwrap().to_string());
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            let mut next = args.clone();
+            next["cursor"] = page["next_cursor"].clone();
+            page = ask(&engine, next).await.unwrap();
+        }
+        // Equally good repositories come by name.
+        let mut wanted = wanted;
+        wanted.sort();
+        seen.sort();
+        assert_eq!(seen, wanted);
+    }
+}
+
 // ----------------------------------------------------------------- slow sources
 
 const HANGS: Duration = Duration::from_secs(120);

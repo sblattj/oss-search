@@ -34,6 +34,7 @@ pub use error::{FacadeError, Result};
 pub use github::{
     build_repo_query, GitHubRepoHit, GitHubRepoSearchResponse, GitHubSearchClient, RepoSearchFilters,
     RepoSort, GITHUB_API_BASE, GITHUB_CODE_SEARCH_RPM, GITHUB_CODE_SEARCH_WINDOW,
+    GITHUB_REPO_SEARCH_RPM, GITHUB_REPO_SEARCH_RPM_ANONYMOUS,
     GITHUB_RESULT_CAP,
 };
 pub use github_content::{

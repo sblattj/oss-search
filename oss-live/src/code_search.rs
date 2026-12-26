@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oss_core::{BackendState, BackendStatus, EngineOutput, ToolError};
-use oss_core::malformed_cursor;
+use oss_core::{malformed_cursor, RepoFilter};
 use oss_core::{CodeSearchMode, SearchCodeParams};
 use oss_facade::{BackendClient, BackendResponse, Filters, Status};
 use oss_query::{Backend as PlannedBackend, Query, QueryError};
@@ -118,6 +118,15 @@ fn kept(answered: &Answered, missing: &Missing) -> Kept {
 fn checksum(resp: &BackendResponse) -> u64 {
     let names = resp.hits.iter().flat_map(|hit| [&hit.repo, &hit.path]);
     let bytes = names.flat_map(|name| name.as_deref().unwrap_or("").bytes().chain([0]));
+    fnv(bytes)
+}
+
+/// Of several checksums, in their order.
+fn sum_of(sums: impl Iterator<Item = u64>) -> u64 {
+    fnv(sums.flat_map(u64::to_le_bytes))
+}
+
+fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
     let sum = bytes.fold(0x811c_9dc5_u32, |sum, byte| (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193));
     u64::from(sum)
 }
@@ -125,20 +134,23 @@ fn checksum(resp: &BackendResponse) -> u64 {
 /// `off:N` in the first group, `off:N:group:G:after:R` in a later one, where R
 /// is the number of rows in the groups before it. `:without:g2@1,a1@1` follows
 /// when GitHub failed for probe 2, and grep.app for probe 1, in group 1;
-/// `:cut:s1@N` when Sourcegraph was cut off after some rows for probe 1.
+/// `:cut:s1@N` when Sourcegraph was cut off after some rows for probe 1. The
+/// end, `:seen:N`, finds the remembered answers.
 pub(crate) struct Cursor {
     row: u64,
     pub group: u64,
     rows_before: u64,
     missing: Missing,
     kept: Kept,
+    /// Which remembered answers it goes on with, see `Recent`.
+    seen: Option<u64>,
 }
 
 impl Cursor {
     pub fn parse(params: &SearchCodeParams) -> Result<Self, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
         let Some(text) = params.cursor.as_deref() else {
-            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new(), kept: Kept::new() });
+            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new(), kept: Kept::new(), seen: None });
         };
         Self::read(text, params).ok_or_else(|| malformed_cursor(text, &input))
     }
@@ -148,7 +160,12 @@ impl Cursor {
             Some((before, after)) => (before.to_string(), Some(after.to_string())),
             None => (text.to_string(), None),
         };
-        let (text, cut_off) = split(text, ":cut:");
+        let (text, seen) = split(text, ":seen:");
+        let seen = match seen {
+            Some(number) => Some(digits(&number)?),
+            None => None,
+        };
+        let (text, cut_off) = split(&text, ":cut:");
         let (place, without) = split(&text, ":without:");
         let (row, group, rows_before) = match place.split_once(":group:") {
             None => (place.as_str(), 1, 0),
@@ -172,10 +189,10 @@ impl Cursor {
             missing.insert(key, Some(since).filter(|g| (1..=last).contains(g))?);
         }
         let kept = cut_off.iter().flat_map(|k| k.split(',')).map(item).collect::<Option<Kept>>()?;
-        Some(Cursor { row, group, rows_before, missing, kept })
+        Some(Cursor { row, group, rows_before, missing, kept, seen })
     }
 
-    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing, kept: &Kept) -> String {
+    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing, kept: &Kept, seen: u64) -> String {
         let mut text = format!("off:{row}");
         if group > 1 {
             text += &format!(":group:{group}:after:{rows_before}");
@@ -186,6 +203,7 @@ impl Cursor {
                 text += &format!("{}{}@{number}", source.letter(), probe + 1);
             }
         }
+        text += &format!(":seen:{seen}");
         text
     }
 }
@@ -204,6 +222,7 @@ pub(crate) struct Group {
     refused: bool,
     missing: Missing,
     kept: Kept,
+    seen: u64,
     /// GitHub had matches for this group, shown before or not.
     matched: bool,
     partial: bool,
@@ -224,12 +243,12 @@ impl Group {
         }
         let page = EngineOutput::window(&self.rows, cursor.row, limit, Value::clone);
         let end = cursor.row.min(page.total) + page.results.len() as u64;
-        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing, &self.kept);
+        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing, &self.kept, self.seen);
         let total = cursor.rows_before.saturating_add(page.total);
         let next_cursor = if page.has_more {
             Some(end_cursor.clone())
         } else {
-            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing, &self.kept))
+            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing, &self.kept, self.seen))
         };
         EngineOutput {
             total,
@@ -256,21 +275,25 @@ fn cut_off(resp: &BackendResponse) -> bool {
     resp.status != Status::Ok && !resp.hits.is_empty()
 }
 
-/// The last few searches, newest at the back.
+/// A search, and a checksum of what its first page was made of: the same search
+/// made anew can have other rows, and an older cursor still goes on with its own.
+type Walk = (String, u64);
+
+/// The last few walks, newest at the back.
 #[derive(Default)]
-pub(crate) struct Recent(VecDeque<(String, Instant, Answered)>);
+pub(crate) struct Recent(VecDeque<(Walk, Instant, Answered)>);
 
 impl Recent {
     const SEARCHES: usize = 16;
     const KEEP: Duration = Duration::from_secs(600);
 
-    fn take(&mut self, search: &str) -> Option<Answered> {
+    fn take(&mut self, search: &Walk) -> Option<Answered> {
         self.0.retain(|(_, used, _)| used.elapsed() < Self::KEEP);
         let at = self.0.iter().position(|(key, _, _)| key == search)?;
         self.0.get(at).map(|(_, _, answered)| answered.clone())
     }
 
-    fn put(&mut self, search: String, answered: Answered) {
+    fn put(&mut self, search: Walk, answered: Answered) {
         self.0.retain(|(key, _, _)| *key != search);
         if self.0.len() == Self::SEARCHES {
             self.0.pop_front();
@@ -317,10 +340,11 @@ pub(crate) async fn group(
     }
 
     // 2. Shared filters; only GitHub has pages.
-    let (owner, repo) = match params.repo_filter.as_deref().map(|f| f.trim_end_matches('/')) {
-        None | Some("") => (None, None),
-        Some(name) if name.contains('/') => (None, Some(name.to_string())),
-        Some(owner) => (Some(owner.to_string()), None),
+    let only = params.repo_filter.as_deref().and_then(RepoFilter::parse);
+    let (owner, repo) = match &only {
+        None => (None, None),
+        Some(RepoFilter::Owner(owner)) => (Some(owner.clone()), None),
+        Some(RepoFilter::Repo(name)) => (None, Some(name.clone())),
     };
     let filters = Filters {
         language: params.language.clone(),
@@ -346,7 +370,8 @@ pub(crate) async fn group(
     let mut answered = params
         .cursor
         .as_ref()
-        .and_then(|_| inner.code_answers.lock().ok()?.take(&search))
+        .and(cursor.seen)
+        .and_then(|seen| inner.code_answers.lock().ok()?.take(&(search.clone(), seen)))
         .unwrap_or_default();
     let first = if pages_overlap(params) { 1 } else { cursor.group };
     let probes = 0..probe_queries.len();
@@ -364,9 +389,9 @@ pub(crate) async fn group(
     let sourcegraph =
         if sourcegraph_planned { to_ask(Source::Sourcegraph, 1..=1) } else { Vec::new() };
     let (github, grep, sourcegraph) = tokio::join!(
-        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters, wait),
-        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters, wait),
-        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters, wait),
+        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters, only.as_ref(), wait),
+        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters, only.as_ref(), wait),
+        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters, only.as_ref(), wait),
     );
 
     // 4. A failed answer. On the first page of its group nothing was shown
@@ -393,7 +418,7 @@ pub(crate) async fn group(
                         source.name()
                     ),
                     input,
-                    correction: "pass the same cursor again with wait_seconds: 30, or start over without a cursor; a higher limit (up to 40) needs fewer pages".to_string(),
+                    correction: "start over without a cursor, with wait_seconds: 30 so that the source can finish; a higher limit (up to 40) needs fewer pages".to_string(),
                 });
             }
             answered.insert(ask, resp);
@@ -519,8 +544,9 @@ pub(crate) async fn group(
     let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
+    let seen = cursor.seen.unwrap_or_else(|| sum_of(answered.values().map(|resp| checksum(resp))));
     if let Ok(mut recent) = inner.code_answers.lock() {
-        recent.put(search, answered);
+        recent.put((search, seen), answered);
     }
 
     // 7. Shape rows by mode, the best matches first.
@@ -531,7 +557,7 @@ pub(crate) async fn group(
         CodeSearchMode::Snippets => snippet_rows(&hits),
     };
     inner.record("oss_search_code", statuses.clone());
-    Ok(Group { rows, more, refused, missing, kept, matched, partial, statuses })
+    Ok(Group { rows, more, refused, missing, kept, seen, matched, partial, statuses })
 }
 
 /// A probe as named in a message: the size cap cannot shorten those.
@@ -592,13 +618,14 @@ async fn ask_all<C: BackendClient>(
     asks: Vec<Ask>,
     probes: &[(Probe, Query)],
     filters: &Filters,
+    only: Option<&RepoFilter>,
     wait: Duration,
 ) -> Vec<(Ask, BackendResponse)> {
     let extra = if asks.len() > 1 { EXTRA_WAIT } else { Duration::ZERO };
     let end = Instant::now() + wait + extra;
     let mut out: Vec<(Ask, BackendResponse)> = Vec::with_capacity(asks.len());
     for ask in asks {
-        let (_, probe, page) = ask;
+        let (source, probe, page) = ask;
         if out.iter().any(|((_, _, before), resp)| *before < page && failed(resp)) {
             break;
         }
@@ -623,9 +650,12 @@ async fn ask_all<C: BackendClient>(
             Err(e) => BackendResponse::unavailable(e.to_string(), Duration::ZERO),
         };
         // grep.app finds a name inside another: `ai/` is in `openai/` too.
-        if let Some(owner) = &filters.user {
-            let of_owner = |repo: &str| repo.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case(owner));
-            resp.hits.retain(|h| h.repo.as_deref().is_none_or(of_owner));
+        // GitHub takes one repository exactly, and answers with the new name
+        // when it was renamed.
+        if let Some(only) = only
+            && !(source == Source::Github && filters.repo.is_some())
+        {
+            resp.hits.retain(|h| h.repo.as_deref().is_none_or(|repo| only.allows(repo)));
         }
         // Say how long the caller waits, not what was left of that.
         if let Status::TooSlow { waited, .. } = &mut resp.status {

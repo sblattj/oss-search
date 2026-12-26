@@ -1361,3 +1361,39 @@ async fn a_project_past_the_lookup_cap_is_not_called_dead() {
     let last = rows.iter().find(|r| r["repo"] == json!("owner12/zorblat")).unwrap();
     assert_eq!(last["name_match"], json!("exact"), "its dependents were never asked for: {last}");
 }
+
+/// Our own pace must not hold a call up until its time is over: GitHub is left
+/// out with the true reason, and the lookups keep their time.
+#[tokio::test]
+async fn used_up_github_searches_do_not_stall_the_call() {
+    let server = MockServer::start().await;
+    let github = json!({"total_count": 1, "incomplete_results": false, "items": [
+        {"full_name": "acme/one", "html_url": "https://github.com/acme/one", "stargazers_count": 5, "archived": false}]});
+    let npm = json!({"total": 1, "results": [{"package": {"name": "zorb", "description": "d",
+        "links": {"repository": "https://github.com/acme/zorb", "npm": "https://www.npmjs.com/package/zorb"}},
+        "score": {"final": 0.5, "detail": {}}}]});
+    for (at, body) in [("/search/repositories", github), ("/v2/search", npm)] {
+        let answer = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET")).and(path(at)).respond_with(answer).mount(&server).await;
+    }
+    let mut config = LiveEngineConfig::all_at(server.uri());
+    config.uncapped_limiters = false;
+    config.github_token = None;
+    let engine = tokio::task::spawn_blocking(move || std::sync::Arc::new(LiveEngine::with_config(config))).await.unwrap();
+    let mut last = json!(null);
+    for i in 0..3 {
+        let engine = engine.clone();
+        let args = json!({"query": format!("spawn zorb{i}"), "wordings": [format!("w{i} a"), format!("w{i} b"), format!("w{i} c")]});
+        let started = std::time::Instant::now();
+        last = tokio::task::spawn_blocking(move || call_tool(&*engine, "oss_search_repos", Some(args)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed().as_secs() < 9, "call {i}: {:?}", started.elapsed());
+    }
+    let text = last["incomplete"].as_str().unwrap();
+    assert!(text.contains("10 GitHub searches a minute") && !text.contains("no answer within"), "{text}");
+    assert!(text.contains("w2 b") && text.contains("w2 c"), "{text}");
+    let github = last["backend_status"].as_array().unwrap().iter().find(|s| s["backend"] == "github").unwrap();
+    assert_eq!(github["status"], "degraded", "{github}");
+}

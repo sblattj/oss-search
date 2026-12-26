@@ -101,8 +101,7 @@ pub struct LiveEngineConfig {
 pub const CODE_SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Default for [`LiveEngineConfig::repo_search_deadline`]: room for four
-/// searches at GitHub's unauthenticated pace of 10 a minute. They take about
-/// 20 s of it then, so slow lookups after them may be cut short (and say so).
+/// searches and the lookups after them, even when some answers are slow.
 pub const REPO_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Default for [`LiveEngineConfig::package_search_limit`]. The registries
@@ -254,6 +253,7 @@ impl LiveEngine {
                         oss_facade::GITHUB_CODE_SEARCH_WINDOW,
                     ),
                 )
+                .with_own_repo_limit()
             };
             let github_content = if config.uncapped_limiters {
                 GithubContentClient::with_token_source(

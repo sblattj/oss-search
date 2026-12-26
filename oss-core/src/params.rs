@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ToolError;
+use crate::repo_filter::RepoFilter;
 pub use crate::shaping::ResponseFormat;
 
 pub const REPO_FIELDS: &[&str] = &["what", "catch", "license", "recency", "stars", "urls"];
@@ -281,7 +282,19 @@ impl ToolParams for SearchCodeParams {
         ]
     }
 
-    fn validate(self, input: Value) -> Result<Self, ToolError> {
+    fn validate(mut self, input: Value) -> Result<Self, ToolError> {
+        self.repo_filter = self.repo_filter.filter(|text| !text.trim().is_empty());
+        if let Some(text) = &self.repo_filter {
+            let Some(filter) = RepoFilter::parse(text) else {
+                return Err(invalid(
+                    "repo_filter",
+                    "repo_filter is neither an owner nor one repository".to_string(),
+                    "pass an owner ('vercel/') or one repository ('owner/name'), without a web address or wildcards",
+                    input,
+                ));
+            };
+            self.repo_filter = Some(filter.to_string());
+        }
         if self.probes.is_empty() || self.probes.len() > 5 {
             return Err(invalid(
                 "probes",

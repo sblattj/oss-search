@@ -97,7 +97,10 @@ const MAX_LINE_LEN: usize = 500;
 
 #[derive(Debug, Clone, Default)]
 pub struct Filters {
+    /// Parts of names.
     pub repos: Vec<String>,
+    /// One whole `owner/name`, or everything of one `owner/`, in any case.
+    pub only_repo: Option<String>,
     pub exclude_repos: Vec<String>,
     pub langs: Vec<String>,
     pub path_contains: Vec<String>,
@@ -108,6 +111,15 @@ impl Filters {
     pub fn allows(&self, doc: &DocMeta) -> bool {
         if !self.repos.is_empty() && !self.repos.iter().any(|r| doc.repo.contains(r)) {
             return false;
+        }
+        if let Some(only) = &self.only_repo {
+            let repo = match only.ends_with('/') {
+                true => doc.repo.get(..only.len()),
+                false => Some(doc.repo.as_str()),
+            };
+            if !repo.is_some_and(|r| r.eq_ignore_ascii_case(only)) {
+                return false;
+            }
         }
         if self.exclude_repos.iter().any(|r| doc.repo.contains(r)) {
             return false;

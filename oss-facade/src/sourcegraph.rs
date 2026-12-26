@@ -138,7 +138,7 @@ pub(crate) fn build_query(query: &str, filters: &Filters, count: u32) -> Result<
         parts.push(format!("lang:{v}"));
     }
     if let Some(v) = &filters.repo {
-        parts.push(format!("repo:{v}"));
+        parts.push(format!("repo:^github\\.com/{}$", regex_escape(v)));
     }
     for owner in [&filters.org, &filters.user].into_iter().flatten() {
         parts.push(format!("repo:^github\\.com/{}/", regex_escape(owner)));
@@ -567,7 +567,7 @@ mod tests {
         let q = build_query("spawn worker", &f, 10).unwrap();
         assert_eq!(
             q,
-            "content:\"spawn worker\" patternType:literal type:file lang:rust repo:tokio-rs/tokio file:src/ count:10"
+            "content:\"spawn worker\" patternType:literal type:file lang:rust repo:^github\\.com/tokio\\-rs/tokio$ file:src/ count:10"
         );
     }
 

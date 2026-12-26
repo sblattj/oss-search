@@ -325,9 +325,11 @@ impl HotsetEngine {
         if let Some(path) = &params.path {
             filters.path_contains = vec![path.clone()];
         }
-        if let Some(filter) = &params.repo_filter {
-            filters.repos = vec![filter.clone()];
-        }
+        filters.only_repo = params
+            .repo_filter
+            .as_deref()
+            .and_then(oss_core::RepoFilter::parse)
+            .map(|filter| filter.to_string());
 
         // Per-file merge across probes, local_index attribution. Literal
         // probes are lowercased for the index call: the tool surface has no
