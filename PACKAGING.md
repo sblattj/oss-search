@@ -22,7 +22,7 @@ real search and one with `--engine samples`.
 
 A registry tarball cannot contain path dependencies, so every non-dev
 intra-workspace dependency carries a version requirement equal to the
-workspace version, e.g. `oss-core = { path = "../oss-core", version = "0.5.3" }`.
+workspace version, e.g. `oss-core = { path = "../oss-core", version = "0.6.0" }`.
 `oss-mcp/tests/version.rs` fails when one of them drifts, and CI runs
 `cargo publish --workspace --dry-run --locked`, which packages and verifies
 all 11 crates against a temporary local registry.

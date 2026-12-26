@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.6.0] - 2026-12-26
+
+Real search is the default, project search covers Python, Rust and .NET, code search shows the line that matches, and docs lookup reads the docs and not only the README.
+
+### Changed
+
+- **Started without a setting, oss-mcp and oss-cli search for real:** the local index when there is one, and the live sources. The made-up samples come only with `--engine samples` (or `stub`), and every answer from them says so.
+- oss_search_repos: the order follows GitHub's and npms.io's own order more. `contributions` has `github_order` and `npms_order`; `centrality`, awesome lists and Hacker News are gone from it, since a live search never had them.
+- oss_search_code: each source gets 5 seconds instead of 20. One that takes longer is left out and named in `backend_status` and `incomplete`. Sourcegraph usually takes longer; ask for it with `wait_seconds`.
+- oss_search_code: several words in one probe are searched as one exact phrase on every source.
+- oss_search_code: rows from the local index have the locator `path:N`. It was `path:Lx-Ly`.
+- oss_search_code: a cursor is refused, with the reason, when a source that was cut off gives other rows the second time.
+- oss_fetch_docs: a plain pattern is matched by its words and gives the best passages first, eight by default. It used to be one exact phrase. `"exact text"` and `/regex/` still match line by line.
+- oss_fetch_docs: web pages are read over https only, never from private or local addresses, also after a redirect, with limits on size, time and number of requests.
+- Library API: the choice of the engine moved from oss-mcp to `oss_live::select`.
+
+### Added
+
+- oss_search_repos: `wordings` (CLI: `--wording`), up to three other ways to say the same need, searched in one call. A project that several of them find ranks higher, and `wordings_matched` says how many did.
+- oss_search_repos: packages from crates.io, NuGet and PyPI, next to npm. `registry` says where a package lives. With a `language`, or a language named in the query, only that registry is asked. Words for PyPI are searched through ecosyste.ms, since PyPI has no word search for programs.
+- oss_search_code: `wait_seconds`, 1 to 50.
+- oss_fetch_docs: reads the pages listed in the project's `llms.txt` and the files of its docs folder (markdown, rst, adoc, txt).
+- oss_fetch_docs: `other_pages` lists pages to open next when an answer is weak or empty, and `not_read` names what was not read and why.
+- Library API: `oss_core::OtherPage`, `oss_core::OtherPages`, `oss_core::wire_len`, `EngineOutput::other_pages`; `oss_facade::PageFetcher` and `RequestBudget`.
+
+### Fixed
+
+- oss_search_code: a row shows the line that matches, with its number, or says why it cannot.
+- oss_search_code: "nothing found" says that it is not final while a source was left out.
+- oss_search_code: `repo_filter` with only an owner (`vercel/`) now limits a live search. It was ignored.
+- oss_search_code: anything else in `repo_filter` is refused with an error. An owner or repository is matched by its whole name on every source and the local index; `ai/` used to find `openai/` there too.
+- oss_search_code: a cursor goes on with the answers it was made from, also when the same search was made again in between.
+- oss_search_repos: GitHub is asked up to 30 times a minute with a token, 10 without, counted apart from code search. When those are used up, the answer comes without GitHub and says so. It used to wait for up to 30 seconds.
+- oss_search_repos: a project past the lookup limit is no longer treated as abandoned.
+- oss_fetch_file: a part of a file over the size limit is cut to the whole lines that fit, with a note on how to ask for the rest. It used to come back empty.
+- Every tool: the 25,000 byte limit counts the message as it is sent, and also holds for errors: an unknown method or tool name, a long request id or protocol version, and wrong command line arguments.
+- Every tool: characters that turn the reading direction around are taken out of error texts too, and a request nested too deep to read gets an error instead of no answer.
+- File names with `#`, `?` or `%` are encoded when a file is read from GitHub's API.
+- npm: the client example in the readme runs `npx -y oss-search`.
+
 ## [0.5.3] - 2026-12-24
 
 A very long argument cannot push an answer over the size limit (#17).

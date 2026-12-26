@@ -48,7 +48,7 @@ Binaries land in `~/.cargo/bin/`.
 `x86_64-unknown-linux-gnu`:
 
 ```sh
-curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.5.3-aarch64-apple-darwin.tar.gz | tar xz
+curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.6.0-aarch64-apple-darwin.tar.gz | tar xz
 ```
 
 From a checkout instead:
@@ -172,7 +172,8 @@ repository search (any language) and scores all the same way: 40% is the order
 the sources answered in (mostly GitHub's) and how well a package fits the
 search, the rest is dependents, stars, recency, and license. A GitHub-only repo
 has no dependents signal.
-Without `GITHUB_TOKEN` repository search is limited to 10 requests/min.
+GitHub is asked for repositories at most 10 times a minute, 30 with a
+`GITHUB_TOKEN`. When those are used up, the answer comes without GitHub and says so.
 
 How to read an `oss_search_repos` answer:
 
@@ -190,8 +191,8 @@ How to read an `oss_search_repos` answer:
   searched, a project that several of them find ranks higher, and
   `wordings_matched` says how many did. Only `query` counts for exact names.
   Each wording costs one GitHub search, a call never makes more than four, and
-  a wording that a source did not search is named in `incomplete`. Without a
-  GitHub token each wording adds about 6 s.
+  a wording that a source did not search is named in `incomplete`. GitHub takes
+  10 searches a minute, 30 with a GitHub token.
 - **One row per repository.** Further packages from the same repo are
   listed in `other_packages` (`response_format: "detailed"`).
 - **`registry`** says where a row's `package` lives: `npm`, `pypi`,
