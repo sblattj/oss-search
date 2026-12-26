@@ -1,17 +1,97 @@
-//! `oss_fetch_docs` over live backends: ecosyste.ms tells us whether the
-//! repository publishes a readme (and where), the GitHub contents API
-//! fetches its bytes, and the pattern is matched against the real lines with
-//! a `Source:` breadcrumb. When no docs source exists the status says
-//! so and the results stay empty: content is never faked.
+//! `oss_fetch_docs` over live backends. Three places are read: the README,
+//! the docs files of the repository, and the `llms.txt` index of the docs site
+//! the project names, with the pages it lists. File names, titles and
+//! descriptions choose which pages are fetched; oss-core then ranks what is
+//! in them.
+//!
+//! The site address comes from the project, so it is untrusted: it goes
+//! through [`oss_facade::PageFetcher`], which refuses anything not public.
+//! Whatever was left unread is said in `not_read`.
 
-use oss_core::EngineOutput;
-use oss_core::ToolError;
-use oss_core::FetchDocsParams;
-use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
+use oss_core::{
+    cursor_offset, malformed_cursor, BackendState, BackendStatus, DocMatches, DocPage, DocQuery,
+    EngineOutput, FetchDocsParams, ToolError,
+};
+use oss_facade::{follow_link, same_site, web_address, FacadeError, PageError, RequestBudget};
+use serde_json::Value;
+use tokio::time::{timeout_at, Instant};
 
 use crate::status;
-use crate::util::split_repo;
+use crate::util::{is_known_forge, split_repo};
 use crate::Inner;
+
+/// Longest one lookup may take; what is unread by then is said so.
+const LOOKUP_TIME: Duration = Duration::from_secs(25);
+/// Docs files fetched per lookup.
+const MAX_FILES: usize = 12;
+/// Requests for them, repeats to a busy server included.
+const MAX_FILE_REQUESTS: usize = 40;
+/// Site pages fetched per lookup.
+const MAX_SITE_PAGES: usize = 6;
+/// Requests to the docs site per lookup, redirects included.
+const MAX_SITE_REQUESTS: usize = 20;
+const MAX_PAGE_BYTES: usize = 1024 * 1024;
+const MAX_NOT_READ: usize = 8;
+
+type NotRead = Vec<String>;
+
+/// What stays the same for every search in one project.
+#[derive(Clone, Default)]
+struct Project {
+    repo: String,
+    html_url: String,
+    readme: Option<DocPage>,
+    /// Paths of the docs files in the repository, README left out.
+    files: Vec<String>,
+    indexes: Vec<DocPage>,
+    links: Vec<Link>,
+    statuses: Vec<BackendStatus>,
+    not_read: NotRead,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Link {
+    title: String,
+    url: String,
+    about: String,
+}
+
+/// What was read lately, so a second search in a project, or the next page of
+/// an answer, does not fetch it again. Newest at the back.
+#[derive(Default)]
+pub(crate) struct Recent {
+    projects: VecDeque<(String, Instant, Arc<Project>)>,
+    pages: VecDeque<(String, Instant, DocPage)>,
+    answers: VecDeque<(String, Instant, Arc<Answer>)>,
+}
+
+struct Answer {
+    found: DocMatches,
+    statuses: Vec<BackendStatus>,
+    not_read: NotRead,
+    partial: bool,
+}
+
+const KEEP_FOR: Duration = Duration::from_secs(600);
+const KEEP_PROJECTS: usize = 16;
+const KEEP_PAGES: usize = 200;
+
+fn recall<T: Clone>(kept: &VecDeque<(String, Instant, T)>, key: &str) -> Option<T> {
+    kept.iter().find(|(k, at, _)| k == key && at.elapsed() < KEEP_FOR).map(|(_, _, t)| t.clone())
+}
+
+fn keep<T>(kept: &mut VecDeque<(String, Instant, T)>, most: usize, key: String, value: T) {
+    kept.retain(|(k, at, _)| *k != key && at.elapsed() < KEEP_FOR);
+    if kept.len() >= most {
+        kept.pop_front();
+    }
+    kept.push_back((key, Instant::now(), value));
+}
 
 pub(crate) async fn run(inner: &Inner, params: &FetchDocsParams) -> Result<EngineOutput, ToolError> {
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
@@ -21,132 +101,593 @@ pub(crate) async fn run(inner: &Inner, params: &FetchDocsParams) -> Result<Engin
         input: input.clone(),
         correction: "use owner/name form, e.g. \"tokio-rs/tokio\"; call oss_search_repos if unsure".into(),
     })?;
-    let lookup_url = format!("https://github.com/{}/{}", owner, name);
+    let query = DocQuery::new(&params.pattern, &input)?;
+    let site = match params.docs_host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        Some(host) => Some(web_address(host).ok_or_else(|| ToolError::InvalidValue {
+            field: "docs_host".into(),
+            message: format!("`{host}` is not a web address"),
+            input: input.clone(),
+            correction: "pass a host or https address, e.g. docs.example.com".into(),
+        })?),
+        None => None,
+    };
+    // `off:N~id`: the id names the list the cursor counts in.
+    let cursor = match &params.cursor {
+        None => None,
+        Some(text) => {
+            let (offset, id) = text.split_once('~').ok_or_else(|| malformed_cursor(text, &input))?;
+            Some((cursor_offset(&Some(offset.to_string()), &input)?, id))
+        }
+    };
 
-    let meta = match inner.ecosystems.repository_lookup(&lookup_url).await {
-        Ok(Some(meta)) => meta,
+    let project_key = format!("{} {}", params.repo.to_ascii_lowercase(), site.as_deref().unwrap_or(""));
+    let answer_key = format!("{project_key} {}", params.pattern);
+    let kept = cursor.and_then(|_| recall(&inner.docs_read.lock().ok()?.answers, &answer_key));
+    let answer = match kept {
+        Some(answer) => answer,
+        None => {
+            let answer = Arc::new(look_up(inner, owner, name, site, &project_key, &query, &input).await?);
+            if let Ok(mut recent) = inner.docs_read.lock() {
+                keep(&mut recent.answers, KEEP_PROJECTS, answer_key, answer.clone());
+            }
+            answer
+        }
+    };
+    inner.record("oss_fetch_docs", answer.statuses.clone());
+
+    let id = list_id(&answer.found.rows);
+    if cursor.is_some_and(|(_, of)| of != id) {
+        return Err(ToolError::InvalidValue {
+            field: "cursor".into(),
+            message: "the docs were read again and gave another list, so this cursor no longer fits".into(),
+            input,
+            correction: "start again without cursor".into(),
+        });
+    }
+    let page = answer.found.page(cursor.map_or(0, |(offset, _)| offset), params.limit);
+    let with_id = |cursor: Option<String>| cursor.map(|c| format!("{c}~{id}"));
+    Ok(EngineOutput {
+        partial: answer.partial,
+        next_cursor: with_id(page.next_cursor),
+        end_cursor: with_id(page.end_cursor),
+        statuses: Some(answer.statuses.clone()),
+        not_read: answer.not_read.clone(),
+        ..page
+    })
+}
+
+fn list_id(rows: &[Value]) -> String {
+    let mut hasher = DefaultHasher::new();
+    for row in rows {
+        row.to_string().hash(&mut hasher);
+    }
+    format!("{:08x}", hasher.finish() as u32)
+}
+
+async fn look_up(
+    inner: &Inner,
+    owner: &str,
+    name: &str,
+    site: Option<String>,
+    project_key: &str,
+    query: &DocQuery,
+    input: &Value,
+) -> Result<Answer, ToolError> {
+    let by = Instant::now() + LOOKUP_TIME;
+    let site_budget = RequestBudget::new(MAX_SITE_REQUESTS);
+    let kept = inner.docs_read.lock().ok().and_then(|recent| recall(&recent.projects, project_key));
+    let project = match kept {
+        Some(project) => project,
+        None => {
+            let project = Arc::new(open_project(inner, owner, name, site, &site_budget, by, input).await?);
+            let complete = project.statuses.iter().all(|s| s.status == BackendState::Ok);
+            if complete && let Ok(mut recent) = inner.docs_read.lock() {
+                keep(&mut recent.projects, KEEP_PROJECTS, project_key.to_string(), project.clone());
+            }
+            project
+        }
+    };
+
+    let files = choose_files(&project.files, query);
+    let links = choose_links(&project.links, query);
+    let file_budget = RequestBudget::new(MAX_FILE_REQUESTS);
+    let (from_repo, from_site) = tokio::join!(
+        in_parallel(files.iter().map(|path| read_file(inner, &project, path, &file_budget, by))),
+        in_parallel(links.iter().map(|link| read_link(inner, link, &site_budget, by))),
+    );
+
+    let mut not_read = project.not_read.clone();
+    let left = project.files.len() - files.len();
+    if left > 0 {
+        not_read.push(format!(
+            "{left} of {} docs files in the repository: only the {} whose names fit the search best were read",
+            project.files.len(),
+            files.len()
+        ));
+    }
+    let left = project.links.len() - links.len();
+    if left > 0 {
+        not_read.push(format!("{left} of {} pages listed in llms.txt, for the same reason", project.links.len()));
+    }
+    let mut pages: Vec<DocPage> = project.readme.iter().cloned().collect();
+    let mut statuses = project.statuses.clone();
+    for (backend, read) in [("github-contents", from_repo), ("docs-site", from_site)] {
+        let asked = read.len();
+        let mut failed = Vec::new();
+        for page in read {
+            match page {
+                Ok(page) => pages.push(page),
+                Err((url, why)) => {
+                    if matches!(why, PageError::Failed(_)) {
+                        failed.push(why.to_string());
+                    }
+                    not_read.push(format!("{url}: {why}"));
+                }
+            }
+        }
+        if let (Some(why), Some(entry)) = (failed.first(), statuses.iter_mut().find(|s| s.backend == backend)) {
+            let before = entry.detail.take().map(|d| format!("; {d}")).unwrap_or_default();
+            *entry = status::degraded(backend, format!("{} of {asked} pages failed, first: {why}{before}", failed.len()));
+        }
+    }
+    pages.extend(project.indexes.iter().cloned());
+    if not_read.len() > MAX_NOT_READ {
+        let more = not_read.len() - (MAX_NOT_READ - 1);
+        not_read.truncate(MAX_NOT_READ - 1);
+        not_read.push(format!("{more} more pages"));
+    }
+    Ok(Answer {
+        found: query.search(&project.repo, &pages),
+        partial: statuses.iter().any(|s| s.status != BackendState::Ok),
+        statuses,
+        not_read,
+    })
+}
+
+async fn in_parallel<T>(work: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+    // Each future borrows the caller, so poll them all here instead of
+    // spawning them.
+    let mut work: Vec<_> = work.map(|f| (Box::pin(f), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut waiting = false;
+        for (future, done) in &mut work {
+            if done.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => *done = Some(value),
+                    std::task::Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    work.into_iter().filter_map(|(_, done)| done).collect()
+}
+
+async fn asked_by<T>(by: Instant, work: impl Future<Output = oss_facade::Result<T>>) -> oss_facade::Result<T> {
+    timeout_at(by, work).await.unwrap_or(Err(FacadeError::Timeout(LOOKUP_TIME)))
+}
+
+async fn page_by<T>(by: Instant, work: impl Future<Output = Result<T, PageError>>) -> Result<T, PageError> {
+    let late = || PageError::Failed(format!("the lookup's {} seconds were over", LOOKUP_TIME.as_secs()));
+    timeout_at(by, work).await.unwrap_or_else(|_| Err(late()))
+}
+
+// ------------------------------------------------------- opening a project
+
+async fn open_project(
+    inner: &Inner,
+    owner: &str,
+    name: &str,
+    site: Option<String>,
+    budget: &RequestBudget,
+    by: Instant,
+    input: &Value,
+) -> Result<Project, ToolError> {
+    let asked_repo = format!("{owner}/{name}");
+    let lookup_url = format!("https://github.com/{asked_repo}");
+    let (meta, meta_status) = match asked_by(by, inner.ecosystems.repository_lookup(&lookup_url)).await {
+        Ok(Some(meta)) => (Some(meta), status::ok("ecosyste.ms")),
         Ok(None) => {
             return Err(ToolError::NotFound {
                 kind: "repo",
-                name: params.repo.clone(),
+                name: asked_repo,
                 input: input.clone(),
                 correction: "call oss_search_repos to find the exact owner/name first".into(),
             });
         }
-        Err(e) => {
-            inner.record(
-                "oss_fetch_docs",
-                vec![
-                    status::unavailable("ecosyste.ms", e.to_string()),
-                    status::unavailable("github-contents", "skipped: no readme path known"),
-                ],
-            );
-            return Ok(partial_empty());
+        Err(e) => (None, status::unavailable("ecosyste.ms", format!("{e}; the project's site is unknown"))),
+    };
+    // A renamed repository answers under its new name.
+    let repo = meta.as_ref().and_then(|m| m.full_name.clone()).unwrap_or_else(|| asked_repo.clone());
+    let html_url = meta.as_ref().and_then(|m| m.html_url.clone()).unwrap_or(lookup_url);
+    let listed = meta.as_ref().and_then(|m| m.metadata.files.readme.clone());
+    let site = site.or_else(|| meta.as_ref().and_then(|m| web_address(m.homepage.as_deref()?)));
+    let site = site.filter(|url| {
+        let host = url.split('/').nth(2).unwrap_or("");
+        !is_known_forge(host.strip_prefix("www.").unwrap_or(host))
+    });
+
+    let readme = async {
+        match &listed {
+            Some(path) => {
+                // The file server costs no API request; the API also knows
+                // private repositories.
+                let budget = RequestBudget::new(5);
+                let read = inner.pages.github_file(&inner.github_raw_base, &asked_repo, path, MAX_PAGE_BYTES, &budget);
+                match page_by(by, read).await {
+                    Ok(page) => return Ok(Some((path.clone(), page.text))),
+                    Err(_) => asked_by(by, inner.github_content.file_contents(owner, name, path, None)).await,
+                }
+            }
+            // The listing may lag, so ask GitHub itself.
+            None => asked_by(by, inner.github_content.readme(owner, name)).await,
         }
+        .map(|file| file.map(|file| (file.path, file.text)))
     };
+    let tree = asked_by(by, inner.github_content.tree(owner, name, "HEAD", true));
+    let (readme, tree, (mut indexes, site_status, mut not_read)) =
+        tokio::join!(readme, tree, read_indexes(inner, site.as_deref(), budget, by));
 
-    // Without a listed README, ask GitHub for it: the listing may lag.
-    let listed = meta.metadata.files.readme.clone();
-    let found = match &listed {
-        Some(path) => inner.github_content.file_contents(owner, name, path, None).await,
-        None => inner.github_content.readme(owner, name).await,
-    };
-    let readme_path = match (&listed, &found) {
-        (Some(path), _) => path.clone(),
-        (None, Ok(Some(file))) => file.path.clone(),
-        _ => String::new(),
-    };
-
-    let file = match found {
-        Ok(Some(file)) => file,
-        // Both agree there is none: a full answer, not a failed source.
-        Ok(None) if listed.is_none() => {
-            inner.record(
-                "oss_fetch_docs",
-                vec![
-                    status::ok("ecosyste.ms"),
-                    status::ok_with(
-                        "github-contents",
-                        format!("{} has no README: ecosyste.ms lists none and GitHub finds none", params.repo),
-                    ),
-                ],
-            );
-            return Ok(EngineOutput::complete(Vec::new()));
+    let mut problems: Vec<String> = Vec::new();
+    let mut done: Vec<String> = Vec::new();
+    let mut failures = 0;
+    let readme = match readme {
+        Ok(Some((path, text))) => {
+            done.push("read the README".into());
+            Some(DocPage {
+                url: format!("{html_url}/blob/HEAD/{}", path),
+                page: path,
+                source: "readme",
+                text,
+            })
         }
         Ok(None) => {
-            inner.record(
-                "oss_fetch_docs",
-                vec![
-                    status::ok("ecosyste.ms"),
-                    status::unavailable(
-                        "github-contents",
-                        format!("readme `{readme_path}` listed by ecosyste.ms but absent at the default branch"),
-                    ),
-                ],
-            );
-            return Ok(partial_empty());
+            match &listed {
+                Some(path) => problems.push(format!("README `{path}` is listed by ecosyste.ms but not there")),
+                None => done.push(format!("{repo} has no README")),
+            }
+            None
         }
         Err(e) => {
-            inner.record(
-                "oss_fetch_docs",
-                vec![
-                    status::ok("ecosyste.ms"),
-                    status::unavailable("github-contents", e.to_string()),
-                ],
-            );
-            return Ok(partial_empty());
+            failures += 1;
+            problems.push(format!("README: {e}"));
+            None
         }
     };
-
-    // Plain text: case-insensitive literal substring. `/regex/`: compiled with
-    // the same regex engine `oss_search_code` uses (case-insensitive, per
-    // line); an invalid regex is a typed error, never a silent 0 hits.
-    let matcher = oss_core::LineMatcher::new(&params.pattern, &input)?;
-    let source_url = meta
-        .html_url
-        .clone()
-        .map(|base| format!("{base}/blob/HEAD/{readme_path}"))
-        .unwrap_or_else(|| format!("{lookup_url}/blob/HEAD/{readme_path}"));
-
-    let hits: Vec<Value> = file
-        .text
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| matcher.is_match(l))
-        .map(|(i, l)| {
-            json!({
-                "line": i + 1,
-                "text": l,
-                "breadcrumb": format!("Source: {source_url}"),
-            })
-        })
+    let mut paths: Vec<String> = Vec::new();
+    match tree {
+        Ok(Some(tree)) => {
+            paths.extend(tree.entries.into_iter().filter(|e| e.kind == "blob").map(|e| e.path));
+            if tree.truncated {
+                // Ask for the usual docs folder by itself.
+                let docs = asked_by(by, inner.github_content.tree(owner, name, "HEAD:docs", true)).await;
+                if let Ok(Some(docs)) = docs {
+                    let blobs = docs.entries.into_iter().filter(|e| e.kind == "blob");
+                    paths.extend(blobs.map(|e| format!("docs/{}", e.path)));
+                }
+                not_read.push("docs files outside docs/ may be missing: GitHub cut the very long file list".into());
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            failures += 1;
+            problems.push(format!("list of docs files: {e}"));
+        }
+    }
+    let readme_path = readme.as_ref().map(|r| r.page.clone());
+    let mut seen = HashSet::new();
+    let files: Vec<String> = paths
+        .iter()
+        .filter(|p| Some(*p) != readme_path.as_ref() && docs_weight(p) > 0.0 && seen.insert(p.as_str()))
+        .cloned()
         .collect();
+    done.push(format!("{} docs files in the repository", files.len()));
 
-    let found = !hits.is_empty();
-    let hit_count = hits.len();
-    let row = json!({
-        "repo": meta.full_name.clone().unwrap_or_else(|| params.repo.clone()),
-        "page": readme_path,
-        "source_url": source_url,
-        "hits": hits,
-    });
-    inner.record(
-        "oss_fetch_docs",
-        vec![
-            status::ok("ecosyste.ms"),
-            status::ok_with("github-contents", format!("readme fetched, {hit_count} matching line(s)")),
-        ],
-    );
-    Ok(EngineOutput::complete(if found { vec![row] } else { vec![] }))
+    let mut project = Project { repo, html_url, readme, files, ..Project::default() };
+    // An index kept in the repository serves when the site has none.
+    if indexes.is_empty()
+        && let Some(path) = paths
+            .iter()
+            .filter(|p| p.rsplit('/').next() == Some("llms.txt") && !skipped_folder(p))
+            .min_by_key(|p| p.matches('/').count())
+    {
+        match read_file(inner, &project, path, &RequestBudget::new(5), by).await {
+            Ok(page) => indexes.push(DocPage { source: "llms.txt", ..page }),
+            Err((url, why)) => not_read.push(format!("{url}: {why}")),
+        }
+    }
+    let mut seen = HashSet::new();
+    let (mut links, mut elsewhere) = (Vec::new(), 0);
+    for index in &indexes {
+        // Links of an index in the repository belong to the project's site.
+        let from_site = !index.url.starts_with("https://github.com/");
+        let Some(base) = (if from_site { Some(index.url.as_str()) } else { site.as_deref() }) else { continue };
+        for link in index_links(base, &index.text) {
+            if !seen.insert(link.url.clone()) || indexes.iter().any(|i| i.url == link.url) {
+                continue;
+            }
+            if same_site(base, &link.url) {
+                links.push(link);
+            } else {
+                elsewhere += 1;
+            }
+        }
+    }
+    if elsewhere > 0 {
+        not_read.push(format!("{elsewhere} links in llms.txt that leave the project's site"));
+    }
+    let detail = problems.iter().chain(&done).cloned().collect::<Vec<_>>().join("; ");
+    let github = match (problems.is_empty(), failures) {
+        (true, _) => status::ok_with("github-contents", detail),
+        (false, 2) => status::unavailable("github-contents", detail),
+        (false, _) => status::degraded("github-contents", detail),
+    };
+    project.statuses = [Some(meta_status), Some(github), site_status].into_iter().flatten().collect();
+    project.indexes = indexes;
+    project.links = links;
+    project.not_read = not_read;
+    Ok(project)
 }
 
-fn partial_empty() -> EngineOutput {
-    EngineOutput {
-        results: Vec::new(),
-        total: 0,
-        has_more: false,
-        partial: true,
-        next_cursor: None,
-        ..EngineOutput::default()
+/// The `llms.txt` files of a site: beside its address, under `/docs`, or else
+/// at the root of its host.
+async fn read_indexes(
+    inner: &Inner,
+    site: Option<&str>,
+    budget: &RequestBudget,
+    by: Instant,
+) -> (Vec<DocPage>, Option<BackendStatus>, NotRead) {
+    let Some(site) = site else { return (Vec::new(), None, Vec::new()) };
+    let base = site.trim_end_matches('/');
+    let base = base.strip_suffix("/index.html").unwrap_or(base);
+    let root = base.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    let read = |url: String| async move {
+        page_by(by, inner.pages.get(&url, MAX_PAGE_BYTES, budget)).await.map_err(|why| (url, why))
+    };
+    let mut read_so_far =
+        in_parallel([format!("{base}/llms.txt"), format!("{base}/docs/llms.txt")].map(read).into_iter()).await;
+    if root != base && read_so_far.iter().all(Result::is_err) {
+        read_so_far.push(read(format!("{root}/llms.txt")).await);
+    }
+    let mut found: Vec<DocPage> = Vec::new();
+    let (mut failed, mut not_read) = (None, Vec::new());
+    for one in read_so_far {
+        match one {
+            Ok(page) if found.iter().any(|f| f.url == page.url) => {}
+            Ok(page) => found.push(DocPage {
+                page: page.url.clone(),
+                url: page.url,
+                source: "llms.txt",
+                text: page.text,
+            }),
+            // A site without the file often answers with a web page instead.
+            Err((_, PageError::NotFound | PageError::Html)) => {}
+            Err((url, why)) => {
+                if matches!(why, PageError::Failed(_)) {
+                    failed = Some(format!("{url}: {why}"));
+                }
+                not_read.push(format!("{url}: {why}"));
+            }
+        }
+    }
+    let status = if let Some(page) = found.first() {
+        status::ok_with("docs-site", format!("read {}", page.url))
+    } else if let Some(why) = failed {
+        status::unavailable("docs-site", why)
+    } else if not_read.is_empty() {
+        not_read.push(format!("the site {site}: it has no llms.txt, and web pages are not read"));
+        status::ok_with("docs-site", format!("no llms.txt at {site}"))
+    } else {
+        status::ok_with("docs-site", "its llms.txt was not read, see not_read")
+    };
+    (found, Some(status), not_read)
+}
+
+/// The links of an `llms.txt`: `- [title](address): description`.
+fn index_links(base: &str, text: &str) -> Vec<Link> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some((before, after)) = rest.split_once("](") {
+            let Some((address, tail)) = after.split_once(')') else { break };
+            let title = before.rsplit_once('[').map_or(before, |(_, t)| t);
+            let is_page = !address.starts_with('#') && !address.contains(char::is_whitespace);
+            if is_page && let Some(url) = follow_link(base, address).filter(|u| u.starts_with("https://")) {
+                let about = tail.split('[').next().unwrap_or("").trim_start_matches([':', ' ', '-']).trim_end();
+                found.push(Link { title: title.to_string(), url, about: about.to_string() });
+            }
+            rest = tail;
+        }
+    }
+    found
+}
+
+// --------------------------------------------------------- choosing pages
+
+const DOCS_FOLDERS: &[&str] = &[
+    "docs", "doc", "documentation", "content", "guide", "guides", "website", "site", "book", "manual",
+    "reference", "learn", "tutorial", "tutorials", "handbook", "wiki",
+];
+const SKIPPED_FOLDERS: &[&str] = &[
+    "node_modules", "vendor", "third_party", "third-party", "test", "tests", "__tests__", "testdata",
+    "fixtures", "__fixtures__", "snapshots", "versioned_docs", "dist", "build", "target", "changelogs",
+    "i18n", "locales", "locale", "translations", "_includes", "templates",
+];
+const SKIPPED_NAMES: &[&str] = &[
+    "changelog", "changes", "history", "releases", "license", "licence", "code_of_conduct",
+    "code-of-conduct", "contributing", "contributors", "security", "authors", "governance", "agents",
+    "claude", "pull_request_template", "issue_template",
+];
+/// Folders and name endings of translations, by the codes projects use.
+const LANGUAGES: &[&str] = &[
+    "ar", "az", "bn", "cn", "cs", "de", "es", "fa", "fr", "he", "hi", "hu", "id", "it", "ja", "jp", "ko",
+    "kr", "nl", "pl", "pt", "pt-br", "ro", "ru", "sv", "th", "tr", "tw", "uk", "ur", "uz", "vi", "yo",
+    "zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw", "zh_cn", "zh_tw", "pt_br",
+];
+
+fn skipped_folder(path: &str) -> bool {
+    let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders).to_ascii_lowercase();
+    folders.split('/').any(|f| {
+        SKIPPED_FOLDERS.contains(&f) || LANGUAGES.contains(&f) || (f.starts_with('.') && f.len() > 1)
+    })
+}
+
+/// How likely a repository file is documentation; 0 = it is not.
+fn docs_weight(path: &str) -> f64 {
+    let lower = path.to_ascii_lowercase();
+    let (folders, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    let Some((stem, ext)) = file.rsplit_once('.') else { return 0.0 };
+    let in_docs = folders.split('/').any(|f| DOCS_FOLDERS.contains(&f));
+    let text = match ext {
+        "md" | "mdx" | "markdown" | "rst" | "adoc" | "asciidoc" => true,
+        "txt" => in_docs && !stem.starts_with("llms") && !stem.contains("requirements"),
+        _ => false,
+    };
+    let translated = stem.rsplit_once(['.', '_', '-']).is_some_and(|(_, end)| LANGUAGES.contains(&end))
+        || LANGUAGES.iter().any(|l| stem.ends_with(&format!(".{l}")) || stem.ends_with(&format!("_{l}")));
+    if !text || skipped_folder(path) || SKIPPED_NAMES.contains(&stem) || translated {
+        return 0.0;
+    }
+    let aside = ["blog", "posts", "news", "rfcs", "rfc", "proposals", "release-notes", "errors", "examples"];
+    match (in_docs, folders.split('/').any(|f| aside.contains(&f))) {
+        (_, true) => 0.4,
+        (true, false) => 1.0,
+        (false, false) => 0.6,
+    }
+}
+
+/// Name and folder of a page say most; its whole path says a little.
+fn name_parts(path: &str) -> String {
+    let path = path.rsplit_once('.').filter(|(_, ext)| ext.len() <= 8).map_or(path, |(stem, _)| stem);
+    let mut last: Vec<&str> = path.trim_end_matches('/').rsplit('/').collect();
+    if ["index", "readme", "_index", "page"].contains(&last[0].to_ascii_lowercase().as_str()) {
+        last.remove(0);
+    }
+    last.into_iter().take(2).collect::<Vec<_>>().join(" ")
+}
+
+fn choose_files(files: &[String], query: &DocQuery) -> Vec<String> {
+    let names: Vec<(String, String)> = files.iter().map(|p| (name_parts(p), p.clone())).collect();
+    let mut order: Vec<(f64, &String)> =
+        query.score_names(&names).iter().zip(files).map(|(s, p)| (s * docs_weight(p), p)).collect();
+    // Without a match in the name, the general pages come first.
+    let depth = |p: &String| (docs_weight(p) < 1.0, p.matches('/').count(), p.len());
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| depth(a.1).cmp(&depth(b.1))));
+    order.into_iter().take(MAX_FILES).map(|(_, p)| p.clone()).collect()
+}
+
+fn choose_links(links: &[Link], query: &DocQuery) -> Vec<Link> {
+    let path = |l: &Link| l.url.splitn(4, '/').nth(3).unwrap_or("").to_string();
+    let names: Vec<(String, String)> =
+        links.iter().map(|l| (format!("{} {}", l.title, name_parts(&path(l))), l.about.clone())).collect();
+    let mut order: Vec<(f64, usize)> = query
+        .score_names(&names)
+        .into_iter()
+        .enumerate()
+        // Everything in one file: megabytes, and the pages are listed anyway.
+        .map(|(i, s)| (if links[i].url.contains("llms-full") { 0.0 } else { s }, i))
+        .filter(|(s, _)| *s > 0.0)
+        .collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    order.into_iter().take(MAX_SITE_PAGES).map(|(_, i)| links[i].clone()).collect()
+}
+
+// ----------------------------------------------------------- reading pages
+
+type ReadPage = Result<DocPage, (String, PageError)>;
+
+async fn remembered(
+    inner: &Inner,
+    url: &str,
+    read: impl Future<Output = Result<DocPage, PageError>>,
+) -> ReadPage {
+    let kept = inner.docs_read.lock().ok().and_then(|recent| recall(&recent.pages, url));
+    if let Some(page) = kept {
+        return Ok(page);
+    }
+    let page = read.await.map_err(|why| (url.to_string(), why))?;
+    if let Ok(mut recent) = inner.docs_read.lock() {
+        keep(&mut recent.pages, KEEP_PAGES, url.to_string(), page.clone());
+    }
+    Ok(page)
+}
+
+async fn read_file(
+    inner: &Inner,
+    project: &Project,
+    path: &str,
+    budget: &RequestBudget,
+    by: Instant,
+) -> ReadPage {
+    let url = format!("{}/blob/HEAD/{}", project.html_url, path.replace(' ', "%20"));
+    remembered(inner, &url, async {
+        let read = inner.pages.github_file(&inner.github_raw_base, &project.repo, path, MAX_PAGE_BYTES, budget);
+        let text = page_by(by, read).await?.text;
+        Ok(DocPage { page: path.to_string(), url: url.clone(), source: "docs folder", text })
+    })
+    .await
+}
+
+async fn read_link(inner: &Inner, link: &Link, budget: &RequestBudget, by: Instant) -> ReadPage {
+    remembered(inner, &link.url, async {
+        let last = link.url.rsplit('/').next().unwrap_or("");
+        let is_text = [".md", ".mdx", ".txt", ".markdown", ".rst"].iter().any(|e| last.ends_with(e));
+        // Many sites give the text of a page under its address plus `.md`.
+        let mut read = Err(PageError::NotFound);
+        if !is_text {
+            let text_form = format!("{}.md", link.url.trim_end_matches('/').trim_end_matches(".html"));
+            read = page_by(by, inner.pages.get(&text_form, MAX_PAGE_BYTES, budget)).await;
+        }
+        if matches!(read, Err(PageError::NotFound | PageError::Html)) {
+            read = page_by(by, inner.pages.get(&link.url, MAX_PAGE_BYTES, budget)).await;
+        }
+        let page = read?;
+        Ok(DocPage { page: page.url.clone(), url: page.url, source: "docs site", text: page.text })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_files_are_told_from_the_rest() {
+        for path in ["docs/a.md", "axum/src/docs/routing/with_state.md", "src/content/learn/x.md", "doc/usage.rst", "docs/faq.txt"] {
+            assert_eq!(docs_weight(path), 1.0, "{path}");
+        }
+        assert_eq!(docs_weight("packages/zorb/README.md"), 0.6);
+        assert_eq!(docs_weight("docs/blog/one.md"), 0.4);
+        for path in [
+            "src/main.rs", "CHANGELOG.md", "docs/changelog.md", "docs/zh/a.md", "docs/a.zh-cn.md", "README_ja.md",
+            "node_modules/x/README.md", "tests/docs/a.md", ".github/x.md", "requirements.txt",
+            "docs/requirements.txt", "docs/llms.txt", "docs/versioned_docs/a.md",
+        ] {
+            assert_eq!(docs_weight(path), 0.0, "{path}");
+        }
+    }
+
+    #[test]
+    fn links_of_an_index_are_read() {
+        let text = "# Zorb\n> [Home](https://zorb.example/)\n- [Setup](/setup.md): how to start\n- [Pool](pool) and [Top](#top)\n- [Mail](mailto:a@zorb.example)\n- [Bad](x y)\n";
+        let links = index_links("https://zorb.example/docs/llms.txt", text);
+        let found: Vec<_> = links.iter().map(|l| (l.title.as_str(), l.url.as_str(), l.about.as_str())).collect();
+        assert_eq!(found, [
+            ("Home", "https://zorb.example/", ""),
+            ("Setup", "https://zorb.example/setup.md", "how to start"),
+            ("Pool", "https://zorb.example/docs/pool", "and"),
+        ]);
+    }
+
+    #[test]
+    fn names_choose_the_files() {
+        let mut files: Vec<String> = (0..50).map(|i| format!("docs/topic{i}.md")).collect();
+        files.push("docs/concepts/validators/index.md".into());
+        files.push("docs/blog/validators.md".into());
+        let query = DocQuery::new("field validation", &Value::Null).unwrap();
+        let chosen = choose_files(&files, &query);
+        assert_eq!(chosen.len(), MAX_FILES);
+        assert_eq!(chosen[0], "docs/concepts/validators/index.md");
     }
 }

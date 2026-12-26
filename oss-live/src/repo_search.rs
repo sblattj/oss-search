@@ -417,6 +417,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         end_cursor: Some(end_cursor),
         fewer_words,
         statuses: Some(statuses),
+        ..EngineOutput::default()
     })
 }
 

@@ -592,55 +592,23 @@ impl SearchEngine for HotsetEngine {
                     "call oss_search_repos to list hot-set repos, or run oss-mcp --live for hosted docs",
                 )
             })?;
-        let (pattern, is_regex) = strip_probe_delimiters(&params.pattern);
-        let needle = pattern.to_lowercase();
-        let re = if is_regex {
-            Some(regex::Regex::new(pattern).map_err(|e| ToolError::InvalidValue {
-                field: "pattern".into(),
-                message: format!("invalid regex `{pattern}`: {e}"),
-                input: input.clone(),
-                correction:
-                    "use RE2-style syntax with a literal run of 3+ characters; see oss_guide"
-                        .into(),
-            })?)
-        } else {
-            None
-        };
-        let mut rows: Vec<Value> = Vec::new();
+        let query = oss_core::DocQuery::new(&params.pattern, &input)?;
+        let offset = oss_core::cursor_offset(&params.cursor, &input)?;
+        let mut pages = Vec::new();
         for doc in docs {
-            if !matches!(
+            if matches!(
                 doc.path.rsplit('.').next().unwrap_or(""),
-                "md" | "mdx" | "markdown" | "txt"
+                "md" | "mdx" | "markdown" | "rst" | "adoc" | "txt"
             ) {
-                continue;
-            }
-            let content = self.read_doc(doc)?;
-            let url = format!("https://github.com/{repo}/blob/main/{}", doc.path);
-            let hits: Vec<Value> = content
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| match &re {
-                    Some(re) => re.is_match(line),
-                    None => line.to_lowercase().contains(&needle),
-                })
-                .map(|(i, line)| {
-                    json!({
-                        "line": i + 1,
-                        "text": line,
-                        "breadcrumb": format!("Source: {url}"),
-                    })
-                })
-                .collect();
-            if !hits.is_empty() {
-                rows.push(json!({
-                    "repo": repo,
-                    "page": doc.path,
-                    "source_url": url,
-                    "hits": hits,
-                }));
+                pages.push(oss_core::DocPage {
+                    page: doc.path.clone(),
+                    url: format!("https://github.com/{repo}/blob/HEAD/{}", doc.path),
+                    source: "docs folder",
+                    text: self.read_doc(doc)?.to_string(),
+                });
             }
         }
-        Ok(EngineOutput::complete(rows))
+        Ok(query.search(repo, &pages).page(offset, params.limit))
     }
 
     fn guide(&self, _params: &GuideParams) -> Result<EngineOutput, ToolError> {
@@ -655,7 +623,7 @@ impl SearchEngine for HotsetEngine {
                 "oss_repo_profile: one-repo brief computed from the snapshot (files, languages, top-level layout)",
                 "oss_repo_tree: file map of the indexed snapshot",
                 "oss_fetch_file: byte-exact read from the snapshot, prefer line_range",
-                "oss_fetch_docs: markdown search inside the snapshot with Source: breadcrumbs",
+                "oss_fetch_docs: search the text pages of the snapshot by words, a \"quoted phrase\" or /regex/; each row has its source link",
             ],
             "probe_writing": {
                 "good": ["spawn_worker", "special_closes", "x-ratelimit-remaining", "/early[Cc]loses/"],
@@ -1194,7 +1162,7 @@ mod tests {
         let out = call_tool(
             &engine,
             "oss_fetch_docs",
-            Some(json!({"repo": "fixture/hotset-demo", "pattern": "usage"})),
+            Some(json!({"repo": "fixture/hotset-demo", "pattern": "\"usage\""})),
         )
         .unwrap();
         let row = &out["results"][0];

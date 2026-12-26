@@ -707,32 +707,19 @@ impl SearchEngine for StubEngine {
                 input: input.clone(),
                 correction: "call oss_search_repos to find the exact owner/name first".into(),
             })?;
-        let matcher = crate::LineMatcher::new(&params.pattern, &input)?;
-        let mut rows: Vec<Value> = Vec::new();
-        for doc in &r.docs {
-            let hits: Vec<Value> = doc
-                .lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| matcher.is_match(l))
-                .map(|(i, l)| {
-                    json!({
-                        "line": i + 1,
-                        "text": l,
-                        "breadcrumb": format!("Source: {}", doc.url),
-                    })
-                })
-                .collect();
-            if !hits.is_empty() {
-                rows.push(json!({
-                    "repo": r.repo,
-                    "page": doc.path,
-                    "source_url": doc.url,
-                    "hits": hits,
-                }));
-            }
-        }
-        Ok(EngineOutput::complete(rows))
+        let query = crate::DocQuery::new(&params.pattern, &input)?;
+        let offset = crate::cursor_offset(&params.cursor, &input)?;
+        let pages: Vec<crate::DocPage> = r
+            .docs
+            .iter()
+            .map(|doc| crate::DocPage {
+                page: doc.path.to_string(),
+                url: doc.url.to_string(),
+                source: "docs folder",
+                text: doc.lines.join("\n"),
+            })
+            .collect();
+        Ok(query.search(r.repo, &pages).page(offset, params.limit))
     }
 
     fn guide(&self, _params: &GuideParams) -> Result<EngineOutput, ToolError> {
@@ -743,7 +730,7 @@ impl SearchEngine for StubEngine {
                 "oss_repo_profile: one-repo brief before adopting",
                 "oss_repo_tree: file map before guessing any path",
                 "oss_fetch_file: byte-exact file read, prefer line_range",
-                "oss_fetch_docs: doc search with Source: breadcrumbs",
+                "oss_fetch_docs: search a project's docs by words, a \"quoted phrase\" or /regex/; each row has its source link",
             ],
             "probe_writing": {
                 "good": ["spawn_worker", "special_closes", "x-ratelimit-remaining", "/early[Cc]loses/"],

@@ -1105,7 +1105,7 @@ async fn fetch_docs_searches_readme_with_breadcrumbs() {
     let out = call(
         &engine,
         "oss_fetch_docs",
-        json!({"repo": "acme/lib", "pattern": "spawn_worker"}),
+        json!({"repo": "acme/lib", "pattern": "\"spawn_worker\""}),
     )
     .await
     .unwrap();
@@ -1149,7 +1149,7 @@ async fn fetch_docs_slash_patterns_are_real_regexes() {
     let engine = docs_engine(&server, readme).await;
     // (pattern, expected 1-based hit lines); case-insensitive like literals
     let cases: &[(&str, &[u64])] = &[
-        ("choose", &[3, 5, 8]),
+        ("\"choose\"", &[3, 5, 8]),
         ("/choose/", &[3, 5, 8]),
         ("/choose|confirm/", &[3, 4, 5, 8]),
         ("/[Cc]hoose/", &[3, 5, 8]),
@@ -1167,14 +1167,12 @@ async fn fetch_docs_slash_patterns_are_real_regexes() {
             .map(|h| h["line"].as_u64().unwrap())
             .collect();
         assert_eq!(&got, lines, "pattern {pattern}");
-        let detail = backend_status(&out, "github-contents")["detail"].as_str().unwrap().to_string();
-        assert_eq!(detail, format!("readme fetched, {} matching line(s)", lines.len()), "pattern {pattern}");
     }
-    // zero hits prints a count, not a bool
+    // no hits: the status still says what was read
     let out = call(&engine, "oss_fetch_docs", json!({"repo": "acme/cli", "pattern": "/zzz+/"}))
         .await
         .unwrap();
-    assert_eq!(backend_status(&out, "github-contents")["detail"], json!("readme fetched, 0 matching line(s)"));
+    assert_eq!(backend_status(&out, "github-contents")["detail"], json!("read the README; 0 docs files in the repository"));
 }
 
 #[tokio::test]

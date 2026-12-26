@@ -58,6 +58,11 @@ pub struct LiveEngineConfig {
     pub sourcegraph_base: String,
     pub npms_base: String,
     pub ecosystems_repos_base: String,
+    /// GitHub's raw file server, for the pages of a docs folder.
+    pub github_raw_base: String,
+    /// Docs sites answered by another server (tests only): host name to base
+    /// address. Every other host keeps every safety check.
+    pub docs_site_stand_ins: HashMap<String, String>,
     pub ecosystems_packages_base: String,
     pub deps_dev_base: String,
     pub github_token: Option<String>,
@@ -86,6 +91,8 @@ impl Default for LiveEngineConfig {
             sourcegraph_base: SOURCEGRAPH_BASE.to_string(),
             npms_base: NPMS_BASE.to_string(),
             ecosystems_repos_base: REPOS_BASE.to_string(),
+            github_raw_base: "https://raw.githubusercontent.com".to_string(),
+            docs_site_stand_ins: HashMap::new(),
             ecosystems_packages_base: PACKAGES_BASE.to_string(),
             deps_dev_base: DEPS_DEV_BASE.to_string(),
             github_token: std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()),
@@ -109,6 +116,8 @@ impl LiveEngineConfig {
             sourcegraph_base: base.clone(),
             npms_base: base.clone(),
             ecosystems_repos_base: base.clone(),
+            github_raw_base: base.clone(),
+            docs_site_stand_ins: HashMap::new(),
             ecosystems_packages_base: base.clone(),
             deps_dev_base: base,
             github_token: Some("test-token".to_string()),
@@ -133,6 +142,9 @@ pub(crate) struct Inner {
     pub github_token: oss_facade::GithubToken,
     pub last_status: Mutex<HashMap<String, Vec<BackendStatus>>>,
     pub code_answers: Mutex<code_search::Recent>,
+    pub pages: oss_facade::PageFetcher,
+    pub github_raw_base: String,
+    pub docs_read: Mutex<docs::Recent>,
     /// The engine's private runtime. Dropping a runtime blocks (joins its
     /// worker threads), which panics inside an async context — `Drop for
     /// Inner` moves the teardown to a dedicated thread instead.
@@ -237,6 +249,9 @@ impl LiveEngine {
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),
                 code_answers: Mutex::default(),
+                pages: oss_facade::PageFetcher::with_stand_ins(config.docs_site_stand_ins),
+                github_raw_base: config.github_raw_base,
+                docs_read: Mutex::default(),
                 runtime: None,
             }
         });
@@ -281,7 +296,7 @@ fn untouched_status(tool: &str) -> Vec<BackendStatus> {
         "oss_search_code" => &["github", "grep.app", "sourcegraph"],
         "oss_repo_profile" => &["ecosyste.ms", "deps.dev"],
         "oss_repo_tree" | "oss_fetch_file" => &["github-contents"],
-        "oss_fetch_docs" => &["ecosyste.ms", "github-contents"],
+        "oss_fetch_docs" => &["ecosyste.ms", "github-contents", "docs-site"],
         _ => &[],
     };
     backends

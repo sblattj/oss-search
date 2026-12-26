@@ -139,7 +139,7 @@ fn move_back(cursor: &str, rows: usize) -> String {
 
 /// Enough of a row to look it up another way.
 fn row_name(row: &Value) -> String {
-    let parts: Vec<String> = ["repo", "path"]
+    let parts: Vec<String> = ["repo", "path", "page"]
         .iter()
         .filter_map(|key| row[*key].as_str())
         .map(|text| text.chars().take(300).collect())
@@ -164,12 +164,13 @@ fn finish(
         end_cursor,
         fewer_words,
         statuses,
+        mut warnings,
+        not_read,
     } = out;
     if let Some(fmt) = fmt {
         apply_response_format(&mut results, tool, mode, fmt);
     }
     let report = sanitize_rows(&mut results);
-    let mut warnings = Vec::new();
     if report.bidi_escaped > 0 {
         warnings.push(format!(
             "output sanitized: {} bidi override character(s) replaced with visible <U+XXXX> markers",
@@ -201,6 +202,7 @@ fn finish(
         partial,
         incomplete,
         fewer_words,
+        not_read,
         backend_status,
         warnings,
         truncated: false,
@@ -234,6 +236,7 @@ mod tests {
                 partial: false,
                 incomplete: None,
                 fewer_words: None,
+                not_read: vec![],
                 backend_status: vec![BackendStatus::ok("stub")],
                 warnings: vec![],
                 truncated: false,

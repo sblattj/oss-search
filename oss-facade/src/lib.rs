@@ -7,6 +7,7 @@ mod github_content;
 mod grep_app;
 mod http;
 mod npms;
+mod page_fetch;
 mod rate;
 mod sourcegraph;
 mod token;
@@ -34,6 +35,9 @@ pub use github_content::{
 pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_BASE};
 pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
 pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
+pub use page_fetch::{
+    follow_link, same_site, web_address, Page, PageError, PageFetcher, RequestBudget, PAGE_TIMEOUT,
+};
 pub use rate::RateLimiter;
 pub use sourcegraph::{SourcegraphClient, SOURCEGRAPH_BASE, SOURCEGRAPH_DEADLINE};
 pub use token::{

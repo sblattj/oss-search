@@ -26,6 +26,9 @@ pub struct EngineOutput {
     /// Backend statuses of this very call. `None` falls back to
     /// [`SearchEngine::backend_status`], the last recorded ones for the tool.
     pub statuses: Option<Vec<BackendStatus>>,
+    pub warnings: Vec<String>,
+    /// What was left unread, and why.
+    pub not_read: Vec<String>,
 }
 
 impl EngineOutput {

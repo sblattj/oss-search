@@ -1,4 +1,5 @@
 mod dispatch;
+mod doc_search;
 mod engine;
 mod envelope;
 mod error;
@@ -9,6 +10,7 @@ mod shaping;
 mod stub;
 
 pub use dispatch::{call_tool, BYTE_CAP};
+pub use doc_search::{DocMatches, DocPage, DocQuery};
 pub use engine::{cursor_offset, malformed_cursor, EngineOutput, SearchEngine};
 pub use envelope::{BackendState, BackendStatus, Envelope, FewerWords};
 pub use error::ToolError;

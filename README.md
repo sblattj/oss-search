@@ -10,6 +10,7 @@ Not recreating the wheel is a superpower. `oss-search` answers two questions for
 ## Highlights
 
 - **7 MCP tools** (`oss_search_repos`, `oss_search_code`, `oss_repo_profile`, `oss_repo_tree`, `oss_fetch_file`, `oss_fetch_docs`, `oss_guide`) over stdio, plus a byte-identical CLI.
+- **Project docs by question**: `oss_fetch_docs` reads a project's README, its docs files and the pages its site lists in `llms.txt`, and returns the passages that fit the words of a question, each with its heading, link and original text. It says what it did not read. Site addresses come from strangers' projects, so only public https servers are contacted, with limits on size, time and number of requests.
 - **Local trigram index**: pure-Rust positional-trigram engine. Measured p50 ≈ 34ms over a 13,408-file / 100-repo hot-set; incremental reindex touches only changed blobs.
 - **Hybrid semantic layer**: tree-sitter function-level chunking (Rust/Python/JS/TS/Go/C), local embeddings (fastembed, BGE-small), RRF fusion with lexical-first routing — identifier queries never pay model latency.
 - **Repo discovery ranking**: dependents count, dependency-graph PageRank (CSR power iteration), OpenSSF-style maintenance/security signals, awesome-list membership, archived/stale gates — with per-signal contributions inspectable in every result.
@@ -68,6 +69,9 @@ oss-cli guide
 
 # Repo discovery — which wheel exists?
 oss-cli search-repos --query "express" --limit 5
+
+# How do I do that with this project? Short words or a whole question
+oss-cli --live fetch-docs --repo tokio-rs/axum --pattern "share application state with handlers"
 
 # Code search by distinctive idioms (federated; GITHUB_TOKEN unlocks the github backend)
 GITHUB_TOKEN=... oss-cli --live search-code --probe "retry_with_backoff" --limit 3
