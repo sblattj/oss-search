@@ -10,6 +10,7 @@
 use base64::Engine as _;
 use serde::Deserialize;
 
+use crate::page_fetch::encode_path;
 use crate::cooldown::{skipped_reason, Cooldown};
 use crate::error::{FacadeError, Result};
 use crate::http::{build_url, is_rate_limited, rate_limit_wait, Http, DEFAULT_TIMEOUT};
@@ -326,13 +327,6 @@ impl GithubContentClient {
     }
 }
 
-fn encode_path(path: &str) -> String {
-    path.split('/')
-        .map(crate::http::encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct GhTree {
     pub sha: String,
@@ -550,6 +544,16 @@ mod tests {
         let client = GithubContentClient::with_base(server.uri(), None);
         let err = client.file_contents("o", "r", "big.md", None).await.unwrap_err();
         assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn odd_file_names_reach_the_api_whole() {
+        let server = MockServer::start().await;
+        let client = GithubContentClient::with_base(server.uri(), None);
+        let _ = client.file_contents("o", "r", "docs/c# 100%?.md", None).await;
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked[0].url.path(), "/repos/o/r/contents/docs/c%23%20100%25%3F.md");
+        assert_eq!(asked[0].url.query().unwrap_or(""), "");
     }
 
     #[tokio::test]

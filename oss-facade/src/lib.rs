@@ -37,7 +37,7 @@ pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_
 pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
 pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
 pub use page_fetch::{
-    encode_path, follow_link, same_site, web_address, Page, PageError, PageFetcher, RequestBudget, PAGE_TIMEOUT,
+    encode_path, follow_link, is_public_page, same_site, web_address, Page, PageError, PageFetcher, RequestBudget, PAGE_TIMEOUT,
 };
 pub use rate::RateLimiter;
 pub use sourcegraph::{SourcegraphClient, SOURCEGRAPH_BASE, SOURCEGRAPH_DEADLINE};

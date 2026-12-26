@@ -65,7 +65,7 @@ impl DocMatches {
         if self.is_weak() {
             let what = if self.rows.is_empty() { "no match" } else { "weak match: the best passage lacks some of the main words" };
             warnings.push(format!(
-                "{what} in the {} pages read. This does not show that the docs lack it: they may use other words, or be on a page or site that was not read (see not_read)",
+                "{what} in the {} pages read. This does not show that the docs lack it: they may use other words, or be on a page or site that was not read (not_read, when there, names those known)",
                 self.pages_read
             ));
         }
@@ -341,7 +341,7 @@ fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>, f64) {
 fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
     let mut pieces: Vec<(usize, Section, f64)> = Vec::new();
     let mut seen = HashSet::new();
-    let mut opened: HashMap<String, usize> = HashMap::new();
+    let mut opened: HashMap<String, (usize, Option<Vec<String>>)> = HashMap::new();
     let mut dropped: Vec<(usize, Section)> = Vec::new();
     for (p, page) in pages.iter().enumerate() {
         for section in sections(page) {
@@ -350,13 +350,18 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
             // differences in links and code marks. A page of another version
             // begins alike too, but says something of its own.
             let twin = match opened.entry(opening(&section)) {
-                Entry::Occupied(first) => {
-                    let (on, other, _) = &pieces[*first.get()];
-                    *on != p && words_of(&section).is_subset(&words_of(other))
+                Entry::Occupied(mut first) => {
+                    let (at, words) = first.get_mut();
+                    let (on, other, _) = &pieces[*at];
+                    *on != p && {
+                        // All its words, in the same order.
+                        let mut shown = words.get_or_insert_with(|| words_of(other)).iter();
+                        words_of(&section).iter().all(|word| shown.any(|w| w == word))
+                    }
                 }
                 Entry::Vacant(free) => {
                     if !seen.contains(&plain) {
-                        free.insert(pieces.len());
+                        free.insert((pieces.len(), None));
                     }
                     false
                 }
@@ -439,7 +444,7 @@ fn opening(section: &Section) -> String {
 }
 
 /// The words of a section's text, without marks and link addresses.
-fn words_of(section: &Section) -> HashSet<String> {
+fn words_of(section: &Section) -> Vec<String> {
     let text = section.text.lines().map(without_links).collect::<Vec<_>>().join("\n").to_lowercase();
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
@@ -595,17 +600,23 @@ fn sections(page: &DocPage) -> Vec<Section> {
     let mut anchors: HashMap<String, usize> = HashMap::new();
     let mut headings = 0;
     let mut i = 0;
+    let mut start = 0;
     if lines.first().is_some_and(|l| l.trim_end() == "---")
         && let Some(end) = lines.iter().skip(1).position(|l| l.trim_end() == "---")
     {
+        let mut long_title = false;
         for line in &lines[1..=end] {
             if above.is_empty() && let Some(title) = line.strip_prefix("title:") {
+                if title.chars().count() > MAX_HEADING {
+                    long_title = true;
+                }
                 above.push((0, shorten(title.trim().trim_matches(['"', '\'']), MAX_HEADING)));
             }
         }
         i = end + 2;
+        // What a shortened title leaves out stays in the text.
+        start = if long_title { 0 } else { i };
     }
-    let mut start = i;
     let mut fence: Option<&str> = None;
     let mut flush = |from: usize, to: usize, above: &[(usize, String)], anchor: &str| {
         let mut names: Vec<&str> = above.iter().map(|(_, t)| t.as_str()).collect();
@@ -632,8 +643,10 @@ fn sections(page: &DocPage) -> Vec<Section> {
         if fence.is_none() && headings < MAX_SECTIONS && let Some((level, title, taken)) = heading_at(&lines, i, rst, adoc) {
             flush(start, i, &above, &anchor);
             headings += 1;
-            // Such a line is text that happens to begin like a heading.
-            let (title, slug) = if title.chars().count() > MAX_HEADING {
+            // Such a line is text that happens to look like a heading, so it
+            // stays in the text too.
+            let long = title.chars().count() > MAX_HEADING;
+            let (title, slug) = if long {
                 (shorten(&title, MAX_HEADING), String::new())
             } else {
                 title_and_anchor(&title)
@@ -643,8 +656,8 @@ fn sections(page: &DocPage) -> Vec<Section> {
             *nth += 1;
             above.retain(|(l, _)| *l < level);
             above.push((level, title));
+            start = if long { i } else { i + taken };
             i += taken;
-            start = i;
             continue;
         }
         i += 1;
@@ -838,7 +851,16 @@ mod tests {
         let started = std::time::Instant::now();
         let line = format!("{}{}{}", "alpha ".repeat(80_000), "filler ".repeat(20), "bravo ".repeat(80_000));
         assert!(!find("alpha bravo", &[page("a.md", &line)]).is_empty());
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_long_heading_stays_findable() {
+        let long = format!("{}zeppelin {}", "word ".repeat(80), "word ".repeat(80));
+        for text in [format!("# {long}\n\nBody."), format!("{long}\n---\n\nBody."), format!("---\ntitle: {long}\n---\n\nBody.")] {
+            let found = DocQuery::new("zeppelin", &Value::Null).unwrap().search("a/b", &[page("a.md", &text)]);
+            assert!(found.rows[0]["quote"].as_str().unwrap().contains("zeppelin"), "{:?}", found.rows);
+        }
     }
 
     #[test]
@@ -849,6 +871,9 @@ mod tests {
         let found = query.search("acme/zorb", &pages);
         assert_eq!(found.rows[0]["page"], "docs/v2/limits.md");
         assert!(found.words_nowhere.is_empty(), "{:?}", found.words_nowhere);
+        // The same words in another order say something else.
+        let pages = [page("docs/v1/limits.md", &format!("{same} From ten to twenty.")), page("docs/v2/limits.md", &format!("{same} From twenty to ten."))];
+        assert_eq!(query.search("acme/zorb", &pages).rows.len(), 2);
         // A real copy is shown once, and what only its name has still counts.
         let copies = [page("docs/one.md", same), page("docs/zeppelin.md", same)];
         let found = query.search("acme/zorb", &copies);

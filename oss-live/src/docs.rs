@@ -19,7 +19,7 @@ use oss_core::{
     shorten, EngineOutput, FetchDocsParams, OtherPage, OtherPages, ToolError, COVERED,
 };
 use oss_facade::{
-    encode_path, follow_link, same_site, web_address, FacadeError, PageError, RequestBudget, TEXTS_PER_REQUEST,
+    encode_path, follow_link, is_public_page, same_site, web_address, FacadeError, PageError, RequestBudget, TEXTS_PER_REQUEST,
 };
 use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
@@ -258,6 +258,7 @@ async fn look_up(
         site: site_budget,
     };
     let mut not_read = Vec::new();
+    let mut unopened = HashSet::new();
     let mut statuses = project.statuses.clone();
     let mut pages: Vec<DocPage> = project.readme.iter().chain(&project.indexes).cloned().collect();
     let mut links_asked = 0;
@@ -302,6 +303,10 @@ async fn look_up(
                         if matches!(why, PageError::Failed(_)) {
                             failed.push(why.to_string());
                         }
+                        // Another tool may still open these.
+                        if matches!(why, PageError::Failed(_) | PageError::Html) {
+                            unopened.insert(url.clone());
+                        }
                         not_read.push(format!("{url}: {why}"));
                     }
                 }
@@ -322,12 +327,12 @@ async fn look_up(
             *entry = status::degraded(backend, detail);
         }
     }
-    let unread_links = links[links_asked..].iter().map(|(_, l)| (l.title.clone(), l.url.clone()));
-    let read_pages = pages.iter().filter(|p| p.source != "llms.txt").map(|p| (String::new(), p.page.clone()));
-    let rest = unread_links
-        .chain(unread_files.iter().map(|p| (String::new(), p.to_string())))
-        .chain(read_pages)
-        .map(|(title, page)| OtherPage { title: Some(title), page })
+    let tried = links[..links_asked].iter().filter(|(_, l)| unopened.contains(&l.url));
+    let other_links: Vec<&Link> = tried.chain(&links[links_asked..]).map(|(_, l)| *l).collect();
+    let read_pages = pages.iter().filter(|p| p.source != "llms.txt").map(|p| p.page.clone());
+    let rest = by_name(&other_links, &unread_files, query)
+        .into_iter()
+        .chain(read_pages.map(|page| OtherPage { title: None, page }))
         .collect();
     let mut left_out = project.not_read.clone();
     let left = unread_files.len();
@@ -552,15 +557,16 @@ async fn open_project(
         // Links of an index in the repository belong to the project's site.
         let from_site = !index.url.starts_with("https://github.com/");
         let Some(base) = (if from_site { Some(index.url.as_str()) } else { site.as_deref() }) else { continue };
-        let listed = index_links(base, &index.text);
-        if listed.len() == MAX_LINKS {
+        let mut listed = index_links(base, &index.text);
+        if listed.len() > MAX_LINKS {
+            listed.truncate(MAX_LINKS);
             not_read.push(format!("links of {} after the first {MAX_LINKS}", index.url));
         }
         for link in listed {
             if !seen.insert(link.url.clone()) || indexes.iter().any(|i| i.url == link.url) {
                 continue;
             }
-            if same_site(base, &link.url) {
+            if same_site(base, &link.url) && is_public_page(&link.url) {
                 links.push(link);
             } else {
                 elsewhere += 1;
@@ -652,7 +658,7 @@ fn index_links(base: &str, text: &str) -> Vec<Link> {
     let mut found = Vec::new();
     for line in text.lines() {
         let mut rest = line;
-        while found.len() < MAX_LINKS && let Some((before, after)) = rest.split_once("](") {
+        while found.len() <= MAX_LINKS && let Some((before, after)) = rest.split_once("](") {
             let Some((address, tail)) = after.split_once(')') else { break };
             let title = before.rsplit_once('[').map_or(before, |(_, t)| t);
             // Data files and site searches are no pages to read.
@@ -711,7 +717,7 @@ const TRANSLATIONS: &[&str] = &["i18n", "locales", "locale", "translations"];
 const ASIDES: &[&str] = &[
     "blog", "posts", "news", "newsfragments", "rfcs", "rfc", "proposals", "releases", "release-notes",
     "releasenotes", "whatsnew", "whats-new", "historical-notes", "customers", "customer-stories",
-    "case-studies", "pricing", "events", "webinars", "legal", "careers", "press",
+    "contributing", "contribute", "governance", "case-studies", "pricing", "events", "webinars", "legal", "careers", "press",
 ];
 
 fn is_aside(path: &str) -> bool {
@@ -790,6 +796,29 @@ fn link_path(link: &Link) -> &str {
     link.url.splitn(4, '/').nth(3).unwrap_or("")
 }
 
+/// Links and files together, the one named most like the search first.
+fn by_name(links: &[&Link], files: &[&String], query: &DocQuery) -> Vec<OtherPage> {
+    let of_links = links.iter().map(|l| link_names(l));
+    let names: Vec<(String, String)> =
+        of_links.chain(files.iter().map(|p| (name_parts(p), p.to_string()))).collect();
+    let weights = links
+        .iter()
+        .map(|l| if is_aside(link_path(l)) { 0.4 } else { 1.0 })
+        .chain(files.iter().map(|p| docs_weight(p)));
+    let pages = links
+        .iter()
+        .map(|l| OtherPage { title: Some(l.title.clone()), page: l.url.clone() })
+        .chain(files.iter().map(|p| OtherPage { title: None, page: p.to_string() }));
+    let mut order: Vec<(f64, OtherPage)> =
+        query.score_names(&names).into_iter().zip(weights).map(|(s, w)| s * w).zip(pages).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    order.into_iter().map(|(_, page)| page).collect()
+}
+
+fn link_names(link: &Link) -> (String, String) {
+    (format!("{} {}", link.title, name_parts(link_path(link))), link.about.clone())
+}
+
 /// The pages of an index, best name first, without those that are read from
 /// the repository already.
 fn rank_links<'a>(links: &'a [Link], files: &[&String], query: &DocQuery) -> Vec<(f64, &'a Link)> {
@@ -801,10 +830,7 @@ fn rank_links<'a>(links: &'a [Link], files: &[&String], query: &DocQuery) -> Vec
         parts.flat_map(str::chars).filter(|c| c.is_alphanumeric()).collect()
     };
     let from_repo: HashSet<String> = files.iter().map(|p| plain(p)).collect();
-    let names: Vec<(String, String)> = links
-        .iter()
-        .map(|l| (format!("{} {}", l.title, name_parts(link_path(l))), l.about.clone()))
-        .collect();
+    let names: Vec<(String, String)> = links.iter().map(link_names).collect();
     let mut order: Vec<(f64, &Link)> = query
         .score_names(&names)
         .into_iter()
@@ -936,17 +962,22 @@ async fn read_link(inner: &Inner, link: &Link, budget: &RequestBudget, by: Insta
         let is_text = [".md", ".mdx", ".txt", ".markdown", ".rst"].iter().any(|e| last.ends_with(e));
         // Many sites give the text of a page under its address plus `.md`.
         let mut read = Err(PageError::NotFound);
+        // `docs.zorb.example/x` may have moved to `zorb.example/docs/x`.
+        let on_its_site = |url: &str| same_site(&link.url, url) || same_site(url, &link.url);
         // The site's front page has no name to add it to: `zorb.example.md`
         // would be somebody else's host.
         if !is_text && !link_path(link).trim_matches('/').is_empty() {
             let text_form = format!("{}.md", link.url.trim_end_matches('/').trim_end_matches(".html"));
             read = page_by(by, inner.pages.get(&text_form, MAX_PAGE_BYTES, budget)).await;
+            if read.as_ref().is_ok_and(|page| !on_its_site(&page.url)) {
+                read = Err(PageError::NotFound);
+            }
         }
         if matches!(read, Err(PageError::NotFound | PageError::Html)) {
             read = page_by(by, inner.pages.get(&link.url, MAX_PAGE_BYTES, budget)).await;
         }
         let page = read?;
-        if !same_site(&link.url, &page.url) {
+        if !on_its_site(&page.url) {
             return Err(PageError::Refused(format!("it leads to another site, {}", page.url)));
         }
         let aside = is_aside(link_path(link));
@@ -994,7 +1025,7 @@ mod tests {
     fn an_index_made_to_blow_up_stays_small() {
         let text = "](a)".repeat(250_000);
         let links = index_links("https://zorb.example/llms.txt", &text);
-        assert_eq!(links.len(), MAX_LINKS);
+        assert_eq!(links.len(), MAX_LINKS + 1);
         assert!(links.iter().map(|l| l.title.len() + l.url.len() + l.about.len()).sum::<usize>() < 4_000_000);
     }
 

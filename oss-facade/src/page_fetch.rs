@@ -264,6 +264,12 @@ impl PageFetcher {
     }
 }
 
+/// Whether an address looks like a page on the public web. The name is not
+/// looked up here, only by a request.
+pub fn is_public_page(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| check_url(&url).is_ok())
+}
+
 /// The checks that need no lookup.
 fn check_url(url: &Url) -> Result<(), PageError> {
     let refuse = |why: &str| Err(PageError::Refused(why.to_string()));
@@ -547,12 +553,15 @@ mod tests {
 
     /// The file server gives files itself, so no redirect of it is needed.
     #[tokio::test]
-    async fn the_file_server_may_not_send_us_home() {
+    async fn the_file_server_may_not_send_us_elsewhere() {
         let server = MockServer::start().await;
-        let home = ResponseTemplate::new(302).insert_header("location", "https://127.0.0.1/secret");
-        Mock::given(any()).respond_with(home).expect(1).mount(&server).await;
+        // An address that a docs page may well lead to.
+        let (site, fetcher) = site().await;
+        Mock::given(any()).respond_with(ResponseTemplate::new(200)).expect(0).mount(&site).await;
+        let away = ResponseTemplate::new(302).insert_header("location", "https://docs.zorb.example/a.md");
+        Mock::given(any()).respond_with(away).expect(1).mount(&server).await;
         let budget = RequestBudget::new(5);
-        refused(PageFetcher::default().github_file(&server.uri(), "acme/zorb", "a.md", 100, &budget).await);
+        refused(fetcher.github_file(&server.uri(), "acme/zorb", "a.md", 100, &budget).await);
     }
 
     #[test]

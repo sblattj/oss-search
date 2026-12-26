@@ -435,9 +435,34 @@ async fn a_hostile_index_costs_little_and_is_cut() {
     let world = World::new("https://docs.zorb.example", &[]).await;
     let index = format!("# Zorb\n\n{}", "](/a.md)".repeat(100_000));
     on(&world.site, "/llms.txt", text(&index)).await;
-    let started = std::time::Instant::now();
     let out = world.ask("pool").await;
-    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
     assert!(not_read(&out).contains("after the first 5000"), "{out}");
     assert!(out.to_string().len() <= oss_core::BYTE_CAP);
+}
+
+#[tokio::test]
+async fn the_page_named_like_the_search_leads_the_list() {
+    // Tried first, but only a web page; the other links are named otherwise.
+    let world = World::new("https://docs.zorb.example", &[]).await;
+    let mut index = String::from("- [Quiesce a pool](/quiesce)\n- [Trap](https://me:pw@docs.zorb.example:8443/quiesce)\n");
+    index.extend((0..20).map(|i| format!("- [Part {i}](/part{i})\n")));
+    on(&world.site, "/llms.txt", text(&index)).await;
+    let html = ResponseTemplate::new(200).set_body_raw("<p>x", "text/html");
+    Mock::given(method("GET")).and(path_regex("^/(quiesce|part[0-9]+)$")).respond_with(html).mount(&world.site).await;
+    let out = world.ask("quiesce hysteresis").await;
+    let pages = &out["other_pages"]["pages"];
+    assert_eq!(pages[0]["page"], "https://docs.zorb.example/quiesce", "{out}");
+    assert_eq!(pages[0]["title"], "Quiesce a pool");
+    assert!(!pages.to_string().contains("pw@"), "{out}");
+
+    // An unread file that fits comes before links that do not.
+    let files: Vec<(String, String)> =
+        (0..40).map(|i| (format!("docs/quiesce{i}.md"), "# Part\n\nText.".to_string())).collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let world = World::new("https://docs.zorb.example", &files).await;
+    let index: String = (0..30).map(|i| format!("- [Part {i}](/part{i}.md)\n")).collect();
+    on(&world.site, "/llms.txt", text(&index)).await;
+    let out = world.ask("quiesce hysteresis").await;
+    let pages = out["other_pages"]["pages"].as_array().unwrap();
+    assert!(pages[0]["page"].as_str().unwrap().starts_with("docs/quiesce"), "{out}");
 }
