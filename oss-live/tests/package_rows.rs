@@ -948,17 +948,27 @@ async fn a_package_found_by_one_of_three_wordings_gets_a_third() {
     assert!((share - 1.0 / 3.0).abs() < 0.01, "{share}");
 }
 
-/// A small package of the same repository does not lend its words.
+/// Another package of the same repository does not lend its words, be it
+/// little used or used almost as much.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_popular_package_does_not_borrow_the_words_of_a_small_one() {
+async fn a_popular_package_does_not_borrow_the_words_of_another_one() {
     let server = all_well().await;
-    let both = nuget_rows(&[("NBig", "A parser", 5_000_000), ("NBig.Small", "A zorblat parser", 10)]);
-    answer(&server, NUGET, 1, both).await;
     popular_with_one_of_the_words(&server).await;
-    lookup(&server, "nuget.org", "nbig.small", 0, "acme/nbig", 9_000).await;
-    let out = search(&server, json!({"query": "zorblat parser"})).await;
-    assert_eq!(names(&out), ["acme/ghzorb", "NBig"]);
-    assert_eq!(row(&out, "NBig")["other_packages"], json!(["NBig.Small"]));
+    let alone = search(&server, json!({"query": "zorblat parser"})).await;
+    for downloads in [10, 4_000_000] {
+        let server = all_well().await;
+        let both = nuget_rows(&[
+            ("NBig", "A parser", 5_000_000),
+            ("NBig.Other", "A zorblat parser", downloads),
+        ]);
+        answer(&server, NUGET, 1, both).await;
+        popular_with_one_of_the_words(&server).await;
+        lookup(&server, "nuget.org", "nbig.other", 0, "acme/nbig", 9_000).await;
+        let out = search(&server, json!({"query": "zorblat parser"})).await;
+        assert_eq!(names(&out), ["acme/ghzorb", "NBig"], "{downloads}");
+        assert_eq!(row(&out, "NBig")["other_packages"], json!(["NBig.Other"]));
+        assert_eq!(row(&out, "NBig")["contributions"], row(&alone, "NBig")["contributions"], "{downloads}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1301,7 +1301,11 @@ fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> 
                 }
                 row.github_places.extend(other.github_places);
                 row.package_fit = row.package_fit.max(other.package_fit);
-                row.package_fit_to_all = row.package_fit_to_all.max(other.package_fit_to_all);
+                // Only npms.io's rows have none of their own; a registry package
+                // does not take another one's words.
+                if row.registry.is_none() {
+                    row.package_fit_to_all = row.package_fit_to_all.max(other.package_fit_to_all);
+                }
                 row.package_wordings.extend(other.package_wordings);
                 row.asked_by_name |= other.asked_by_name;
                 row.description = row.description.take().or(other.description);

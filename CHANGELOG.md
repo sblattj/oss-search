@@ -14,7 +14,7 @@ Real search is the default, project search covers Python, Rust and .NET, code se
 ### Changed
 
 - **Started without a setting, oss-mcp and oss-cli search for real:** the local index when there is one, and the live sources. The made-up samples come only with `--engine samples` (or `stub`), and every answer from them says so.
-- oss_search_repos: the order follows GitHub's and npms.io's own order more. `contributions` has `github_order`, `npms_order` and `package_order`; `centrality`, awesome lists and Hacker News are gone from it, since a live search never had them.
+- oss_search_repos: the order follows GitHub's and npms.io's own order more. `contributions` has `github_order`, `npms_order` and, for packages from a registry, `package_order`; `centrality`, awesome lists and Hacker News are gone from it, since a live search never had them.
 - oss_search_code: each source gets 5 seconds instead of 20. One that takes longer is left out and named in `backend_status` and `incomplete`. Sourcegraph usually takes longer; ask for it with `wait_seconds`.
 - oss_search_code: several words in one probe are searched as one exact phrase on every source.
 - oss_search_code: rows from the local index have the locator `path:N`. It was `path:Lx-Ly`.
