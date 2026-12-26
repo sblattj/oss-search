@@ -8,9 +8,8 @@
 //!   cleaning and shortening as ours.
 
 use std::future::Future;
-use std::pin::Pin;
 
-use oss_core::{sanitize_str, shorten, SanitizeReport, MAX_REQUEST_ID};
+use oss_core::{sanitize_str, sanitize_value, shorten, SanitizeReport, MAX_REQUEST_ID};
 use rmcp::model::{ErrorData, JsonRpcMessage, RequestId};
 use rmcp::service::{RoleServer, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -20,19 +19,21 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 /// Characters of an error message that is not our own.
 const MESSAGE_CAP: usize = 500;
+/// Bytes of the data next to such a message; more is left out.
+const DATA_CAP: usize = 2_000;
 
 type Reply = TxJsonRpcMessage<RoleServer>;
-type Sending = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 pub struct GuardedStdio<W: AsyncWrite> {
     inner: AsyncRwTransport<RoleServer, DuplexStream, W>,
     refusals: mpsc::Receiver<Reply>,
-    /// A refusal on its way out. `receive` can be cancelled at any await, so
-    /// it is kept here until it is sent.
-    sending: Option<Sending>,
+    /// Refusals on their way out. Reading goes on meanwhile, so a client that
+    /// writes everything before it reads anything is not held up.
+    sending: JoinSet<()>,
 }
 
 impl<W: AsyncWrite + Send + Unpin + 'static> GuardedStdio<W> {
@@ -41,7 +42,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> GuardedStdio<W> {
         let (to_rmcp, lines) = tokio::io::duplex(64 * 1024);
         let (refuse, refusals) = mpsc::channel(1);
         tokio::spawn(pass_lines(read, to_rmcp, refuse));
-        Self { inner: AsyncRwTransport::new_server(lines, write), refusals, sending: None }
+        Self { inner: AsyncRwTransport::new_server(lines, write), refusals, sending: JoinSet::new() }
     }
 }
 
@@ -113,6 +114,12 @@ fn refusal(line: &[u8]) -> Option<Reply> {
 fn clean(error: &mut ErrorData) {
     let text = sanitize_str(&error.message, &mut SanitizeReport::default());
     error.message = shorten(&text, MESSAGE_CAP).into();
+    if let Some(data) = &mut error.data {
+        sanitize_value(data, &mut SanitizeReport::default());
+        if data.to_string().len() > DATA_CAP {
+            error.data = None;
+        }
+    }
 }
 
 impl<W: AsyncWrite + Send + Unpin + 'static> Transport<RoleServer> for GuardedStdio<W> {
@@ -125,23 +132,29 @@ impl<W: AsyncWrite + Send + Unpin + 'static> Transport<RoleServer> for GuardedSt
         self.inner.send(item)
     }
 
+    /// Can be cancelled at any await: nothing is held in a local variable there.
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
         loop {
-            if let Some(sending) = &mut self.sending {
-                let sent = sending.await;
-                self.sending = None;
-                sent.ok()?;
-            }
-            let refused = tokio::select! {
+            while self.sending.try_join_next().is_some() {}
+            let (refused, ended) = tokio::select! {
                 biased;
-                Some(reply) = self.refusals.recv() => reply,
+                Some(reply) = self.refusals.recv() => (Some(reply), false),
                 message = self.inner.receive() => match message {
                     Some(message) => return Some(message),
                     // The input ended, perhaps right after a refusal.
-                    None => self.refusals.try_recv().ok()?,
+                    None => (self.refusals.try_recv().ok(), true),
                 },
             };
-            self.sending = Some(Box::pin(self.send(refused)));
+            if let Some(reply) = refused {
+                let sending = self.send(reply);
+                self.sending.spawn(async move {
+                    // A closed output is noticed by rmcp's own writes.
+                    let _ = sending.await;
+                });
+            } else if ended {
+                while self.sending.join_next().await.is_some() {}
+                return None;
+            }
         }
     }
 

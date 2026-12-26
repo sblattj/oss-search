@@ -13,11 +13,11 @@ struct Cli {
     /// With a local index: also ask the remote sources (GitHub, grep.app,
     /// Sourcegraph, npms.io, ecosyste.ms, deps.dev). Without one this is
     /// already the default.
-    #[arg(long)]
+    #[arg(long, global = true, overrides_with = "live")]
     live: bool,
     /// Force an engine: live (remote sources only), hotset (local index only)
     /// or samples (made-up data for trying out the tools; every answer says so).
-    #[arg(long, value_name = "ENGINE", value_parser = parse_engine_flag)]
+    #[arg(long, value_name = "ENGINE", value_parser = parse_engine_flag, global = true, overrides_with = "engine")]
     engine: Option<EngineFlag>,
     #[command(subcommand)]
     command: Command,

@@ -158,7 +158,8 @@ The remote sources are GitHub REST code and repository search, grep.app via its
 MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms and npms.io. The samples are
 for trying out the tools without a network: the repositories in them do not
 exist, and every answer and error says so in its `samples` field. They were the
-default before 0.6.0, and `--engine stub` still names them.
+default before 0.6.0, and `--engine stub` still names them. With `--live` and a
+local index, `oss_search_repos` asks the remote sources only.
 
 `oss_search_repos` draws
 candidates from npms.io (npm packages) and GitHub repository search (any

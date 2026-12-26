@@ -73,6 +73,101 @@ fn errors_from_before_our_own_code_fit() {
     let id = one_answer(call(json!(long), "oss_guide", json!({})));
     assert_fits(&id);
     assert!(id.contains("error") && id.contains("id is too long"), "{id}");
+
+    let version = one_answer(call_for_version(&long));
+    assert_fits(&version);
+    assert!(version.contains("error") && version.len() < 3_000, "{version}");
+}
+
+/// The library's error for this quotes the version in its `data`.
+fn call_for_version(version: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+        "name": "oss_guide", "arguments": {},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": version}}})
+    .to_string()
+}
+
+/// Refused calls must not stop the reading: this client writes everything
+/// before it reads anything.
+#[test]
+fn many_refused_calls_do_not_block_a_client_that_reads_last() {
+    let deep = |id: usize| {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"x","params":{}{}}}"#, "[".repeat(500), "]".repeat(500))
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oss-mcp"))
+        .args(["--engine", "samples"])
+        .env("OSS_SEARCH_HOME", NO_HOTSET_HOME)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let hello = json!({"jsonrpc": "2.0", "id": "hello", "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "small-faults", "version": "0"}}});
+    let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let calls: Vec<String> = (0..3_000).map(deep).collect();
+    let input = format!("{hello}\n{ready}\n{}\n", calls.join("\n"));
+    let (written, wait) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(input.as_bytes()).unwrap();
+        written.send(()).ok();
+    });
+    let in_time = wait.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(in_time, "the client could not finish writing");
+    assert_eq!(String::from_utf8(out.stdout).unwrap().lines().count(), 3_001);
+}
+
+/// `--engine hotset` with a damaged index says what is wrong with it.
+#[test]
+fn a_damaged_index_is_named_when_it_was_asked_for() {
+    let home = std::path::Path::new(NO_HOTSET_HOME).join("damaged");
+    std::fs::create_dir_all(home.join("index")).unwrap();
+    std::fs::write(home.join("index/manifest.json"), "{").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oss-mcp"))
+        .args(["--engine", "hotset"])
+        .env("OSS_SEARCH_HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("failed to load") && stderr.contains("hotset build"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_text_is_refused_without_a_crash() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_oss-mcp"))
+        .arg(std::ffi::OsStr::from_bytes(b"\xffodd"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unrecognized argument"), "{stderr}");
+}
+
+/// A session that never starts quotes the first message in its error.
+#[test]
+fn a_failed_start_is_reported_briefly() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oss-mcp"))
+        .args(["--engine", "samples"])
+        .env("OSS_SEARCH_HOME", NO_HOTSET_HOME)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let first = call(json!(1), &"t".repeat(30_000), json!({}));
+    writeln!(child.stdin.take().unwrap(), "{first}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("failed to start") && stderr.len() < 1_000, "{} bytes", stderr.len());
 }
 
 /// Fault 4, the echoed keys and the library's own errors.
@@ -84,9 +179,10 @@ fn direction_characters_never_come_back_raw() {
             call(json!(1), "oss_guide", json!({name.clone(): {name.clone(): 1}})),
             call(json!(2), &name, json!({})),
             json!({"jsonrpc": "2.0", "id": 3, "method": name}).to_string(),
+            call_for_version(&name),
         ];
         let lines = answers(&requests);
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         for line in lines {
             assert!(!line.contains(is_direction_char), "raw U+{:04X}: {line}", c as u32);
             assert!(line.contains(&format!("<U+{:04X}>", c as u32)), "{line}");

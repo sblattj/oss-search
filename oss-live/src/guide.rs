@@ -69,7 +69,7 @@ pub fn guide_document() -> Value {
             "status": "not_served",
             "build_command": "oss-cli hotset build",
             "index_dir": "<OSS_SEARCH_HOME ?? ~/.cache/oss-search>/index",
-            "note": "oss-mcp auto-detects a built hot-set at startup and serves local results first (backend local_index); build one to enable it"
+            "note": "a built hot-set is found at startup and answers alone (backend local_index); start with --live to ask the remote sources too"
         },
         "license_classes": {
             "permissive": "MIT/Apache-2.0/BSD — safe to vendor",

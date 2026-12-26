@@ -155,7 +155,15 @@ pub fn sanitize_value(v: &mut Value, report: &mut SanitizeReport) {
             let entries = std::mem::take(map);
             for (key, mut val) in entries {
                 sanitize_value(&mut val, report);
-                map.insert(sanitize_str(&key, report), val);
+                let name = sanitize_str(&key, report);
+                // Two keys can look the same once cleaned; keep both.
+                let mut free = name.clone();
+                let mut n = 2;
+                while map.contains_key(&free) {
+                    free = format!("{name} ({n})");
+                    n += 1;
+                }
+                map.insert(free, val);
             }
         }
         _ => {}
@@ -219,6 +227,17 @@ pub fn apply_response_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_that_look_the_same_once_cleaned_are_all_kept() {
+        let mut v = serde_json::json!({"a\u{1b}": 1, "a": 2, "b\u{202e}": 3, "b<U+202E>": 4});
+        sanitize_value(&mut v, &mut SanitizeReport::default());
+        let map = v.as_object().unwrap();
+        let mut values: Vec<i64> = map.values().filter_map(Value::as_i64).collect();
+        values.sort();
+        assert_eq!(values, [1, 2, 3, 4], "{map:?}");
+        assert!(map.keys().all(|k| !k.contains(['\u{1b}', '\u{202e}'])), "{map:?}");
+    }
 
     #[test]
     fn shorten_keeps_the_start_and_the_cause_at_the_end() {

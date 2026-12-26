@@ -153,11 +153,18 @@ fn parse_args(args: &[String]) -> Result<(bool, Option<EngineFlag>), String> {
     Ok((live, engine))
 }
 
+/// An error that can quote an argument or a message from the client, made safe
+/// and short enough to print.
+fn brief(problem: &str) -> String {
+    shorten(&sanitize_str(problem, &mut SanitizeReport::default()), 300)
+}
+
 fn main() {
     // Invocation guard: resolve --help/--version and reject unknown arguments
     // BEFORE any environment read or engine construction, so inspection and
     // typo'd invocations can never start (or block on) the stdio server.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> =
+        std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return;
@@ -169,9 +176,7 @@ fn main() {
     let (live, engine_flag) = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(problem) => {
-            // It quotes the argument, which can be anything.
-            let problem = shorten(&sanitize_str(&problem, &mut SanitizeReport::default()), 300);
-            eprintln!("oss-mcp: {problem}\n\n{USAGE}");
+            eprintln!("oss-mcp: {}\n\n{USAGE}", brief(&problem));
             std::process::exit(2);
         }
     };
@@ -197,14 +202,14 @@ fn main() {
         let server = match handler.serve(transport).await {
             Ok(server) => server,
             Err(e) => {
-                eprintln!("oss-mcp: stdio server failed to start: {e}");
+                eprintln!("oss-mcp: stdio server failed to start: {}", brief(&e.to_string()));
                 std::process::exit(1);
             }
         };
         let code = match server.waiting().await {
             Ok(QuitReason::Closed) | Ok(QuitReason::Cancelled) => 0,
             Ok(QuitReason::JoinError(e)) | Err(e) => {
-                eprintln!("oss-mcp: server stopped abnormally: {e}");
+                eprintln!("oss-mcp: server stopped abnormally: {}", brief(&e.to_string()));
                 1
             }
             _ => 0,

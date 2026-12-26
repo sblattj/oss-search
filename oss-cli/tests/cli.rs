@@ -256,3 +256,16 @@ fn default_asks_the_remote_sources_and_samples_come_by_name() {
     assert_eq!(answer["samples"], oss_core::SAMPLES_NOTE);
     assert!(stderr.contains(oss_core::SAMPLES_NOTE), "{stderr}");
 }
+
+#[test]
+fn engine_options_work_after_the_command_and_the_last_one_wins() {
+    for args in [
+        &["guide", "--engine", "samples"][..],
+        &["--live", "--live", "--engine", "live", "--engine", "samples", "guide"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_oss-cli")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(answer["samples"].is_string(), "{args:?}: {answer}");
+    }
+}

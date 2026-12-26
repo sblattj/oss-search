@@ -92,7 +92,10 @@ pub fn open_engine(live: bool, flag: Option<EngineFlag>) -> Result<Opened, Strin
             }
         }
     }
-    let choice = choose_engine(live, flag, index.is_some())?;
+    let choice = choose_engine(live, flag, index.is_some()).map_err(|problem| match &broken_index {
+        Some(reason) => format!("{problem}. The index at {} failed to load: {reason}", dir.display()),
+        None => problem,
+    })?;
     if matches!(choice, EngineChoice::Live | EngineChoice::Merged) && no_github_token() {
         warnings.push(
             "GITHUB_TOKEN is not set: GitHub code search needs a token and will answer 401, and GitHub \
