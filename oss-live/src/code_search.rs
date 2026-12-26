@@ -293,11 +293,13 @@ impl Recent {
         self.0.get(at).map(|(_, _, answered)| answered.clone())
     }
 
-    /// The answers it already has stay: the same search made anew may have got
-    /// others, for the first page or a later one.
+    /// An older cursor may still need answers that the same search made anew did
+    /// not get. For a page that both have, the search goes on with its own.
     fn put(&mut self, search: Walk, mut answered: Answered) {
         if let Some(older) = self.take(&search) {
-            answered.extend(older.into_iter().filter(|(_, resp)| !failed(resp)));
+            for (key, resp) in older.into_iter().filter(|(_, resp)| !failed(resp)) {
+                answered.entry(key).or_insert(resp);
+            }
         }
         self.0.retain(|(key, _, _)| *key != search);
         if self.0.len() == Self::SEARCHES {

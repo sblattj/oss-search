@@ -214,7 +214,14 @@ fn index_has_the_owner_of_a_github_repo() {
     assert!(out["partial"] == true && out.to_string().contains("hotset build"), "{out}");
     let (_, log) = run(&build);
     assert!(log.contains("[clone] 2/2 up to date"), "{log}");
+    assert!(!log.contains("not added"), "{log}");
     assert_eq!(names(), whole);
+
+    // The folder of a clone is its name without the owner: one per name.
+    for repos in ["other/fx-alpha", "acme/fx-alpha,other/fx-alpha"] {
+        let (_, log) = run(&["hotset", "build", "--repos", repos, "--no-semantic"]);
+        assert!(log.contains("warning: other/fx-alpha is not added"), "{repos}: {log}");
+    }
 }
 
 #[test]

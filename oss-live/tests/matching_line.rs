@@ -553,6 +553,38 @@ async fn cursor_keeps_the_later_pages_it_was_made_from() {
     assert_eq!(names_seen, [names("a", 0..100), names("b", 0..60)].concat());
 }
 
+/// A search starts from the answers it has just got, not from those that an
+/// older cursor with the same number fetched again in between.
+#[tokio::test]
+async fn search_made_anew_uses_its_own_answers() {
+    let list = |range: std::ops::Range<usize>| range.map(|i| format!("a{i:03}.rs")).collect::<Vec<_>>();
+    let answer = |names: &[String]| {
+        let repos: Vec<String> = names.iter().map(|n| format!("acme/{n}")).collect();
+        let files: Vec<(&str, &str, &[&str])> = names.iter().zip(&repos).map(|(n, repo)| (repo.as_str(), n.as_str(), &["spawn_zorb"][..])).collect();
+        github_answer(&files)
+    };
+    let args = json!({"probes": ["spawn_zorb"], "limit": 40, "mode": "snippets"});
+    let server = MockServer::start().await;
+    github(&server, answer(&list(0..60))).await;
+    others_find_nothing(&server).await;
+    let mut older = args.clone();
+    older["cursor"] = ask(&live(&server).await, args.clone()).await.unwrap()["next_cursor"].clone();
+
+    for changed in [list(5..60), [list(500..505), list(0..60)].concat()] {
+        let restarted = live(&server).await;
+        server.reset().await;
+        github(&server, answer(&changed)).await;
+        others_find_nothing(&server).await;
+        // Refused or not, it may leave its answers behind.
+        let _ = ask(&restarted, older.clone()).await;
+        server.reset().await;
+        github(&server, answer(&list(0..60))).await;
+        others_find_nothing(&server).await;
+        let first = ask(&restarted, args.clone()).await.unwrap();
+        assert_eq!(names_to_the_end(&restarted, &args, first).await, list(0..60));
+    }
+}
+
 /// The same, when a source that found nothing fails the second time.
 #[tokio::test]
 async fn cursor_does_not_take_over_a_failure_of_the_same_search_made_anew() {

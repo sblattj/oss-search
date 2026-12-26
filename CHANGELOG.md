@@ -38,7 +38,7 @@ Real search is the default, project search covers Python, Rust and .NET, code se
 - oss_search_code: "nothing found" says that it is not final while a source was left out.
 - oss_search_code: `repo_filter` with only an owner (`vercel/`) now limits a live search. It was ignored.
 - oss_search_code: anything else in `repo_filter` is refused with an error. An owner or repository is matched by its whole name on every source and the local index; `ai/` used to find `openai/` there too.
-- `hotset build` puts `owner/name` in the local index. It was only `name`, so `repo_filter` with an owner found nothing in it and links to its files were wrong. Run the same `hotset build` again for an older index: it uses the clones that are there. Until then the answer says what was left out.
+- `hotset build` puts `owner/name` in the local index. It was only `name`, so `repo_filter` with an owner found nothing in it and links to its files were wrong. Run the same `hotset build` again for an older index: it uses the clones that are there. Until then the answer says what was left out. A second repository with the same name is named in a warning; it used to be skipped without a word.
 - oss_search_code: a cursor goes on with the answers it was made from, also when the same search was made again in between.
 - oss_search_repos: GitHub is asked up to 30 times a minute with a token, 10 without, counted apart from code search. When those are used up, the answer comes without GitHub and says so. It used to wait for up to 30 seconds.
 - oss_search_repos: a project past the lookup limit is no longer treated as abandoned.

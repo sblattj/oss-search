@@ -238,6 +238,9 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
             .is_some_and(|r| r.clone_done)
             && dir_nonempty(&work_root.join(&spec.name));
         if done {
+            if home.join("repos").join(&spec.name).join(".git/config").is_file() {
+                warn_if_taken(&spec.url, &spec.name, &whole_name(&home, &spec.name));
+            }
             continue;
         }
         to_sync.push(spec);
@@ -492,6 +495,8 @@ fn resolve_specs(args: &HotsetBuildArgs) -> Result<Vec<RepoSpec>, String> {
         }
         if seen.insert(name.clone()) {
             specs.push(RepoSpec { name, url });
+        } else if let Some(first) = specs.iter().find(|s| s.name == name) {
+            warn_if_taken(&url, &name, &asked_name(&first.url, &name));
         }
         Ok(())
     };
@@ -551,9 +556,21 @@ fn repo_name_from_url(url: &str) -> String {
     last.strip_suffix(".git").unwrap_or(last).to_string()
 }
 
+fn asked_name(url: &str, name: &str) -> String {
+    github_name(url).unwrap_or_else(|| name.to_string())
+}
+
+/// The folder of a clone is its name without the owner, so there is one per name.
+fn warn_if_taken(url: &str, name: &str, by: &str) {
+    let asked = asked_name(url, name);
+    if !asked.eq_ignore_ascii_case(by) {
+        eprintln!("warning: {asked} is not added: {by} has the same name. Use another --home for it");
+    }
+}
+
 /// `owner/name` of a clone that came from GitHub, else the name of its folder.
-/// From the clone itself: another owner's repository of the same name would
-/// not have been cloned over it.
+/// Read from the clone and not from the arguments: when another owner's
+/// repository of the same name is asked for, the clone that is there stays.
 fn whole_name(home: &Path, name: &str) -> String {
     std::process::Command::new("git")
         .args(["config", "--file"])
@@ -568,8 +585,11 @@ fn whole_name(home: &Path, name: &str) -> String {
 fn github_name(url: &str) -> Option<String> {
     let address = url.split_once("://").map_or(url, |(_, rest)| rest);
     let address = address.rsplit_once('@').map_or(address, |(_, rest)| rest);
-    let path = address.strip_prefix("github.com").or_else(|| address.strip_prefix("www.github.com"))?;
-    let path = path.strip_prefix(['/', ':'])?.trim_end_matches('/');
+    let (host, path) = address.split_once(['/', ':'])?;
+    if !["github.com", "www.github.com"].iter().any(|h| host.eq_ignore_ascii_case(h)) {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     (path.split('/').filter(|part| !part.is_empty()).count() == 2 && path.matches('/').count() == 1)
         .then(|| path.to_string())
@@ -872,7 +892,7 @@ mod tests {
 
     #[test]
     fn github_name_from_common_url_shapes() {
-        for url in ["https://github.com/a/b", "https://github.com/a/b.git", "https://github.com/a/b/", "git@github.com:a/b.git", "ssh://git@github.com/a/b"] {
+        for url in ["https://github.com/a/b", "https://github.com/a/b.git", "https://github.com/a/b/", "https://GitHub.com/a/b", "git@github.com:a/b.git", "ssh://git@github.com/a/b"] {
             assert_eq!(github_name(url).as_deref(), Some("a/b"), "{url}");
         }
         for url in ["file:///tmp/github.com/a/b", "https://example.com/a/b", "https://github.com.example.com/a/b", "https://github.com/a", "/tmp/x", ""] {
