@@ -677,35 +677,71 @@ async fn long_local_line_is_cut_around_the_match() {
 
 // ------------------------------------------- paging over a cut-off answer
 
-/// Sourcegraph gave some rows and stopped. Asked again it can give others, so
-/// a process that did not keep those rows must not go on with the cursor.
-#[tokio::test]
-async fn walk_over_a_cut_off_answer_needs_the_rows_it_started_with() {
-    let server = MockServer::start().await;
-    let row = r#"{"type":"content","repository":"github.com/acme/three","commit":"0123456789012345678901234567890123456789","path":"3.rs","lineMatches":[{"line":"spawn_zorb","lineNumber":0,"offsetAndLengths":[[0,10]]}]}"#;
-    let cut = format!(
-        "event: matches\ndata: [{row}]\n\nevent: progress\ndata: {{\"done\":true,\"skipped\":[{{\"reason\":\"shard-timeout\",\"title\":\"search timed out\",\"severity\":\"warn\"}}]}}\n\nevent: done\ndata: {{}}\n\n"
-    );
-    sourcegraph(&server, sourcegraph_events(&cut)).await;
-    github(&server, github_answer(&[("acme/one", "1.rs", &["spawn_zorb"])])).await;
-    others_find_nothing(&server).await;
-    for mode in ["repos", "snippets"] {
-        let first = live(&server).await;
-        let args = json!({"probes": ["spawn_zorb"], "mode": mode, "limit": 1});
-        let page = ask(&first, args.clone()).await.unwrap();
-        assert_eq!(page["total"], json!(2), "{page}");
-        let mut next = args;
-        next["cursor"] = page["next_cursor"].clone();
-        let rest = ask(&first, next.clone()).await.unwrap();
-        assert_ne!(rest["results"][0]["repo"], page["results"][0]["repo"]);
+/// Sourcegraph's answer with these repositories, complete or not.
+fn sourcegraph_repos(repos: &[&str], complete: bool) -> ResponseTemplate {
+    let hits: Vec<Value> = repos
+        .iter()
+        .map(|repo| {
+            json!({
+                "type": "content", "path": "3.rs", "repository": format!("github.com/{repo}"), "commit": SHA,
+                "lineMatches": [{"line": "spawn_zorb", "lineNumber": 0, "offsetAndLengths": [[0, 10]]}]
+            })
+        })
+        .collect();
+    let skipped = json!([{"reason": "shard-timeout", "title": "search timed out", "severity": "warn"}]);
+    let progress = json!({"done": true, "skipped": if complete { json!([]) } else { skipped }});
+    sourcegraph_events(&format!("event: matches\ndata: {}\n\nevent: progress\ndata: {progress}\n\n", json!(hits)))
+}
 
-        let ToolError::InvalidValue { field, message, correction, .. } =
-            ask(&live(&server).await, next).await.unwrap_err()
-        else {
-            panic!("not an invalid value")
-        };
-        assert_eq!(field, "cursor");
-        assert!(message.contains("sourcegraph"), "{message}");
-        assert!(correction.contains("wait_seconds: 30"), "{correction}");
+/// The first page from one process, the second from another, which has to ask
+/// Sourcegraph again.
+async fn second_page_elsewhere(mode: &str, first: ResponseTemplate, again: ResponseTemplate) -> Result<Value, ToolError> {
+    let mut args = json!({"probes": ["spawn_zorb"], "mode": mode, "limit": 1});
+    let mut answer = Ok(Value::Null);
+    for events in [first, again] {
+        let server = MockServer::start().await;
+        sourcegraph(&server, events).await;
+        github(&server, github_answer(&[("acme/one", "1.rs", &["spawn_zorb"])])).await;
+        others_find_nothing(&server).await;
+        answer = ask(&live(&server).await, args.clone()).await;
+        if let Ok(page) = &answer {
+            args["cursor"] = page["next_cursor"].clone();
+        }
+    }
+    answer
+}
+
+#[tokio::test]
+async fn walk_goes_on_elsewhere_when_a_cut_off_answer_comes_back_the_same() {
+    for mode in ["repos", "snippets"] {
+        for complete in [false, true] {
+            let cut = || sourcegraph_repos(&["acme/three"], false);
+            let again = sourcegraph_repos(&["acme/three"], complete);
+            let page = second_page_elsewhere(mode, cut(), again).await.unwrap();
+            assert_eq!(page["total"], json!(2), "{mode}: {page}");
+            assert_eq!(page["results"].as_array().unwrap().len(), 1, "{mode}: {page}");
+        }
+    }
+}
+
+/// Other rows would move the pages: some rows twice, others never.
+#[tokio::test]
+async fn walk_does_not_go_on_over_other_rows() {
+    let (few, many): (&[&str], &[&str]) = (&["acme/three"], &["acme/a", "acme/three"]);
+    for mode in ["repos", "snippets"] {
+        for (first, again) in [
+            (sourcegraph_repos(few, false), sourcegraph_repos(many, true)),
+            (sourcegraph_repos(few, false), sourcegraph_repos(many, false)),
+            (sourcegraph_repos(many, true), sourcegraph_repos(few, false)),
+        ] {
+            let ToolError::InvalidValue { field, message, correction, .. } =
+                second_page_elsewhere(mode, first, again).await.unwrap_err()
+            else {
+                panic!("not an invalid value")
+            };
+            assert_eq!(field, "cursor");
+            assert!(message.contains("sourcegraph"), "{message}");
+            assert!(correction.contains("wait_seconds: 30"), "{correction}");
+        }
     }
 }

@@ -15,8 +15,8 @@
 //! A probe or source that fails is left out of the rest of the walk, and the
 //! cursor names it (`without:g2@1`): the other rows keep their places, and
 //! every later page still says what is missing. A source that was cut off with
-//! some rows would give others when asked again. The cursor counts those rows
-//! (`kept:s1@6`), and without them in memory it is turned down.
+//! some rows can give others when asked again. The cursor has a checksum of those
+//! rows (`cut:s1@N`), and is turned down when asking again gave other ones.
 //!
 //! A source gets `wait_seconds` per question. After that it is left out like
 //! one that failed, and its other probes are not asked either.
@@ -100,23 +100,32 @@ impl Source {
 /// What this walk goes on without: the first group whose answer failed.
 type Missing = BTreeMap<(Source, usize), u64>;
 
-/// Rows of answers that were cut off, by source and probe.
+/// A checksum of the rows of each answer that was cut off, by source and probe.
 type Kept = BTreeMap<(Source, usize), u64>;
 
 fn kept(answered: &Answered, missing: &Missing) -> Kept {
     answered
         .iter()
         .filter(|((source, probe, page), resp)| {
-            *page == 1 && resp.status != Status::Ok && !failed(resp) && !missing.contains_key(&(*source, *probe))
+            *page == 1 && cut_off(resp) && missing.get(&(*source, *probe)) != Some(&1)
         })
-        .map(|((source, probe, _), resp)| ((*source, *probe), resp.hits.len() as u64))
+        .map(|((source, probe, _), resp)| ((*source, *probe), checksum(resp)))
         .collect()
+}
+
+/// Of the files in their order, which is what the place of a row hangs on
+/// (FNV-1a, short enough for a cursor).
+fn checksum(resp: &BackendResponse) -> u64 {
+    let names = resp.hits.iter().flat_map(|hit| [&hit.repo, &hit.path]);
+    let bytes = names.flat_map(|name| name.as_deref().unwrap_or("").bytes().chain([0]));
+    let sum = bytes.fold(0x811c_9dc5_u32, |sum, byte| (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    u64::from(sum)
 }
 
 /// `off:N` in the first group, `off:N:group:G:after:R` in a later one, where R
 /// is the number of rows in the groups before it. `:without:g2@1,a1@1` follows
 /// when GitHub failed for probe 2, and grep.app for probe 1, in group 1;
-/// `:kept:s1@6` when Sourcegraph was cut off after 6 rows for probe 1.
+/// `:cut:s1@N` when Sourcegraph was cut off after some rows for probe 1.
 pub(crate) struct Cursor {
     row: u64,
     pub group: u64,
@@ -139,7 +148,7 @@ impl Cursor {
             Some((before, after)) => (before.to_string(), Some(after.to_string())),
             None => (text.to_string(), None),
         };
-        let (text, cut_off) = split(text, ":kept:");
+        let (text, cut_off) = split(text, ":cut:");
         let (place, without) = split(&text, ":without:");
         let (row, group, rows_before) = match place.split_once(":group:") {
             None => (place.as_str(), 1, 0),
@@ -171,7 +180,7 @@ impl Cursor {
         if group > 1 {
             text += &format!(":group:{group}:after:{rows_before}");
         }
-        for (name, items) in [(":without:", missing), (":kept:", kept)] {
+        for (name, items) in [(":without:", missing), (":cut:", kept)] {
             for (i, ((source, probe), number)) in items.iter().enumerate() {
                 text += if i == 0 { name } else { "," };
                 text += &format!("{}{}@{number}", source.letter(), probe + 1);
@@ -241,6 +250,10 @@ type Answered = BTreeMap<Ask, Arc<BackendResponse>>;
 
 fn failed(resp: &BackendResponse) -> bool {
     resp.status != Status::Ok && resp.hits.is_empty()
+}
+
+fn cut_off(resp: &BackendResponse) -> bool {
+    resp.status != Status::Ok && !resp.hits.is_empty()
 }
 
 /// The last few searches, newest at the back.
@@ -332,19 +345,6 @@ pub(crate) async fn group(
         .as_ref()
         .and_then(|_| inner.code_answers.lock().ok()?.take(&search))
         .unwrap_or_default();
-    let known = kept(&answered, &cursor.missing);
-    let lost: Vec<&str> =
-        cursor.kept.iter().filter(|(key, rows)| known.get(key) != Some(rows)).map(|((s, _), _)| s.name()).collect();
-    if let Some(source) = lost.first() {
-        return Err(ToolError::InvalidValue {
-            field: "cursor".to_string(),
-            message: format!(
-                "{source} was cut off in this search, and the rows it gave are no longer kept; asked again it can give others, which would shift the pages"
-            ),
-            input,
-            correction: "start over without a cursor; wait_seconds: 30 gives the source time to finish, a higher limit (up to 40) saves pages".to_string(),
-        });
-    }
     let first = if pages_overlap(params) { 1 } else { cursor.group };
     let probes = 0..probe_queries.len();
     let mut missing = cursor.missing.clone();
@@ -376,6 +376,23 @@ pub(crate) async fn group(
         if failed(&resp) {
             failures.insert(ask, resp);
         } else {
+            // Asked again for an answer that the pages before were cut from.
+            let (source, probe, page) = ask;
+            let same = match cursor.kept.get(&(source, probe)) {
+                Some(sum) => *sum == checksum(&resp),
+                None => !cut_off(&resp),
+            };
+            if page == 1 && (cursor.row > 0 || cursor.group > 1) && !same {
+                return Err(ToolError::InvalidValue {
+                    field: "cursor".to_string(),
+                    message: format!(
+                        "{} was cut off in this search and may have other rows now than the pages before were made of, so this page could repeat or skip some",
+                        source.name()
+                    ),
+                    input,
+                    correction: "pass the same cursor again with wait_seconds: 30, or start over without a cursor; a higher limit (up to 40) needs fewer pages".to_string(),
+                });
+            }
             answered.insert(ask, resp);
         }
     }
@@ -494,7 +511,8 @@ pub(crate) async fn group(
         status.detail = (!detail.is_empty()).then(|| detail.join("; "));
         statuses.push(status);
     }
-    let kept = kept(&answered, &missing);
+    let mut kept = kept(&answered, &missing);
+    kept.extend(&cursor.kept);
     let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
