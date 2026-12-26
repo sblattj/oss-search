@@ -8,6 +8,7 @@ use crate::params::{
     RepoTreeParams, ResponseFormat, SearchCodeParams, SearchReposParams, ToolParams,
 };
 use crate::shaping::{apply_response_format, sanitize_rows};
+use crate::wire_len;
 use crate::TOOL_NAMES;
 
 /// The most one answer may take, in the line the MCP server sends (see
@@ -58,7 +59,7 @@ pub fn call_tool(
         }
         "oss_fetch_file" => {
             let params = FetchFileParams::parse(args)?;
-            finish(engine, name, engine.fetch_file(&params)?, CodeSearchMode::Repos, None)
+            finish_file(engine, engine.fetch_file(&params)?)
         }
         "oss_fetch_docs" => {
             let params = FetchDocsParams::parse(args)?;
@@ -152,6 +153,52 @@ fn row_name(row: &Value) -> String {
         .map(|text| text.chars().take(300).collect())
         .collect();
     if parts.is_empty() { "one row".to_string() } else { parts.join(" ") }
+}
+
+/// [`finish`] for a file, which is one row. When its text does not fit, answer
+/// with as many of its first lines as do, and say where it was cut.
+fn finish_file(engine: &dyn SearchEngine, out: EngineOutput) -> Result<Value, ToolError> {
+    let answer = |out| finish(engine, "oss_fetch_file", out, CodeSearchMode::Repos, None);
+    let whole = answer(out.clone())?;
+    if whole["truncated"] != true {
+        return Ok(whole);
+    }
+    let Some(row) = out.results.first() else { return Ok(whole) };
+    let (Some(text), Some(start), Some(end)) =
+        (row["content"].as_str(), row["start_line"].as_u64(), row["end_line"].as_u64())
+    else {
+        return Ok(whole);
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let cut_to = |count: usize| -> Result<Option<Value>, ToolError> {
+        let last = start + count as u64 - 1;
+        let mut out = out.clone();
+        out.results[0]["content"] = lines[..count].join("\n").into();
+        out.results[0]["end_line"] = last.into();
+        let mut cut = answer(out)?;
+        if cut["truncated"] == true {
+            return Ok(None);
+        }
+        cut["truncated"] = true.into();
+        cut["note"] = format!(
+            "the text was cut after line {last} to stay under {BYTE_CAP} bytes. For the rest, ask for \
+             line_range start {}, end {end}",
+            last + 1
+        )
+        .into();
+        Ok((wire_len(&cut) <= BYTE_CAP).then_some(cut))
+    };
+    // Every line takes a byte or more, so no more than this many can fit.
+    let (mut fits, mut over) = (0, lines.len().min(BYTE_CAP));
+    let mut best = None;
+    while fits + 1 < over {
+        let count = fits + (over - fits) / 2;
+        match cut_to(count)? {
+            Some(cut) => (fits, best) = (count, Some(cut)),
+            None => over = count,
+        }
+    }
+    Ok(best.unwrap_or(whole))
 }
 
 fn finish(
@@ -288,6 +335,77 @@ mod tests {
             }
         }
         assert!(walk(&[80_000, 80_000], 30).0.is_empty());
+    }
+
+    /// A file answer for these lines, numbered from 11 on.
+    fn file_answer(lines: &[String]) -> Value {
+        let row = serde_json::json!({
+            "repo": "a/b", "path": "f.txt", "ref": "main", "start_line": 11,
+            "end_line": 10 + lines.len(), "total_lines": 5_000, "content": lines.join("\n"),
+        });
+        let answer = finish_file(&StubEngine::new(), EngineOutput::complete(vec![row])).unwrap();
+        assert!(wire_len(&answer) <= BYTE_CAP, "{} bytes", wire_len(&answer));
+        answer
+    }
+
+    /// Lines whose uncut answer takes exactly `size` bytes.
+    fn lines_for(size: usize) -> Vec<String> {
+        let mut lines: Vec<String> = (0..700).map(|n| format!("{n:030}")).collect();
+        let short = file_answer(&lines);
+        assert_eq!(short["truncated"], false);
+        let mut missing = size - wire_len(&short);
+        for line in &mut lines {
+            let more = missing.min(400);
+            line.push_str(&"x".repeat(more));
+            missing -= more;
+        }
+        assert_eq!(missing, 0);
+        lines
+    }
+
+    /// The lines an answer holds must be the first ones asked for, unchanged,
+    /// and the note must name the line to go on from.
+    fn assert_cut(answer: &Value, lines: &[String]) -> usize {
+        let row = &answer["results"][0];
+        let got: Vec<&str> = row["content"].as_str().expect("the text is there").split('\n').collect();
+        assert!(got.len() < lines.len());
+        assert_eq!(got, lines[..got.len()]);
+        assert_eq!(row["start_line"], 11);
+        assert_eq!(row["end_line"], 10 + got.len());
+        assert_eq!(answer["truncated"], true);
+        let next = format!("line_range start {}, end {}", 11 + got.len(), 10 + lines.len());
+        assert!(answer["note"].as_str().unwrap().contains(&next), "{}", answer["note"]);
+        got.len()
+    }
+
+    #[test]
+    fn a_file_up_to_the_limit_is_whole_and_past_it_is_cut() {
+        for size in [BYTE_CAP - 1, BYTE_CAP] {
+            let lines = lines_for(size);
+            let answer = file_answer(&lines);
+            assert_eq!(wire_len(&answer), size);
+            assert_eq!(answer["truncated"], false);
+            assert_eq!(answer["results"][0]["content"], lines.join("\n"));
+        }
+        for size in [BYTE_CAP + 1, BYTE_CAP + 250, BYTE_CAP + 20_000] {
+            let lines = lines_for(size);
+            let answer = file_answer(&lines);
+            assert_cut(&answer, &lines);
+            assert!(wire_len(&answer) > BYTE_CAP - 500, "{} bytes", wire_len(&answer));
+        }
+    }
+
+    #[test]
+    fn a_cut_file_can_be_read_to_the_end() {
+        let nasty = "\"\\\u{202E}\u{1F600}".repeat(200);
+        for line in [nasty, String::new(), "z".repeat(5_000)] {
+            let lines = vec![line; 30_000];
+            let answer = file_answer(&lines);
+            let row = &answer["results"][0];
+            let shown = row["end_line"].as_u64().unwrap() - 10;
+            assert!(shown > 0 && shown < 30_000);
+            assert_eq!(row["content"].as_str().unwrap().split('\n').count() as u64, shown);
+        }
     }
 
     fn env_of(v: &Value) -> &Value {

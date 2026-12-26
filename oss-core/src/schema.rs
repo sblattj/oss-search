@@ -92,7 +92,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "oss_fetch_file",
-            description: "Read one file's exact contents — byte-exact, never via a summarizer for opaque tokens, paths, or config keys. Prefer a line_range to keep payloads small; large files return the range plus total_lines.",
+            description: "Read one file's exact contents — byte-exact, never via a summarizer for opaque tokens, paths, or config keys. Prefer a line_range to keep payloads small; large files return the range plus total_lines. Text over the size limit is cut after a whole line, and note gives the line_range for the rest.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
