@@ -253,6 +253,9 @@ fn related(vocabulary: &HashSet<&str>, stem: &str) -> Vec<(String, f64)> {
     found
 }
 
+/// How much a searched word tells, its weight in each text, and its forms.
+type Column = (f64, Vec<f64>, Vec<(String, f64)>);
+
 /// A score per text, and the searched words that are in none of them.
 /// The last number is how much of the search the best covered text has, 0 to 1.
 fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>, f64) {
@@ -260,7 +263,7 @@ fn score(terms: &[Term], docs: &[Indexed]) -> (Vec<f64>, Vec<String>, f64) {
     let average = docs.iter().map(|d| d.len).sum::<f64>().max(1.0) / docs.len().max(1) as f64;
     let mut nowhere = Vec::new();
     // Per term: how much it tells, and its weight in each text.
-    let mut columns: Vec<(f64, Vec<f64>, Vec<(String, f64)>)> = Vec::new();
+    let mut columns: Vec<Column> = Vec::new();
     for term in terms {
         let whole = related(&vocabulary, &term.stem);
         let parts: Vec<_> = term.parts.iter().map(|p| related(&vocabulary, p)).collect();
@@ -597,12 +600,12 @@ fn cut(lines: &[&str], from: usize) -> Vec<(usize, String)> {
         let last = (first..b).rev().find(|n| !lines[*n].trim().is_empty()).unwrap_or(first);
         pieces.push((first, lines[first..=last].join("\n")));
     };
-    for i in from..lines.len() {
-        if fence_mark(lines[i]).is_some() {
+    for (i, line) in lines.iter().enumerate().skip(from) {
+        if fence_mark(line).is_some() {
             in_code = !in_code;
         }
-        size += lines[i].len().min(500) + 1;
-        let good_place = size >= SECTION_GOAL && !in_code && lines[i].trim().is_empty();
+        size += line.len().min(500) + 1;
+        let good_place = size >= SECTION_GOAL && !in_code && line.trim().is_empty();
         if good_place || size >= SECTION_MAX {
             push(start, i + 1);
             (start, size) = (i + 1, 0);
