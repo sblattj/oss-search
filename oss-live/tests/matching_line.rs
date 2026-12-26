@@ -497,6 +497,105 @@ async fn cursor_goes_on_with_the_answers_it_was_made_from() {
     }
 }
 
+async fn names_to_the_end(engine: &Engine, args: &Value, mut page: Value) -> Vec<String> {
+    let mut names = Vec::new();
+    loop {
+        names.extend(page["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().to_string()));
+        if page["next_cursor"].is_null() {
+            return names;
+        }
+        let mut next = args.clone();
+        next["cursor"] = page["next_cursor"].clone();
+        page = ask(engine, next).await.unwrap();
+    }
+}
+
+/// The same, when only a later page of GitHub has other files now.
+#[tokio::test]
+async fn cursor_keeps_the_later_pages_it_was_made_from() {
+    let server = MockServer::start().await;
+    let files = |names: Vec<String>| {
+        let items: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"name": n, "path": n, "html_url": format!("https://github.com/acme/one/blob/{SHA}/{n}"),
+                "repository": {"full_name": format!("acme/{n}")}, "score": 1.0,
+                "text_matches": [{"object_type": "FileContent", "property": "content", "fragment": "spawn_zorb", "matches": []}]}))
+            .collect();
+        ResponseTemplate::new(200).set_body_json(json!({"total_count": 160, "incomplete_results": false, "items": items}))
+    };
+    let names = |prefix: &str, range: std::ops::Range<usize>| range.map(|i| format!("{prefix}{i:03}.rs")).collect::<Vec<_>>();
+    let page = |n: &str, answer: ResponseTemplate| {
+        Mock::given(method("GET")).and(path("/search/code")).and(wiremock::matchers::query_param("page", n)).respond_with(answer)
+    };
+    page("1", files(names("a", 0..100))).mount(&server).await;
+    page("2", files(names("b", 0..60))).up_to_n_times(1).with_priority(1).mount(&server).await;
+    let changed = [names("new", 0..10), names("b", 0..60)].concat();
+    page("2", files(changed)).with_priority(2).mount(&server).await;
+    others_find_nothing(&server).await;
+    let engine = live(&server).await;
+    let args = json!({"probes": ["spawn_zorb"], "limit": 40, "mode": "snippets"});
+
+    let mut names_seen = Vec::new();
+    let mut at = ask(&engine, args.clone()).await.unwrap();
+    // Up to the first page of the second group.
+    loop {
+        let later = at["results"][0]["path"].as_str().unwrap().starts_with('b');
+        if later {
+            break;
+        }
+        names_seen.extend(at["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().to_string()));
+        let mut next = args.clone();
+        next["cursor"] = at["next_cursor"].clone();
+        at = ask(&engine, next).await.unwrap();
+    }
+    ask(&engine, args.clone()).await.unwrap();
+    names_seen.extend(names_to_the_end(&engine, &args, at).await);
+    assert_eq!(names_seen, [names("a", 0..100), names("b", 0..60)].concat());
+}
+
+/// The same, when a source that found nothing fails the second time.
+#[tokio::test]
+async fn cursor_does_not_take_over_a_failure_of_the_same_search_made_anew() {
+    let server = MockServer::start().await;
+    let names: Vec<String> = (0..60).map(|i| format!("a{i:03}.rs")).collect();
+    let repos: Vec<String> = names.iter().map(|n| format!("acme/{n}")).collect();
+    let files: Vec<(&str, &str, &[&str])> = names.iter().zip(&repos).map(|(n, repo)| (repo.as_str(), n.as_str(), &["spawn_zorb"][..])).collect();
+    github(&server, github_answer(&files)).await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/call"})))
+        .respond_with(grep_answer(NOTHING))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    grep(&server, ResponseTemplate::new(500)).await;
+    others_find_nothing(&server).await;
+    let engine = live(&server).await;
+    let args = json!({"probes": ["spawn_zorb"], "limit": 40, "mode": "snippets"});
+    let first = ask(&engine, args.clone()).await.unwrap();
+    assert!(first["next_cursor"].is_string(), "{first}");
+    let anew = ask(&engine, args.clone()).await.unwrap();
+    assert_ne!(status(&anew, "grep.app")["status"], "ok", "the second answer must have failed");
+    assert_eq!(names_to_the_end(&engine, &args, first).await, names);
+}
+
+/// An index from before 0.6.0 has `zod` where it should have `colinhacks/zod`.
+#[tokio::test]
+async fn local_index_without_owner_names_says_what_it_left_out() {
+    let server = MockServer::start().await;
+    others_find_nothing(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = merged(&server, local(&dir, &[("zod", "a.ts", "spawn_zorb();\n")])).await;
+    for (filter, rows, told) in [("zod", 1, false), ("colinhacks/zod", 0, true), ("colinhacks/", 0, true), ("acme/other", 0, false)] {
+        let out = ask(&engine, json!({"probes": ["spawn_zorb"], "repo_filter": filter})).await.unwrap();
+        assert_eq!(out["results"].as_array().unwrap().len(), rows, "{filter}");
+        let index = status(&out, "local_index");
+        let detail = index["detail"].as_str().unwrap();
+        assert_eq!(index["status"] == "degraded" && detail.contains("hotset build"), told, "{filter}: {index}");
+        assert_eq!(out["partial"] == true, told, "{filter}: {out}");
+    }
+}
+
 // ----------------------------------------------------------------- slow sources
 
 const HANGS: Duration = Duration::from_secs(120);

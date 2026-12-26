@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oss_core::{
-    cursor_offset, BackendStatus, CodeSearchMode, EngineOutput, SearchEngine, ToolError, DEFAULT_CONTEXT_LINES,
+    cursor_offset, BackendState, BackendStatus, RepoFilter, CodeSearchMode, EngineOutput, SearchEngine, ToolError, DEFAULT_CONTEXT_LINES,
     FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams, RepoTreeParams,
     SearchCodeParams, SearchReposParams, format_snippet,
 };
@@ -325,11 +325,8 @@ impl HotsetEngine {
         if let Some(path) = &params.path {
             filters.path_contains = vec![path.clone()];
         }
-        filters.only_repo = params
-            .repo_filter
-            .as_deref()
-            .and_then(oss_core::RepoFilter::parse)
-            .map(|filter| filter.to_string());
+        let only = params.repo_filter.as_deref().and_then(RepoFilter::parse);
+        filters.only_repo = only.as_ref().map(|filter| filter.to_string());
 
         // Per-file merge across probes, local_index attribution. Literal
         // probes are lowercased for the index call: the tool surface has no
@@ -390,12 +387,33 @@ impl HotsetEngine {
         };
 
         let mut status = self.status_ok();
+        let mut say = Vec::new();
         if left_out {
-            status.detail = Some(format!(
+            say.push(format!(
                 "only the best {MAX_PROBE_RESULTS} files per probe were read; narrow with repo_filter, path or language to see others"
             ));
         }
+        let nameless = only.map_or(0, |only| self.maybe_meant(&only));
+        if nameless > 0 {
+            status.status = BackendState::Degraded;
+            say.push(format!(
+                "left out {nameless} indexed repositories that repo_filter may mean: the index has no owner for them; `oss-cli hotset build`, run again with the same arguments, adds the owners of GitHub repositories"
+            ));
+        }
+        if !say.is_empty() {
+            status.detail = Some(say.join("; "));
+        }
         Ok((all_rows, status))
+    }
+
+    /// Repositories without an owner that the filter leaves out and could mean:
+    /// an index from before 0.6.0 has `zod` for `colinhacks/zod`.
+    fn maybe_meant(&self, only: &RepoFilter) -> usize {
+        let could_be = |name: &str| match only {
+            RepoFilter::Owner(_) => true,
+            RepoFilter::Repo(whole) => whole.split('/').nth(1).is_some_and(|n| n.eq_ignore_ascii_case(name)),
+        };
+        self.repos.keys().filter(|name| !name.contains('/') && !only.allows(name) && could_be(name)).count()
     }
 
     /// The index cuts a long line at its end, and the match can be behind that.
@@ -450,6 +468,7 @@ impl SearchEngine for HotsetEngine {
         let (rows, status) = self.code_rows(params)?;
         let mut out = EngineOutput::window(&rows, offset, params.limit, Value::clone);
         self.fill_snippets(&mut out.results);
+        out.partial = status.status == BackendState::Degraded;
         out.statuses = Some(vec![status]);
         Ok(out)
     }
@@ -859,6 +878,7 @@ impl SearchEngine for MergedEngine {
             local.clear();
         }
         group.rows = merge_local_remote(local, group.rows, params.mode);
+        group.partial |= local_status.status == BackendState::Degraded;
         group.statuses.insert(0, local_status);
         let mut out = group.page(&cursor, params.limit);
         self.hotset.fill_snippets(&mut out.results);

@@ -332,6 +332,7 @@ impl GitHubSearchClient {
         let mut backoff = INITIAL_BACKOFF;
         let mut attempt = 0;
         let mut auth_retried = false;
+        let mut failed_with: Option<reqwest::StatusCode> = None;
         loop {
             attempt += 1;
             let sent = self.token.get().await;
@@ -356,6 +357,12 @@ impl GitHubSearchClient {
                 }
                 Some(end) => tokio::time::timeout_at(end, permit).await.is_ok(),
             };
+            if !in_time && let Some(status) = failed_with {
+                return Ok(GitHubRepoSearchResponse::unavailable(
+                    format!("GitHub returned {status}, and there was no time left to ask again"),
+                    start.elapsed(),
+                ));
+            }
             if !in_time {
                 return Ok(GitHubRepoSearchResponse::unavailable(
                     format!(
@@ -476,6 +483,7 @@ impl GitHubSearchClient {
                 )));
             }
             if status.is_server_error() && attempt < MAX_ATTEMPTS {
+                failed_with = Some(status);
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
                 continue;
@@ -1154,6 +1162,22 @@ mod tests {
         assert_eq!(resp.hits[1].license, None);
         assert!(resp.hits[1].archived);
         assert!(!resp.has_more);
+    }
+
+    /// GitHub was asked and failed: that is the reason, not our own limit.
+    #[tokio::test]
+    async fn repo_search_without_a_permit_for_the_retry_names_the_server_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(502)).mount(&server).await;
+        let limiter = RateLimiter::burst(1, std::time::Duration::from_secs(61));
+        let client = GitHubSearchClient::with_base_and_limiter(server.uri(), None, limiter);
+        let soon = || Some(Instant::now() + std::time::Duration::from_secs(2));
+        for (wanted, unwanted) in [("502", "not asked"), ("not asked", "502")] {
+            let filters = RepoSearchFilters { permit_by: soon(), ..Default::default() };
+            let resp = client.search_repos("zorb", &filters).await.unwrap();
+            let reason = format!("{:?}", resp.status);
+            assert!(reason.contains(wanted) && !reason.contains(unwanted), "{reason}");
+        }
     }
 
     #[tokio::test]

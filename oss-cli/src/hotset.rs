@@ -347,9 +347,12 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
         .collect();
 
     // ---- stage 3: trigram index ----
+    // Only the index has whole names: the folders and the state keep the short
+    // ones, so an older index gets them without cloning again.
+    let whole_names: Vec<String> = ingested.iter().map(|name| whole_name(&home, name)).collect();
     let index_dir = home.join("index");
     let index_fresh = state.index.as_ref().is_some_and(|ix| {
-        ix.repos == ingested && index_dir.join("manifest.json").is_file()
+        ix.repos == whole_names && index_dir.join("manifest.json").is_file()
     });
     let index_docs;
     if index_fresh {
@@ -357,7 +360,7 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
         eprintln!("[index] up to date ({index_docs} docs), skipping");
     } else {
         let t = Instant::now();
-        let (docs, gated) = collect_index_docs(&work_root, &ingested);
+        let (docs, gated) = collect_index_docs(&work_root, ingested.iter().zip(&whole_names));
         let idx = match TrigramIndex::build_parallel(docs) {
             Ok(i) => i,
             Err(e) => {
@@ -372,7 +375,7 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
             let _ = save_if_changed(&state_path, &state);
             return 1;
         }
-        state.index = Some(IndexInfo { repos: ingested.clone(), docs: index_docs });
+        state.index = Some(IndexInfo { repos: whole_names, docs: index_docs });
         eprintln!(
             "[index] {} docs ({gated} files gated out) -> {} in {:.1}s",
             index_docs,
@@ -548,6 +551,30 @@ fn repo_name_from_url(url: &str) -> String {
     last.strip_suffix(".git").unwrap_or(last).to_string()
 }
 
+/// `owner/name` of a clone that came from GitHub, else the name of its folder.
+/// From the clone itself: another owner's repository of the same name would
+/// not have been cloned over it.
+fn whole_name(home: &Path, name: &str) -> String {
+    std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(home.join("repos").join(name).join(".git").join("config"))
+        .args(["--get", "remote.origin.url"])
+        .output()
+        .ok()
+        .and_then(|out| github_name(String::from_utf8_lossy(&out.stdout).trim()))
+        .unwrap_or_else(|| name.to_string())
+}
+
+fn github_name(url: &str) -> Option<String> {
+    let address = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let address = address.rsplit_once('@').map_or(address, |(_, rest)| rest);
+    let path = address.strip_prefix("github.com").or_else(|| address.strip_prefix("www.github.com"))?;
+    let path = path.strip_prefix(['/', ':'])?.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    (path.split('/').filter(|part| !part.is_empty()).count() == 2 && path.matches('/').count() == 1)
+        .then(|| path.to_string())
+}
+
 fn load_state(path: &Path) -> Result<HotsetState, String> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -574,13 +601,16 @@ fn dir_nonempty(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
 }
 
-/// (repo, rel path, bytes) for every admitted file in the given repos'
-/// work trees, sorted for deterministic doc ids.
-fn collect_index_docs(work_root: &Path, repos: &[String]) -> (Vec<(String, String, Vec<u8>)>, u64) {
+/// (repo, rel path, bytes) for every admitted file in the work trees of the
+/// given repos (folder, name in the index), sorted for deterministic doc ids.
+fn collect_index_docs<'a>(
+    work_root: &Path,
+    repos: impl Iterator<Item = (&'a String, &'a String)>,
+) -> (Vec<(String, String, Vec<u8>)>, u64) {
     let mut docs = Vec::new();
     let mut gated = 0u64;
-    for repo in repos {
-        let repo_dir = work_root.join(repo);
+    for (folder, repo) in repos {
+        let repo_dir = work_root.join(folder);
         let mut files = Vec::new();
         for entry in WalkDir::new(&repo_dir)
             .min_depth(1)
@@ -838,6 +868,16 @@ mod tests {
         assert_eq!(repo_name_from_url("https://github.com/a/b.git"), "b");
         assert_eq!(repo_name_from_url("file:///tmp/fixtures/alpha"), "alpha");
         assert_eq!(repo_name_from_url("/tmp/x/last"), "last");
+    }
+
+    #[test]
+    fn github_name_from_common_url_shapes() {
+        for url in ["https://github.com/a/b", "https://github.com/a/b.git", "https://github.com/a/b/", "git@github.com:a/b.git", "ssh://git@github.com/a/b"] {
+            assert_eq!(github_name(url).as_deref(), Some("a/b"), "{url}");
+        }
+        for url in ["file:///tmp/github.com/a/b", "https://example.com/a/b", "https://github.com.example.com/a/b", "https://github.com/a", "/tmp/x", ""] {
+            assert_eq!(github_name(url), None, "{url}");
+        }
     }
 
     #[test]

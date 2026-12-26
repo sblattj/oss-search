@@ -225,7 +225,7 @@ pub(crate) struct Group {
     seen: u64,
     /// GitHub had matches for this group, shown before or not.
     matched: bool,
-    partial: bool,
+    pub partial: bool,
     pub statuses: Vec<BackendStatus>,
 }
 
@@ -293,7 +293,12 @@ impl Recent {
         self.0.get(at).map(|(_, _, answered)| answered.clone())
     }
 
-    fn put(&mut self, search: Walk, answered: Answered) {
+    /// The answers it already has stay: the same search made anew may have got
+    /// others, for the first page or a later one.
+    fn put(&mut self, search: Walk, mut answered: Answered) {
+        if let Some(older) = self.take(&search) {
+            answered.extend(older.into_iter().filter(|(_, resp)| !failed(resp)));
+        }
         self.0.retain(|(key, _, _)| *key != search);
         if self.0.len() == Self::SEARCHES {
             self.0.pop_front();
@@ -544,7 +549,11 @@ pub(crate) async fn group(
     let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
-    let seen = cursor.seen.unwrap_or_else(|| sum_of(answered.values().map(|resp| checksum(resp))));
+    let seen = cursor.seen.unwrap_or_else(|| {
+        // A source that failed is not one that found nothing.
+        let one = |resp: &Arc<BackendResponse>| [checksum(resp), failed(resp).into(), cut_off(resp).into()];
+        sum_of(answered.values().flat_map(one))
+    });
     if let Ok(mut recent) = inner.code_answers.lock() {
         recent.put((search, seen), answered);
     }

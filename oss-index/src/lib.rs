@@ -99,7 +99,8 @@ const MAX_LINE_LEN: usize = 500;
 pub struct Filters {
     /// Parts of names.
     pub repos: Vec<String>,
-    /// One whole `owner/name`, or everything of one `owner/`, in any case.
+    /// One whole `owner/name`, or everything of one `owner/`, in any case. A
+    /// repository without an owner, like a local folder, counts as its own.
     pub only_repo: Option<String>,
     pub exclude_repos: Vec<String>,
     pub langs: Vec<String>,
@@ -113,11 +114,11 @@ impl Filters {
             return false;
         }
         if let Some(only) = &self.only_repo {
-            let repo = match only.ends_with('/') {
-                true => doc.repo.get(..only.len()),
-                false => Some(doc.repo.as_str()),
+            let same = match only.strip_suffix('/') {
+                Some(owner) => doc.repo.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case(owner)),
+                None => doc.repo.eq_ignore_ascii_case(only),
             };
-            if !repo.is_some_and(|r| r.eq_ignore_ascii_case(only)) {
+            if !same {
                 return false;
             }
         }

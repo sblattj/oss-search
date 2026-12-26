@@ -167,6 +167,56 @@ fn hotset_build_indexes_fixtures_and_resumes() {
     );
 }
 
+/// The index has whole names, so `--repo-filter owner/name` finds them. An
+/// index from before 0.6.0 gets them from the clones it has.
+#[test]
+fn index_has_the_owner_of_a_github_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixtures(tmp.path());
+    let home = tmp.path().join("home");
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(args)
+            .env("OSS_SEARCH_HOME", &home)
+            .env_remove("GITHUB_TOKEN")
+            // The made-up GitHub owner is the folder of the fixtures.
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("url.{}/.insteadOf", file_url(tmp.path())))
+            .env("GIT_CONFIG_VALUE_0", "https://github.com/acme/")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let build = ["hotset", "build", "--repos", "acme/fx-alpha,acme/fx-beta", "--no-semantic"];
+    let names = || -> std::collections::BTreeSet<String> {
+        let docs: Vec<Value> = serde_json::from_slice(&std::fs::read(home.join("index/docs.json")).unwrap()).unwrap();
+        docs.iter().map(|d| d["repo"].as_str().unwrap().to_string()).collect()
+    };
+    let whole = ["acme/fx-alpha", "acme/fx-beta"].map(String::from).into();
+    run(&build);
+    assert_eq!(names(), whole);
+    for (filter, found) in [("acme/fx-alpha", true), ("acme/", true), ("acme/fx-beta", false), ("other/fx-alpha", false)] {
+        let (out, _) = run(&["--engine", "hotset", "search-code", "--probe", "hotset_alpha_marker", "--repo-filter", filter]);
+        assert_eq!(out.contains("src/lib.rs"), found, "{filter}: {out}");
+    }
+
+    // As 0.5.3 left it.
+    let state_path = home.join("hotset-state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state["index"]["repos"] = serde_json::json!(["fx-alpha", "fx-beta"]);
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    let old = TrigramIndex::build(vec![("fx-alpha".to_string(), "src/lib.rs".to_string(), b"old".to_vec())]).unwrap();
+    old.save(&home.join("index")).unwrap();
+    let search = ["--engine", "hotset", "search-code", "--probe", "old", "--repo-filter", "acme/fx-alpha"];
+    let (out, _) = run(&search);
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert!(out["partial"] == true && out.to_string().contains("hotset build"), "{out}");
+    let (_, log) = run(&build);
+    assert!(log.contains("[clone] 2/2 up to date"), "{log}");
+    assert_eq!(names(), whole);
+}
+
 #[test]
 fn hotset_build_honors_oss_search_home_env() {
     let tmp = tempfile::tempdir().unwrap();

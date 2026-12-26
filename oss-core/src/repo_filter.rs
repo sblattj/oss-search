@@ -10,14 +10,16 @@ impl RepoFilter {
     /// `None` when the text is neither. Nothing else gets through: a source
     /// would read it as its own search syntax, or ignore it.
     pub fn parse(text: &str) -> Option<Self> {
-        let name = |part: &str| {
-            !part.is_empty()
-                && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        let letter = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        // GitHub has no owner with a dot, so a web address is none.
+        let owner_name = |part: &str| !part.is_empty() && !part.starts_with('-') && part.chars().all(letter);
+        let repo_name = |part: &str| {
+            !matches!(part, "" | "." | "..") && part.chars().all(|c| letter(c) || c == '.')
         };
         let text = text.trim().trim_end_matches('/');
         match text.split_once('/') {
-            None if name(text) => Some(Self::Owner(text.to_string())),
-            Some((owner, repo)) if name(owner) && name(repo) => Some(Self::Repo(text.to_string())),
+            None if owner_name(text) => Some(Self::Owner(text.to_string())),
+            Some((owner, repo)) if owner_name(owner) && repo_name(repo) => Some(Self::Repo(text.to_string())),
             _ => None,
         }
     }
@@ -37,6 +39,21 @@ impl std::fmt::Display for RepoFilter {
         match self {
             Self::Owner(owner) => write!(f, "{owner}/"),
             Self::Repo(name) => write!(f, "{name}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RepoFilter;
+
+    #[test]
+    fn takes_names_that_github_can_have() {
+        for text in ["vercel", "vercel/", " vercel/next.js ", "some_corp/a", "a/_", "a/.github", "A-b/c-", "a/b/"] {
+            assert!(RepoFilter::parse(text).is_some(), "{text}");
+        }
+        for text in ["", "/", "a//b", "a/b/c", "github.com/vercel", "github.com", ".", "-x", "-x/y", "a/.", "a/..", "*/x", "a b"] {
+            assert!(RepoFilter::parse(text).is_none(), "{text}");
         }
     }
 }
