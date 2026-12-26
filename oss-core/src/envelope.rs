@@ -27,10 +27,10 @@ impl BackendStatus {
     }
 }
 
-/// The shorter searches tried after the full one matched nothing.
+/// The shorter searches tried when the full one matched nothing or was too long.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FewerWords {
-    /// The words the results matched; absent when nothing matched at all.
+    /// The shorter search that found results; absent when none did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used: Option<String>,
     /// Every shorter search sent, in order.

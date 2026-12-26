@@ -421,6 +421,7 @@ impl SearchEngine for StubEngine {
         let phrasings: Vec<String> = params
             .query
             .split(';')
+            .chain(params.wordings.iter().map(String::as_str))
             .map(|p| p.trim().to_lowercase())
             .filter(|p| !p.is_empty())
             .collect();

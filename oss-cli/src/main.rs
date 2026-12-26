@@ -28,6 +28,9 @@ enum Command {
     SearchRepos {
         #[arg(long)]
         query: String,
+        /// Another short wording of the same need; up to 3
+        #[arg(long = "wording", value_name = "WORDING")]
+        wordings: Vec<String>,
         #[arg(long)]
         topic: Option<String>,
         #[arg(long, alias = "lang")]
@@ -130,6 +133,7 @@ fn args_for(command: &Command) -> (String, Value) {
     match command {
         Command::SearchRepos {
             query,
+            wordings,
             topic,
             language,
             min_stars,
@@ -141,6 +145,7 @@ fn args_for(command: &Command) -> (String, Value) {
         } => {
             let mut m = serde_json::Map::new();
             m.insert("query".into(), json!(query));
+            put(&mut m, "wordings", (!wordings.is_empty()).then(|| json!(wordings)));
             put(&mut m, "topic", opt_str(topic));
             put(&mut m, "language", opt_str(language));
             put(&mut m, "min_stars", min_stars.map(|v| json!(v)));

@@ -69,7 +69,8 @@ pub fn call_tool(
 }
 
 /// Longest failure detail quoted per source; `backend_status` has more of it.
-const DETAIL_CAP: usize = 160;
+/// Room for every wording of a project search by name, each with its reason.
+const DETAIL_CAP: usize = 340;
 
 /// Say which sources failed, so an empty or short answer is never read as
 /// "there is nothing".

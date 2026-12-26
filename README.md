@@ -147,8 +147,9 @@ opencode — `opencode.json` at the project root:
 grep.app via its MCP endpoint, Sourcegraph, deps.dev, ecosyste.ms, npms.io);
 without it `oss-mcp` serves an offline stub. `oss_search_repos` draws
 candidates from npms.io (npm packages) and GitHub repository search (any
-language) and scores both with the same per-signal model; a GitHub-only repo
-has no dependents signal, so it is scored on stars, recency, and license.
+language) and scores both the same way: 40% is the order the sources answered in
+(mostly GitHub's), the rest is dependents, stars, recency, and license. A
+GitHub-only repo has no dependents signal.
 Without `GITHUB_TOKEN` repository search is limited to 10 requests/min.
 
 How to read an `oss_search_repos` answer:
@@ -162,14 +163,23 @@ How to read an `oss_search_repos` answer:
   Spell out the owner or scope and it leads anyway. A project without an npm
   package counts as having no dependents, but data missing because a source
   failed never makes a project dead.
+- **Several wordings in one call.** Pass `wordings` (up to 3, next to `query`;
+  `--wording` in the CLI) with other short ways to say the same need. All are
+  searched, a project that several of them find ranks higher, and
+  `wordings_matched` says how many did. Only `query` counts for exact names.
+  Each wording costs one GitHub search, a call never makes more than four, and
+  a wording that a source did not search is named in `incomplete`. Without a
+  GitHub token each wording adds about 6 s.
 - **One row per repository.** Further npm packages from the same repo are
   listed in `other_packages` (`response_format: "detailed"`).
 - **`fewer_words`** appears when nothing matched every word. Up to three
   shorter searches run in a fixed order (without filler words, the first half,
   the first two words); `used` says which words the results match. Those
   results are looser matches. Quoted searches, qualifiers, and `NOT`/`OR` are
-  never loosened. A search longer than GitHub accepts (256, counting two extra
-  for every word) starts with the first shorter one that fits.
+  never loosened. With `wordings` fewer of them run, to stay within four
+  GitHub searches. A search longer than GitHub accepts (256, counting two extra
+  for every word) starts with the first shorter one that fits; with `wordings`
+  that one takes the place of the query and is searched next to them.
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
   limit, or ran out of time, and names it. An empty answer with `incomplete`
   does not mean there is nothing. One call takes at most 30 s.

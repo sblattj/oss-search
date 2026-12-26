@@ -67,6 +67,15 @@ fn mcp_call(name: &str, args: Value) -> Value {
 }
 
 #[test]
+fn search_repos_passes_every_wording_on() {
+    let cli = run_cli(&["search-repos", "--query", "pool", "--wording", "calendar", "--wording", "queue"]);
+    let exp = expected("oss_search_repos", json!({"query": "pool", "wordings": ["calendar", "queue"]}));
+    assert_eq!(cli, exp);
+    let one = run_cli(&["search-repos", "--query", "pool"]);
+    assert!(cli["total"].as_u64() > one["total"].as_u64(), "the other wordings add rows");
+}
+
+#[test]
 fn search_repos_snapshot_matches_dispatch() {
     let cli = run_cli(&[
         "search-repos",

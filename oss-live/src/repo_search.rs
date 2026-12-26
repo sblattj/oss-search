@@ -4,13 +4,15 @@
 //! candidates of one repository become one row, and everything is scored by
 //! oss-rank's `Ranker` with the per-signal contribution map on every row.
 //!
-//! How GitHub-only candidates are scored: the GitHub payload supplies stars,
-//! forks, last push, archived and license, so they get real popularity,
-//! maintenance and license contributions. They have no registry data, so
-//! `dependents` is 0 (and centrality is 0 for every row: there is no
-//! dependency graph here). The ranking model is unchanged; a GitHub-only
-//! repo therefore cannot outrank an equally healthy package that other
-//! packages depend on, which is the intended "load-bearing" bias.
+//! The score has two parts. One is the ranker's signals: dependents, stars
+//! and forks, maintenance, license (see [`signal_weights`]). GitHub-only
+//! candidates have no registry data, so their `dependents` is 0. The other is
+//! the order the sources answered in, mostly GitHub's (see [`order_score`]):
+//! they read the README and topics, which no signal here does.
+//!
+//! One call may carry several wordings of a need. Each is searched, and a
+//! project that several of them find gets a share from each. A wording a
+//! source did not answer is named in the answer.
 //!
 //! Exact names (fitness order only) come before that score, see [`NameMatch`].
 //!
@@ -19,8 +21,9 @@
 //! words it used. A failed source never triggers a retry: it marks the answer
 //! as incomplete instead. One deadline covers the whole call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use oss_core::shorten;
 use oss_core::BackendStatus;
 use oss_core::EngineOutput;
 use oss_core::FewerWords;
@@ -30,11 +33,11 @@ use oss_facade::{
     BackendClient, EcosystemsPackageMeta, EcosystemsRepoMeta, Filters, GitHubRepoHit, Hit,
     RepoSearchFilters, RepoSort,
 };
-use oss_rank::{Candidate, CandidateSource, RankResult, RepoSignals};
+use oss_rank::{Candidate, CandidateSource, RankResult, RankerConfig, RepoSignals};
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
-use crate::shorter_search::{is_deliberate, shorter_searches};
+use crate::shorter_search::{is_deliberate, shorter_searches, MAX_SHORTER};
 use crate::status;
 use crate::util::{
     activity, days_since, is_known_forge, license_class, repo_from_link, star_tier,
@@ -46,6 +49,8 @@ const NPM_REGISTRY: &str = "npmjs.org";
 /// Cap on ecosyste.ms enrichment candidates per search (2 lookups each),
 /// staying far below the 5000/hour budget.
 const MAX_ENRICHED: usize = 12;
+/// Cap on npm packages one call ranks, over all wordings.
+const MAX_NPM_ROWS: usize = 25;
 /// GitHub answers 422 to a longer search; see `fits_github` for what counts.
 const GITHUB_MAX_CHARS: usize = 256;
 
@@ -57,6 +62,53 @@ enum NameMatch {
     /// The search is a scoped package's name without its scope.
     Scoped,
     None,
+}
+
+/// What the sources' own order counts for in a score that adds up to 1. The
+/// rest is [`signal_weights`]. Tuned on recorded answers; nearby values rank
+/// the same projects first.
+const GITHUB_ORDER: f64 = 0.3;
+const NPMS_ORDER: f64 = 0.1;
+
+/// The place (from 0) that is worth half of the first place.
+const HALF_WAY: f64 = 5.0;
+
+/// The ranker's weights for a live search. Centrality, awesome lists and
+/// Hacker News have no live source, so they get no weight instead of taking
+/// points nobody can earn.
+pub(crate) fn signal_weights() -> RankerConfig {
+    RankerConfig {
+        weight_centrality: 0.0,
+        weight_awesome_list: 0.0,
+        weight_hn_mentions: 0.0,
+        weight_dependents: 0.17,
+        weight_popularity: 0.22,
+        weight_maintenance: 0.13,
+        weight_quality: 0.08,
+        ..Default::default()
+    }
+}
+
+/// One place in one source's answer to one wording, both counted from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    wording: usize,
+    at: usize,
+}
+
+/// How high a source put a project, from 0 (not at all) to 1 (first for every
+/// wording). Each wording adds its share, so a project several wordings agree
+/// on beats one that only a single wording put just as high. `asked` counts
+/// the wordings this source answered.
+fn order_score(places: &[Place], asked: usize) -> f64 {
+    let mut best: BTreeMap<usize, usize> = BTreeMap::new();
+    for p in places {
+        let at = best.entry(p.wording).or_insert(p.at);
+        *at = p.at.min(*at);
+    }
+    // Folded from 0.0: an empty `sum` is -0.0, and that would show.
+    let sum = best.values().fold(0.0, |sum, &at| sum + HALF_WAY / (HALF_WAY + at as f64));
+    sum / asked.max(1) as f64
 }
 
 struct CandidateRow {
@@ -73,6 +125,9 @@ struct CandidateRow {
     /// `(host, owner/name)` of the repository, if any source knows it.
     repo: Option<(String, String)>,
     sources: Vec<&'static str>,
+    /// Where npms.io and GitHub put it in their own answers.
+    npms_places: Vec<Place>,
+    github_places: Vec<Place>,
     rank: Option<RankResult>,
     /// Past the lookup cap: nobody asked for its dependents and stars.
     skipped: bool,
@@ -194,7 +249,27 @@ fn is_dead_namesake(row: &CandidateRow) -> bool {
         || (dependents == 0 && stars_under(10))
 }
 
-fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
+/// Named like the search, but not allowed to win on that name. A source that
+/// puts it high does so for the same name, so its place says nothing either.
+fn is_refused_namesake(row: &CandidateRow, wanted: &str) -> bool {
+    name_match(row, wanted) == NameMatch::None && bare_name_match(row, wanted) != NameMatch::None
+}
+
+/// What to look up first: packages named like the search, then one package of
+/// each repository named like it.
+fn lookup_keys<'a>(hits: impl Iterator<Item = &'a Hit>, wanted: &str) -> Vec<(NameMatch, bool)> {
+    let mut seen = HashSet::new();
+    hits.map(|hit| {
+        let named = repo_of(None, None, Some(hit)).is_some_and(|repo| {
+            let full = repo.1.to_lowercase();
+            (full == wanted || full.rsplit('/').next() == Some(wanted)) && seen.insert(repo_key(&repo))
+        });
+        (package_match(hit.repo.as_deref().unwrap_or(""), wanted), !named)
+    })
+    .collect()
+}
+
+fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let mut best = NameMatch::None;
     for package in row.package.iter().chain(&row.other_packages) {
         best = best.min(package_match(package, wanted));
@@ -207,6 +282,11 @@ fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
             best = NameMatch::Exact;
         }
     }
+    best
+}
+
+fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
+    let best = bare_name_match(row, wanted);
     // Owner or scope spelled out: there is only one such project, dead or not.
     let spelled_out = wanted.contains('/') && best == NameMatch::Exact;
     let unchecked = row.skipped && row.package_meta.is_none() && row.repo_meta.is_none();
@@ -260,7 +340,7 @@ fn fingerprint(params: &SearchReposParams) -> String {
     let text = format!(
         "{}\n{:?}\n{:?}\n{:?}\n{:?}",
         params.query, params.language, params.min_stars, params.topic, params.sort
-    );
+    ) + &params.wordings.iter().map(|w| format!("\n{w}")).collect::<String>();
     // FNV-1a: the same in every build, unlike the std hasher.
     let hash = text
         .bytes()
@@ -295,7 +375,7 @@ fn parse_cursor(
             ),
             input: input.clone(),
             correction:
-                "pass the next_cursor value unmodified, together with the same query it came from"
+                "pass the next_cursor value unmodified, together with the same query, wordings and filters it came from"
                     .into(),
         });
     };
@@ -362,22 +442,41 @@ fn fewer_words(sent: &[String], found: &Found, too_long: bool) -> FewerWords {
 
 pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
-    let steps = shorter_searches(&params.query);
+    let mut asked = wordings(params);
+    let mut steps = shorter_searches(&params.query);
+    // A query GitHub would reject is replaced by its first shorter form that
+    // fits: next to the other wordings, or alone as the first step.
+    let fitting = steps.iter().position(|s| fits_github(s)).filter(|_| !fits_github(&asked[0]));
+    let too_long = fitting.is_some();
+    let mut replaced: Option<String> = None;
+    if let Some(at) = fitting.filter(|_| asked.len() > 1) {
+        asked[0] = steps.remove(at);
+        steps.drain(..at);
+        let short = asked[0].clone();
+        let mut at = 0;
+        asked.retain(|w| {
+            at += 1;
+            at == 1 || !same_words(w, &short)
+        });
+        replaced = Some(short);
+    }
+    // A wording that is searched anyway need not be searched again.
+    steps.retain(|s| !asked.iter().any(|w| same_words(s, w)));
+    // Every wording and every shorter search is one GitHub search; together
+    // they stay within what one call may cost.
+    steps.truncate((1 + MAX_SHORTER).saturating_sub(asked.len()));
     let (offset, first) = parse_cursor(params, &steps, &input)?;
     let deadline = Instant::now() + inner.repo_search_deadline;
 
     // Step 0 is the search as typed; a cursor stays on the step it came from.
-    // A text GitHub would reject starts at the first shorter search that fits.
-    let too_long = !fits_github(&params.query) && steps.iter().any(|s| fits_github(s));
-    let first = if first == 0 && too_long {
-        1 + steps.iter().position(|s| fits_github(s)).unwrap_or(0)
-    } else {
-        first
+    let first = match fitting {
+        Some(at) if first == 0 && replaced.is_none() => 1 + at,
+        _ => first,
     };
     let mut step = first;
     let mut lookups = Lookups::default();
     let mut found = loop {
-        let words = if step == 0 { &params.query } else { &steps[step - 1] };
+        let words = if step == 0 { &asked } else { &steps[step - 1..step] };
         let found = search_once(inner, params, words, deadline, &mut lookups).await;
         let answered_nothing = found.rows.is_empty() && !found.partial;
         if !answered_nothing || params.cursor.is_some() || step == steps.len() {
@@ -386,17 +485,31 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         step += 1;
     };
 
-    let fewer_words =
-        (step > 0).then(|| fewer_words(&steps[first.max(1) - 1..step], &found, too_long));
+    let fewer_words = match (&replaced, step) {
+        (None, 0) => None,
+        (Some(short), 0) => Some(FewerWords {
+            used: found.rows.iter().any(found_by_query).then(|| short.clone()),
+            tried: vec![short.clone()],
+            note: format!(
+                "The query is longer than GitHub accepts, so `{short}` was searched in its place, next to the other wordings."
+            ),
+        }),
+        _ => {
+            // A later page sends only the search it belongs to.
+            let mut sent: Vec<String> = replaced.into_iter().filter(|_| first == 0).collect();
+            sent.extend_from_slice(&steps[first.max(1) - 1..step]);
+            Some(fewer_words(&sent, &found, too_long))
+        }
+    };
 
     // Page over the final ordered list.
     let total = found.rows.len();
     let start = offset.min(total);
     let end = start.saturating_add(params.limit as usize).min(total);
-    let wanted = params.query.trim().to_lowercase();
+    let wanted = wanted_name(params);
     let page: Vec<Value> = found.rows[start..end]
         .iter()
-        .map(|r| row_json(r, name_match(r, &wanted)))
+        .map(|r| row_json(r, name_match(r, &wanted), if step == 0 { asked.len() } else { 1 }))
         .collect();
     // Only rows this call can really page to; more matches upstream are noted
     // in the source's status.
@@ -420,10 +533,132 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     })
 }
 
+/// Found by the query itself, not only by the other wordings.
+fn found_by_query(row: &CandidateRow) -> bool {
+    row.npms_places.iter().chain(&row.github_places).any(|p| p.wording == 0)
+}
+
+fn same_words(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// The query and the other wordings, each once.
+fn wordings(params: &SearchReposParams) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for text in std::iter::once(&params.query).chain(&params.wordings) {
+        if !all.iter().any(|t| same_words(t, text)) {
+            all.push(text.clone());
+        }
+    }
+    all
+}
+
+/// The name a project must have to count as asked for by name. Only the query
+/// can be one: the other wordings describe a need, and a project that happens
+/// to be called `queue` is not the answer to that.
+fn wanted_name(params: &SearchReposParams) -> String {
+    params.query.trim().to_lowercase()
+}
+
+/// One source's answer to one wording.
+struct Answer<H> {
+    hits: Vec<H>,
+    has_more: bool,
+    /// What went wrong. With `down` nothing was searched at all.
+    trouble: Option<String>,
+    down: bool,
+    notes: Vec<String>,
+}
+
+impl<H> Answer<H> {
+    fn down(reason: String) -> Self {
+        Answer { hits: Vec::new(), has_more: false, trouble: Some(reason), down: true, notes: Vec::new() }
+    }
+
+    fn new(status: oss_facade::Status, hits: Vec<H>, has_more: bool, notes: Vec<String>) -> Self {
+        let trouble = match status {
+            oss_facade::Status::Unavailable { reason } => return Self::down(reason),
+            oss_facade::Status::Degraded { reason } => Some(reason),
+            oss_facade::Status::Ok => None,
+        };
+        Answer { hits, has_more, trouble, down: false, notes }
+    }
+}
+
+const TOO_LONG: &str = "not asked: the search is longer than it accepts, use fewer words";
+
+/// One status for a source over all wordings; it names the wordings that were
+/// not searched, so the caller knows whose agreement is missing.
+fn source_status<H>(
+    backend: &str,
+    words: &[String],
+    answers: &[Answer<H>],
+    fine: Option<String>,
+) -> BackendStatus {
+    let Some(why) = answers.iter().find_map(|a| a.trouble.clone()) else {
+        return match fine {
+            Some(detail) => status::ok_with(backend, detail),
+            None => status::ok(backend),
+        };
+    };
+    // One part per reason, wordings that were not searched first.
+    let mut parts: Vec<(bool, &str, Vec<String>)> = Vec::new();
+    for down in [true, false] {
+        for (word, answer) in words.iter().zip(answers).filter(|(_, a)| a.down == down) {
+            let Some(reason) = answer.trouble.as_deref() else { continue };
+            let name = shorten(word, 19);
+            match parts.iter_mut().find(|p| p.0 == down && p.1 == reason) {
+                Some(part) => part.2.push(name),
+                None => parts.push((down, reason, vec![name])),
+            }
+        }
+    }
+    let all_down = answers.iter().all(|a| a.down);
+    let text = if answers.len() == 1 || (all_down && parts.len() == 1) {
+        why
+    } else {
+        // Names and reasons are cut one by one, so that every wording is named
+        // and every reason shows. All parts together take at most about 330
+        // characters: four names 112, and around each reason 24.
+        let room = 218 / parts.len() - 24;
+        let part = |(down, reason, names): &(bool, &str, Vec<String>)| {
+            let label = if *down { "not searched" } else { "cut short" };
+            format!("{label}: {} ({})", quoted(names), shorten(reason, room))
+        };
+        parts.iter().map(part).collect::<Vec<_>>().join("; ")
+    };
+    if all_down {
+        status::unavailable(backend, text)
+    } else {
+        status::degraded(backend, text)
+    }
+}
+
+/// All hits of a source, each project once, with its places. The one with
+/// the best places over all wordings comes first.
+fn merge_answers<H: Clone>(
+    answers: &[Answer<H>],
+    key: impl Fn(&H) -> String,
+) -> Vec<(H, Vec<Place>)> {
+    let mut merged: Vec<(H, Vec<Place>)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (wording, answer) in answers.iter().enumerate() {
+        for (at, hit) in answer.hits.iter().enumerate() {
+            let i = *seen.entry(key(hit)).or_insert_with(|| {
+                merged.push((hit.clone(), Vec::new()));
+                merged.len() - 1
+            });
+            merged[i].1.push(Place { wording, at });
+        }
+    }
+    merged.sort_by(|a, b| order_score(&b.1, 1).total_cmp(&order_score(&a.1, 1)));
+    merged
+}
+
 async fn search_once(
     inner: &Inner,
     params: &SearchReposParams,
-    words: &str,
+    words: &[String],
     deadline: Instant,
     lookups: &mut Lookups,
 ) -> Found {
@@ -449,79 +684,86 @@ async fn search_once(
         },
         limit: Some(pool),
     };
-    let gh_words = github_text(words);
-    let (npms_resp, gh_resp) = tokio::join!(
-        timeout_at(deadline, inner.npms.search_code(words, &npms_filters)),
+    // Each source answers one wording after the other; the query goes first,
+    // so a limit hits the other wordings before it.
+    let (npms_answers, gh_answers) = tokio::join!(
         async {
-            if fits_github(words) {
-                Some(timeout_at(deadline, inner.github.search_repos(&gh_words, &gh_filters)).await)
-            } else {
-                None
+            let mut answers: Vec<Answer<Hit>> = Vec::new();
+            for text in words {
+                let asked = inner.npms.search_code(text, &npms_filters);
+                answers.push(match timeout_at(deadline, asked).await {
+                    Err(_) => Answer::down(timed_out()),
+                    Ok(Err(e)) => Answer::down(e.to_string()),
+                    Ok(Ok(mut r)) => {
+                        r.hits.retain(|h| h.repo.as_deref().is_some_and(|n| !n.is_empty()));
+                        Answer::new(r.status, r.hits, r.has_more, Vec::new())
+                    }
+                });
             }
+            answers
+        },
+        async {
+            let mut answers: Vec<Answer<GitHubRepoHit>> = Vec::new();
+            for text in words {
+                if !fits_github(text) {
+                    answers.push(Answer::down(TOO_LONG.to_string()));
+                    continue;
+                }
+                let text = github_text(text);
+                let asked = inner.github.search_repos(&text, &gh_filters);
+                answers.push(match timeout_at(deadline, asked).await {
+                    Err(_) => Answer::down(timed_out()),
+                    Ok(Err(e)) => Answer::down(e.to_string()),
+                    Ok(Ok(r)) => Answer::new(r.status, r.hits, r.has_more, r.warnings),
+                });
+            }
+            answers
         },
     );
 
-    let npms_down = |reason: String| (Vec::new(), false, status::unavailable("npms.io", reason), true);
-    let (mut npms_hits, npms_has_more, npms_status, npms_failed) = match npms_resp {
-        Err(_) => npms_down(timed_out()),
-        Ok(Err(e)) => npms_down(e.to_string()),
-        Ok(Ok(resp)) => match resp.status {
-            oss_facade::Status::Unavailable { reason } => npms_down(reason),
-            oss_facade::Status::Degraded { reason } => (
-                resp.hits,
-                resp.has_more,
-                status::degraded("npms.io", reason),
-                true,
-            ),
-            oss_facade::Status::Ok => {
-                let st = if let Some(lang) = &params.language {
-                    status::ok_with(
-                        "npms.io",
-                        format!(
-                            "language filter `{lang}` applied from ecosyste.ms repository metadata where known"
-                        ),
-                    )
-                } else if params.topic.is_some() {
-                    status::ok_with(
-                        "npms.io",
-                        "topic filter is not supported by npms.io search; applied to GitHub results only",
-                    )
-                } else {
-                    status::ok("npms.io")
-                };
-                (resp.hits, resp.has_more, st, false)
-            }
-        },
+    let npms_note = if let Some(lang) = &params.language {
+        Some(format!(
+            "language filter `{lang}` applied from ecosyste.ms repository metadata where known"
+        ))
+    } else {
+        params.topic.as_ref().map(|_| {
+            "topic filter is not supported by npms.io search; applied to GitHub results only".to_string()
+        })
     };
+    let npms_status = source_status("npms.io", words, &npms_answers, npms_note);
+    let npms_failed = npms_answers.iter().any(|a| a.trouble.is_some());
+    // The first page of every wording is merged; what a call looks at stays
+    // bounded, however many wordings it has.
+    let npms_merged = merge_answers(&npms_answers, |h| h.repo.clone().unwrap_or_default());
+    let npms_has_more = npms_answers.iter().any(|a| a.has_more) || npms_merged.len() > MAX_NPM_ROWS;
+    // The package named like the search must survive the cut.
+    let wanted = wanted_name(params);
+    let keys = lookup_keys(npms_merged.iter().map(|(h, _)| h), &wanted);
+    let mut keyed: Vec<_> = keys.into_iter().zip(npms_merged).collect();
+    keyed.sort_by_key(|(key, _)| *key);
+    let mut npms_merged: Vec<_> = keyed.into_iter().map(|(_, hit)| hit).collect();
+    npms_merged.truncate(MAX_NPM_ROWS);
+    let (mut npms_hits, mut npms_places): (Vec<Hit>, Vec<Vec<Place>>) = npms_merged.into_iter().unzip();
 
-    let gh_down = |reason: String| (Vec::new(), false, status::unavailable("github", reason), true);
-    let (gh_hits, gh_has_more, gh_status, gh_failed) = match gh_resp {
-        None => gh_down("not asked: the search is longer than it accepts, use fewer words".to_string()),
-        Some(Err(_)) => gh_down(timed_out()),
-        Some(Ok(Err(e))) => gh_down(e.to_string()),
-        Some(Ok(Ok(resp))) => match resp.status {
-            oss_facade::Status::Unavailable { reason } => gh_down(reason),
-            oss_facade::Status::Degraded { reason } => (
-                resp.hits,
-                resp.has_more,
-                status::degraded("github", reason),
-                true,
-            ),
-            oss_facade::Status::Ok => {
-                let st = if resp.warnings.is_empty() {
-                    status::ok("github")
-                } else {
-                    status::ok_with("github", resp.warnings.join("; "))
-                };
-                (resp.hits, resp.has_more, st, false)
-            }
-        },
+    let mut gh_notes: Vec<String> = Vec::new();
+    for note in gh_answers.iter().flat_map(|a| &a.notes) {
+        if !gh_notes.contains(note) {
+            gh_notes.push(note.clone());
+        }
+    }
+    let gh_note = (!gh_notes.is_empty()).then(|| gh_notes.join("; "));
+    let gh_status = source_status("github", words, &gh_answers, gh_note);
+    let gh_failed = gh_answers.iter().any(|a| a.trouble.is_some());
+    let gh_has_more = gh_answers.iter().any(|a| a.has_more);
+    let gh_hits = merge_answers(&gh_answers, |h| h.full_name.to_lowercase());
+    let answered = |downs: Vec<bool>| downs.iter().filter(|down| !**down).count();
+    let asked = Asked {
+        npms: answered(npms_answers.iter().map(|a| a.down).collect()),
+        github: answered(gh_answers.iter().map(|a| a.down).collect()),
     };
 
     let npms_status = note_more(npms_status, npms_has_more);
     let gh_status = note_more(gh_status, gh_has_more);
-    npms_hits.retain(|h| h.repo.as_deref().is_some_and(|n| !n.is_empty()));
-    let wanted = params.query.trim().to_lowercase();
 
     // Lookups against ecosyste.ms: sequential, bounded, one per package and
     // one per repository. `failed` counts packages with a failed lookup.
@@ -538,6 +780,7 @@ async fn search_once(
     {
         match timeout_at(deadline, inner.ecosystems.package_metadata(NPM_REGISTRY, &wanted)).await {
             Ok(Ok(Some(meta))) => {
+                npms_places.push(Vec::new());
                 npms_hits.push(Hit {
                     backend: "ecosyste.ms",
                     repo: Some(wanted.clone()),
@@ -567,6 +810,7 @@ async fn search_once(
     // Packages named like the search are looked up first, so the cap cannot
     // leave them without the data that tells a live project from a dead one.
     let mut order: Vec<usize> = (0..npms_hits.len()).collect();
+    // Repositories named like it already come next, from the cut above.
     order.sort_by_key(|&i| package_match(npms_hits[i].repo.as_deref().unwrap_or(""), &wanted));
     // Filters and sorts on stars, language or age need the data of every row
     // (at most 25); the fitness order can live with the first ones.
@@ -594,6 +838,8 @@ async fn search_once(
             } else {
                 vec!["npms.io"]
             },
+            npms_places: std::mem::take(&mut npms_places[i]),
+            github_places: Vec::new(),
             rank: None,
             skipped: !order.contains(&i),
             package_unknown: false,
@@ -665,7 +911,11 @@ async fn search_once(
     }
     // Rows past the cap get what is already known about their repository, so a
     // renamed one still meets its other packages under one name.
+    let key_of = |row: &CandidateRow| row.repo.as_ref().map(repo_key);
+    let checked: HashSet<_> = rows.iter().filter(|r| !r.skipped).filter_map(key_of).collect();
     for row in rows.iter_mut().filter(|r| r.skipped) {
+        // Nobody asked how many packages depend on this project.
+        row.package_unknown = !key_of(row).is_some_and(|k| checked.contains(&k));
         let known = row.repo.as_ref().and_then(|r| repos.get(&repo_key(r)));
         if let Some(Ok(Some(meta))) = known {
             row.repo = repo_of(None, Some(meta), None).or(row.repo.take());
@@ -673,7 +923,9 @@ async fn search_once(
         }
     }
     let why = first_error.unwrap_or_default();
-    let eco_status = if npms_failed && gh_failed && gh_hits.is_empty() && looked_up == 0 {
+    let nobody_answered = npms_answers.iter().all(|a| a.trouble.is_some())
+        && gh_answers.iter().all(|a| a.trouble.is_some());
+    let eco_status = if nobody_answered && gh_hits.is_empty() && looked_up == 0 {
         status::unavailable("ecosyste.ms", "skipped: no candidates to enrich")
     } else if failed == 0 && npms_hits.len() > order.len() {
         status::ok_with(
@@ -700,17 +952,18 @@ async fn search_once(
     // Merge GitHub hits: a repo already present as an npm candidate gains the
     // GitHub source and fresh signals; anything else becomes a GitHub-only
     // candidate.
-    for gh in &gh_hits {
+    for (gh, places) in gh_hits {
         let repo = ("github.com".to_string(), gh.full_name.clone());
         let key = repo_key(&repo);
         if let Some(row) = rows
             .iter_mut()
             .find(|r| r.repo.as_ref().is_some_and(|r| repo_key(r) == key))
         {
-            row.repo_meta = Some(merge_github(row.repo_meta.take(), gh));
+            row.repo_meta = Some(merge_github(row.repo_meta.take(), &gh));
             if !row.sources.contains(&"github") {
                 row.sources.push("github");
             }
+            row.github_places.extend(places);
             continue;
         }
         rows.push(CandidateRow {
@@ -721,17 +974,20 @@ async fn search_once(
             npm_license: None,
             npms_score: None,
             package_meta: None,
-            repo_meta: Some(merge_github(None, gh)),
+            repo_meta: Some(merge_github(None, &gh)),
             repo: Some(repo),
             sources: vec!["github"],
+            npms_places: Vec::new(),
+            github_places: places,
             rank: None,
             skipped: false,
-            // With npms.io down nobody knows whether it has a package.
-            package_unknown: npms_failed,
+            // Without an answer to the search itself nobody knows whether it
+            // has a package of that name; the other wordings don't matter.
+            package_unknown: npms_answers.first().is_some_and(|a| a.trouble.is_some()),
         });
     }
 
-    rank_and_filter(inner, params, &wanted, &mut rows);
+    rank_and_filter(inner, params, &wanted, asked, &mut rows);
     Found {
         rows,
         partial: npms_failed || gh_failed || failed > 0,
@@ -784,6 +1040,7 @@ fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> 
             let mut row = group.remove(lead);
             for other in group {
                 row.other_packages.extend(other.package);
+                row.npms_places.extend(other.npms_places);
                 row.package_unknown |= other.package_unknown;
                 if row.repo_meta.is_none() {
                     row.repo_meta = other.repo_meta;
@@ -794,14 +1051,35 @@ fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> 
         .collect()
 }
 
+/// How many wordings each source answered.
+#[derive(Clone, Copy)]
+struct Asked {
+    npms: usize,
+    github: usize,
+}
+
+/// Add the sources' own order to a signal score. The contributions still sum
+/// to the score, and the maintenance gate covers all of it.
+fn add_source_order(rank: &mut RankResult, github: f64, npms: f64) {
+    let c = &mut rank.contributions;
+    for never_known in ["centrality", "awesome_list", "hn_mentions", "maintenance_gate"] {
+        c.remove(never_known);
+    }
+    c.insert("github_order".into(), github);
+    c.insert("npms_order".into(), npms);
+    let whole: f64 = c.values().sum();
+    c.insert("maintenance_gate".into(), whole * (rank.maintenance_gate - 1.0));
+    rank.score = c.values().sum();
+}
+
 fn rank_and_filter(
     inner: &Inner,
     params: &SearchReposParams,
     wanted: &str,
+    asked: Asked,
     rows: &mut Vec<CandidateRow>,
 ) {
-    // Score each row with the ranker (centrality 0: no dependency graph here
-    // — the contribution map shows that honestly), then order by fitness.
+    // Score each row with the ranker, add the sources' order, sort by both.
     for row in rows.iter_mut() {
         let repo_url = row
             .repo_meta
@@ -817,7 +1095,14 @@ fn rank_and_filter(
         let cand = Candidate::new(repo_url)
             .with_signals(signals_for(row))
             .with_source(CandidateSource::RegistrySearch);
-        row.rank = Some(inner.ranker.score(&cand));
+        let mut rank = inner.ranker.score(&cand);
+        let known = f64::from(!is_refused_namesake(row, wanted));
+        add_source_order(
+            &mut rank,
+            known * GITHUB_ORDER * order_score(&row.github_places, asked.github),
+            known * NPMS_ORDER * order_score(&row.npms_places, asked.npms),
+        );
+        row.rank = Some(rank);
     }
     rows.sort_by(|a, b| {
         let (ra, rb) = (a.rank.as_ref().unwrap(), b.rank.as_ref().unwrap());
@@ -868,7 +1153,7 @@ fn rank_and_filter(
     }
 }
 
-fn row_json(row: &CandidateRow, name_match: NameMatch) -> Value {
+fn row_json(row: &CandidateRow, name_match: NameMatch, asked: usize) -> Value {
     // rows and ranked come from the same candidate list, so every row has a
     // rank; the fallback only exists for structural safety.
     let rank = row.rank.clone().unwrap_or(RankResult {
@@ -937,8 +1222,40 @@ fn row_json(row: &CandidateRow, name_match: NameMatch) -> Value {
         NameMatch::Scoped => out["name_match"] = json!("scoped"),
         NameMatch::None => {}
     }
+    if asked > 1 {
+        let mut by: Vec<usize> =
+            row.npms_places.iter().chain(&row.github_places).map(|p| p.wording).collect();
+        by.sort_unstable();
+        by.dedup();
+        out["wordings_matched"] = json!(by.len());
+    }
     if !row.other_packages.is_empty() {
         out["other_packages"] = json!(row.other_packages);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_counts_less_the_lower_it_is_and_wordings_add_up() {
+        let at = |wording, at| Place { wording, at };
+        assert_eq!(order_score(&[], 2), 0.0);
+        assert_eq!(order_score(&[at(0, 0)], 1), 1.0);
+        assert_eq!(order_score(&[at(0, HALF_WAY as usize)], 1), 0.5);
+        assert_eq!(order_score(&[at(0, 0), at(1, 0)], 2), 1.0);
+        assert!(order_score(&[at(0, 2), at(1, 2)], 2) > order_score(&[at(0, 0)], 2));
+        // Two packages of one repository in one answer are not two wordings.
+        assert_eq!(order_score(&[at(0, 5), at(0, 0)], 2), order_score(&[at(0, 0)], 2));
+    }
+
+    #[test]
+    fn the_weights_add_up_to_one() {
+        let w = signal_weights();
+        let signals =
+            w.weight_dependents + w.weight_popularity + w.weight_maintenance + w.weight_quality;
+        assert!((signals + GITHUB_ORDER + NPMS_ORDER - 1.0).abs() < 1e-9);
+    }
 }

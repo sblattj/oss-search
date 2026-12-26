@@ -943,3 +943,421 @@ async fn a_failed_lookup_of_one_package_does_not_make_its_project_dead() {
     assert_eq!(repos(&out)[0], "acme/zorblat", "zorb-core may have thousands of dependents");
     assert_eq!(out["partial"], json!(true));
 }
+
+// ------------------------------------------- 6. source order, several wordings
+
+#[tokio::test]
+async fn the_order_of_github_decides_between_equal_projects() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let hits = ["zed/right", "mid/other", "acme/last"].map(|r| gh_repo(r, 50, false));
+    github(&server, "quux parser", hits.to_vec()).await;
+
+    let out = search(&server, json!({"query": "quux parser"})).await;
+
+    assert_eq!(repos(&out), ["zed/right", "mid/other", "acme/last"]);
+}
+
+#[tokio::test]
+async fn scores_a_live_search_never_has_are_not_counted_or_shown() {
+    let server = MockServer::start().await;
+    npms(&server, &[("zorblat-kit", "https://github.com/acme/kit")]).await;
+    package(&server, "zorblat-kit", 700, "https://github.com/acme/kit").await;
+    repo_meta(&server, "acme/kit", 900).await;
+    github(&server, "quux parser", vec![gh_repo("acme/kit", 900, true)]).await;
+
+    let out = search(&server, json!({"query": "quux parser"})).await;
+
+    let row = &out["results"][0];
+    let parts = row["contributions"].as_object().unwrap();
+    for gone in ["centrality", "awesome_list", "hn_mentions"] {
+        assert!(!parts.contains_key(gone), "{gone}: {row}");
+    }
+    let sum: f64 = parts.values().map(|v| v.as_f64().unwrap()).sum();
+    let score = row["score"].as_f64().unwrap();
+    assert!((sum - score).abs() < 1e-4, "the parts still add up: {sum} {score}");
+}
+
+#[tokio::test]
+async fn a_project_several_wordings_find_beats_one_found_once() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let (first_a, first_b, both) =
+        (gh_repo("aaa/once", 50, false), gh_repo("bbb/once", 50, false), gh_repo("zed/both", 50, false));
+    github(&server, "quux parser", vec![first_a, both.clone()]).await;
+    github(&server, "read quux", vec![first_b, both]).await;
+
+    let out = search(&server, json!({"query": "quux parser", "wordings": ["read quux"]})).await;
+
+    assert_eq!(repos(&out), ["zed/both", "aaa/once", "bbb/once"], "{out}");
+    assert_eq!(out["results"][0]["wordings_matched"], json!(2));
+    assert_eq!(out["results"][1]["wordings_matched"], json!(1));
+    assert_eq!(out["partial"], json!(false));
+
+    let one = search(&server, json!({"query": "quux parser"})).await;
+    assert!(one["results"][0].get("wordings_matched").is_none(), "one wording: nothing to agree on");
+}
+
+#[tokio::test]
+async fn only_the_query_can_be_a_name() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let (namesake, right) = (gh_repo("aaa/quux", 50, false), gh_repo("zed/right", 50, false));
+    github(&server, "quux parser", vec![right.clone()]).await;
+    github(&server, "quux", vec![right, namesake]).await;
+
+    let out = search(&server, json!({"query": "quux parser", "wordings": ["quux"]})).await;
+    assert_eq!(repos(&out), ["zed/right", "aaa/quux"]);
+    assert!(out["results"][1].get("name_match").is_none(), "{out}");
+}
+
+#[tokio::test]
+async fn a_wording_github_did_not_answer_is_named() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "quux parser", vec![gh_repo("acme/quuxer", 50, false)]).await;
+    Mock::given(method("GET"))
+        .and(path("/search/repositories"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        .with_priority(100)
+        .mount(&server)
+        .await;
+
+    let out = search(
+        &server,
+        json!({"query": "quux parser", "wordings": ["read quux", "quux reader"]}),
+    )
+    .await;
+
+    assert_eq!(repos(&out), ["acme/quuxer"], "the wording that worked still counts");
+    assert_eq!(out["partial"], json!(true));
+    let text = out["incomplete"].as_str().unwrap();
+    assert!(text.contains("`read quux`") && text.contains("`quux reader`"), "{text}");
+    assert!(!text.contains("`quux parser`"), "{text}");
+    assert_eq!(
+        github_queries(&server).await,
+        ["quux parser", "read quux"],
+        "after a rate limit GitHub is left alone"
+    );
+}
+
+#[tokio::test]
+async fn one_call_never_costs_more_than_four_github_searches() {
+    for (wordings, sent) in [
+        (json!(["quux b", "quux c", "quux d"]), 4),
+        (json!(["quux b"]), 4),
+        (json!(["Zorblat File Format Parser "]), 3), // the query again: searched once
+    ] {
+        let server = MockServer::start().await;
+        npms(&server, &[]).await;
+        github_otherwise_empty(&server).await;
+        let args = json!({"query": "zorblat file format parser", "wordings": wordings});
+        let out = search(&server, args).await;
+        assert_eq!(repos(&out).len(), 0);
+        assert_eq!(github_queries(&server).await.len(), sent, "{wordings}");
+    }
+}
+
+#[tokio::test]
+async fn a_cursor_belongs_to_its_wordings() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let hits = vec![gh_repo("acme/one", 90, false), gh_repo("acme/two", 10, false)];
+    github(&server, "zorblat parser", hits).await;
+    github_otherwise_empty(&server).await;
+    let args = json!({"query": "zorblat file format parser", "wordings": ["quux"], "limit": 1});
+    let first = search(&server, args.clone()).await;
+    let mut next = args;
+    next["cursor"] = first["next_cursor"].clone();
+    assert_eq!(repos(&search(&server, next.clone()).await), ["acme/two"]);
+
+    next["wordings"] = json!(["other"]);
+    let engine = LiveEngineConfig::all_at(server.uri());
+    let refused = tokio::task::spawn_blocking(move || {
+        call_tool(&LiveEngine::with_config(engine), "oss_search_repos", Some(next))
+    });
+    assert!(refused.await.unwrap().is_err(), "other wordings, other rows");
+}
+
+#[tokio::test]
+async fn a_package_many_use_and_few_star_is_not_pushed_down_by_starred_lists() {
+    let server = MockServer::start().await;
+    npms(&server, &[("quux-match", "https://github.com/acme/quux-match")]).await;
+    package(&server, "quux-match", 30_000, "https://github.com/acme/quux-match").await;
+    repo_meta(&server, "acme/quux-match", 300).await;
+    let mut hits: Vec<Value> =
+        (0..8).map(|i| gh_repo(&format!("fan/list-{i}"), 20_000, false)).collect();
+    hits.push(gh_repo("acme/quux-match", 300, false));
+    github(&server, "matching quux", hits).await;
+
+    let out = search(&server, json!({"query": "matching quux"})).await;
+
+    assert_eq!(repos(&out)[0], "acme/quux-match", "{out}");
+}
+
+/// A source answers one text with these packages; anything else is up to others.
+async fn npms_for(server: &MockServer, q: &str, names: &[String]) {
+    let results: Vec<Value> = names
+        .iter()
+        .map(|n| {
+            let links = json!({ "npm": format!("https://www.npmjs.com/package/{n}") });
+            json!({ "package": { "name": n, "description": "a package", "links": links }, "score": { "final": 0.5 } })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/v2/search"))
+        .and(query_param("q", q))
+        .respond_with(ok(json!({ "total": results.len(), "results": results })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+async fn status_for(server: &MockServer, at: &str, q: &str, code: u16) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .and(query_param("q", q))
+        .respond_with(ResponseTemplate::new(code).insert_header("retry-after", "60"))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}-{i}")).collect()
+}
+
+#[tokio::test]
+async fn many_wordings_look_at_a_bounded_number_of_packages_and_keep_the_named_one() {
+    let server = MockServer::start().await;
+    let mut first = names("a", 12);
+    first.push("zorblat".into());
+    npms_for(&server, "zorblat", &first).await;
+    for w in ["b", "c", "d"] {
+        npms_for(&server, w, &names(w, 20)).await;
+    }
+    npms(&server, &[]).await;
+    github_otherwise_empty(&server).await;
+
+    let args = json!({"query": "zorblat", "wordings": ["b", "c", "d"], "limit": 30, "response_format": "detailed"});
+    let out = search(&server, args).await;
+
+    assert_eq!(out["results"][0]["package"], json!("zorblat"), "{out}");
+    assert_eq!(out["results"][0]["name_match"], json!("exact"));
+    assert_eq!(out["total"], json!(25));
+}
+
+#[tokio::test]
+async fn every_unsearched_wording_is_named_with_its_reason() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "quux", vec![gh_repo("acme/quuxer", 50, false)]).await;
+    let long = |c: &str| vec![c; 200].join(" ");
+    let (b, c) = (long("bb"), long("cc"));
+    status_for(&server, "/search/repositories", "other quux with quite a few more words", 429).await;
+    let wordings = json!([b, c, "other quux with quite a few more words"]);
+    let out = search(&server, json!({"query": "quux", "wordings": wordings})).await;
+
+    let text = out["incomplete"].as_str().unwrap();
+    for part in ["`bb bb", "`cc cc", "`other quux", "longer than it accepts", "rate limit"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_cut_short_query_and_a_skipped_wording_each_keep_their_reason() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    Mock::given(method("GET"))
+        .and(path("/search/repositories"))
+        .and(query_param("q", "quux"))
+        .respond_with(ok(json!({
+            "total_count": 1, "incomplete_results": true, "items": [gh_repo("acme/quuxer", 50, false)]
+        })))
+        .mount(&server)
+        .await;
+    status_for(&server, "/search/repositories", "other", 429).await;
+    let out = search(&server, json!({"query": "quux", "wordings": ["other"]})).await;
+
+    let text = out["incomplete"].as_str().unwrap();
+    assert!(text.contains("not searched: `other` (") && text.contains("rate limit"), "{text}");
+    assert!(text.contains("cut short: `quux` (") && text.contains("incomplete_results"), "{text}");
+}
+
+#[tokio::test]
+async fn a_failed_other_wording_does_not_revive_a_dead_namesake() {
+    let server = MockServer::start().await;
+    npms_for(&server, "zorblat", &[]).await;
+    status_for(&server, "/v2/search", "other", 429).await;
+    let hits = vec![gh_repo("old/zorblat", 3, true), gh_repo("acme/live-tool", 9_000, false)];
+    github(&server, "zorblat", hits).await;
+    github_otherwise_empty(&server).await;
+
+    let args = json!({"query": "zorblat", "wordings": ["other"], "response_format": "detailed"});
+    let out = search(&server, args).await;
+
+    assert_eq!(repos(&out), ["acme/live-tool", "old/zorblat"], "{out}");
+    assert_eq!(out["partial"], json!(true));
+    let dead = out["results"][1]["contributions"]["github_order"].as_f64();
+    assert_eq!(dead, Some(0.0), "found for its name only, so its place says nothing");
+}
+
+#[tokio::test]
+async fn a_query_too_long_for_github_is_shortened_next_to_its_wordings() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "zorblat parser", vec![gh_repo("acme/zorb", 50, false)]).await;
+    github_otherwise_empty(&server).await;
+    let query = format!("zorblat parser {}", vec!["word"; 60].join(" "));
+
+    let out = search(&server, json!({"query": query, "wordings": ["other"]})).await;
+
+    assert_eq!(repos(&out), ["acme/zorb"], "{out}");
+    assert_eq!(out["partial"], json!(false));
+    assert!(out["fewer_words"]["note"].as_str().unwrap().contains("longer than GitHub"), "{out}");
+    assert!(out["fewer_words"]["used"].as_str().unwrap().starts_with("zorblat parser"), "{out}");
+    let sent = github_queries(&server).await;
+    assert!(sent.len() <= 4 && sent.contains(&"other".to_string()), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_shorter_search_never_repeats_a_wording() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github_otherwise_empty(&server).await;
+    search(&server, json!({"query": "zorblat parser", "wordings": ["Zorblat"]})).await;
+    assert_eq!(github_queries(&server).await, ["zorblat parser", "Zorblat"]);
+}
+
+#[tokio::test]
+async fn a_wording_github_never_answered_does_not_dilute_its_order() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "quux parser", vec![gh_repo("acme/top", 50, false)]).await;
+    status_for(&server, "/search/repositories", "other", 429).await;
+    let args = json!({"query": "quux parser", "wordings": ["other"], "response_format": "detailed"});
+    let out = search(&server, args).await;
+    let order = out["results"][0]["contributions"]["github_order"].as_f64().unwrap();
+    assert!((order - 0.3).abs() < 1e-6, "first in the only answer: {order}");
+}
+
+#[tokio::test]
+async fn the_maintenance_gate_covers_the_order_too() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "quux parser", vec![gh_repo("acme/top", 50, true)]).await;
+    let out = search(&server, json!({"query": "quux parser", "response_format": "detailed"})).await;
+    let row = &out["results"][0];
+    let parts = row["contributions"].as_object().unwrap();
+    let before: f64 =
+        parts.iter().filter(|(k, _)| *k != "maintenance_gate").map(|(_, v)| v.as_f64().unwrap()).sum();
+    let gate = row["maintenance_gate"].as_f64().unwrap();
+    assert!(gate < 1.0 && parts["github_order"].as_f64().unwrap() > 0.0, "{row}");
+    assert!((row["score"].as_f64().unwrap() - before * gate).abs() < 1e-3, "{row}");
+}
+
+#[tokio::test]
+async fn concise_answers_say_how_many_wordings_agreed() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "quux", vec![gh_repo("acme/top", 50, false)]).await;
+    github_otherwise_empty(&server).await;
+    let args = json!({"query": "quux", "wordings": ["other"], "response_format": "concise"});
+    assert_eq!(search(&server, args).await["results"][0]["wordings_matched"], json!(1));
+}
+
+#[tokio::test]
+async fn used_names_only_words_that_found_something() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    Mock::given(method("GET"))
+        .and(path("/search/repositories"))
+        .and(query_param("q", "other"))
+        .respond_with(ok(json!({
+            "total_count": 1, "incomplete_results": false, "items": [gh_repo("acme/unrelated", 50, false)]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    github_otherwise_empty(&server).await;
+    let query = format!("zorblat parser {}", vec!["word"; 60].join(" "));
+    let out = search(&server, json!({"query": query, "wordings": ["other"]})).await;
+    assert_eq!(repos(&out), ["acme/unrelated"], "{out}");
+    assert_eq!(out["fewer_words"].get("used"), None, "{out}");
+}
+
+#[tokio::test]
+async fn a_short_form_that_is_also_a_wording_is_searched_once() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github_otherwise_empty(&server).await;
+    let query = format!("zorblat parser {}", vec!["word"; 200].join(" "));
+    let out = search(&server, json!({"query": query, "wordings": ["Zorblat parser"]})).await;
+    assert_eq!(out["partial"], json!(false), "{out}");
+    assert_eq!(github_queries(&server).await, ["zorblat parser"]);
+}
+
+#[tokio::test]
+async fn different_reasons_are_each_told() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "quux", vec![gh_repo("acme/quuxer", 50, false)]).await;
+    status_for(&server, "/search/repositories", "bad one", 422).await;
+    status_for(&server, "/search/repositories", "limited one", 429).await;
+    let out = search(&server, json!({"query": "quux", "wordings": ["bad one", "limited one"]})).await;
+    let text = out["incomplete"].as_str().unwrap();
+    assert!(text.contains("`bad one` (") && text.contains("422"), "{text}");
+    assert!(text.contains("`limited one` (") && text.contains("rate limit"), "{text}");
+
+    // Nothing answered at all: still every reason, not only the first.
+    let out = search(&server, json!({"query": "bad one", "wordings": ["limited one"]})).await;
+    let text = out["incomplete"].as_str().unwrap();
+    assert!(text.contains("422") && text.contains("rate limit"), "{text}");
+}
+
+#[tokio::test]
+async fn a_project_known_by_its_repository_name_is_looked_up_among_many_hits() {
+    let server = MockServer::start().await;
+    let hit = |name: &str, repo: &str| {
+        let links = json!({ "npm": format!("https://www.npmjs.com/package/{name}"), "repository": repo });
+        json!({ "package": { "name": name, "description": "x", "links": links }, "score": { "final": 0.5 } })
+    };
+    let mut results: Vec<Value> = names("a", 14).iter().map(|n| hit(n, "")).collect();
+    results.push(hit("zorblat-core", "https://github.com/acme/zorblat"));
+    Mock::given(method("GET"))
+        .and(path("/v2/search"))
+        .respond_with(ok(json!({ "total": results.len(), "results": results })))
+        .mount(&server)
+        .await;
+    package(&server, "zorblat-core", 5_000, "https://github.com/acme/zorblat").await;
+    github(&server, "zorblat", vec![gh_repo_pushed("acme/zorblat", 400, OLD)]).await;
+    let out = search(&server, json!({"query": "zorblat", "response_format": "detailed"})).await;
+    let first = &out["results"][0];
+    assert_eq!(first["name_match"], json!("exact"), "{first}");
+    assert_eq!(first["repo"], json!("acme/zorblat"));
+    assert_eq!(first["dependents"], json!(5000), "{first}");
+}
+
+#[tokio::test]
+async fn a_project_past_the_lookup_cap_is_not_called_dead() {
+    let server = MockServer::start().await;
+    let hit = |i: usize| {
+        let links = json!({
+            "npm": format!("https://www.npmjs.com/package/a-{i}"),
+            "repository": format!("https://github.com/owner{i}/zorblat")
+        });
+        json!({ "package": { "name": format!("a-{i}"), "description": "x", "links": links }, "score": { "final": 0.5 } })
+    };
+    let results: Vec<Value> = (0..13).map(hit).collect();
+    Mock::given(method("GET"))
+        .and(path("/v2/search"))
+        .respond_with(ok(json!({ "total": 13, "results": results })))
+        .mount(&server)
+        .await;
+    github(&server, "zorblat", vec![gh_repo_pushed("owner12/zorblat", 400, OLD)]).await;
+    let args = json!({"query": "zorblat", "limit": 20, "response_format": "detailed"});
+    let out = search(&server, args).await;
+    let rows = out["results"].as_array().unwrap();
+    let last = rows.iter().find(|r| r["repo"] == json!("owner12/zorblat")).unwrap();
+    assert_eq!(last["name_match"], json!("exact"), "its dependents were never asked for: {last}");
+}

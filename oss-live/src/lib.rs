@@ -74,8 +74,9 @@ pub struct LiveEngineConfig {
     pub repo_search_deadline: std::time::Duration,
 }
 
-/// Default for [`LiveEngineConfig::repo_search_deadline`]: room for one search
-/// and three shorter ones at GitHub's unauthenticated pace of 10 a minute.
+/// Default for [`LiveEngineConfig::repo_search_deadline`]: room for four
+/// searches at GitHub's unauthenticated pace of 10 a minute. They take about
+/// 20 s of it then, so slow lookups after them may be cut short (and say so).
 pub const REPO_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Default for LiveEngineConfig {
@@ -232,7 +233,7 @@ impl LiveEngine {
                     &config.ecosystems_packages_base,
                 ),
                 deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
-                ranker: Ranker::with_default_config(),
+                ranker: Ranker::new(repo_search::signal_weights()),
                 repo_search_deadline: config.repo_search_deadline,
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),
