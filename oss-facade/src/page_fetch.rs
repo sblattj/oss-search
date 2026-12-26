@@ -110,11 +110,21 @@ impl RequestBudget {
         self.0.load(Ordering::SeqCst) == 0
     }
 
+    /// Takes one request, or says that none is left.
+    pub fn take_one(&self) -> bool {
+        let mut left = self.0.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.0.compare_exchange_weak(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
     fn take(&self) -> Result<(), PageError> {
-        self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-            .map(drop)
-            .map_err(|_| PageError::Refused("the request limit of this lookup is used up".into()))
+        let spent = || PageError::Refused("the request limit of this lookup is used up".into());
+        self.take_one().then_some(()).ok_or_else(spent)
     }
 }
 

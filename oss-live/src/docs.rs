@@ -10,7 +10,6 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -254,7 +253,7 @@ async fn look_up(
     let mut unread_files = files.clone();
     let budgets = Budgets {
         files: RequestBudget::new(MAX_FILE_REQUESTS),
-        api: AtomicUsize::new(MAX_API_FILES),
+        api: RequestBudget::new(MAX_API_FILES),
         site: site_budget,
     };
     let mut not_read = Vec::new();
@@ -372,7 +371,7 @@ async fn look_up(
 /// What one lookup may still ask for.
 struct Budgets {
     files: RequestBudget,
-    api: AtomicUsize,
+    api: RequestBudget,
     site: RequestBudget,
 }
 
@@ -545,7 +544,7 @@ async fn open_project(
             .min_by_key(|p| p.matches('/').count())
     {
         let budgets =
-            Budgets { files: RequestBudget::new(5), api: AtomicUsize::new(1), site: RequestBudget::new(0) };
+            Budgets { files: RequestBudget::new(5), api: RequestBudget::new(1), site: RequestBudget::new(0) };
         match read_file(inner, &project, path, &budgets, by).await {
             Ok(page) => indexes.push(DocPage { source: "llms.txt", ..page }),
             Err((url, why)) => not_read.push(format!("{url}: {why}")),
@@ -942,7 +941,7 @@ async fn read_file(
         let text = match (read, split_repo(&project.repo)) {
             // Busy, or a private repository: the API may still have it.
             (Err(why @ (PageError::Failed(_) | PageError::NotFound)), Some((owner, name)))
-                if budgets.api.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() =>
+                if budgets.api.take_one() =>
             {
                 match asked_by(by, inner.github_content.file_contents(owner, name, path, None)).await {
                     Ok(Some(file)) => file.text,
