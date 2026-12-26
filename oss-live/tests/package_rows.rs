@@ -884,3 +884,116 @@ async fn a_full_answer_of_every_source_stays_under_the_size_limit() {
     assert_eq!(seen.len(), every, "a row came twice");
     assert!(every > 20, "{every} rows");
 }
+
+/// A well used package with only one of the words must not pass one that GitHub
+/// found by the whole search.
+async fn popular_with_one_of_the_words(server: &MockServer) {
+    answer(server, NUGET, 1, nuget_rows(&[("NBig", "A parser", 5_000_000)])).await;
+    answer(server, PYPI, 1, pypi_rows(&[])).await;
+    answer(server, CRATES, 1, crate_rows(&[])).await;
+    let project = json!({"full_name": "acme/ghzorb", "html_url": "https://github.com/acme/ghzorb",
+        "description": "a repo", "language": "Rust", "stargazers_count": 2000, "forks_count": 1,
+        "pushed_at": "2999-01-01T00:00:00Z", "archived": false, "topics": []});
+    let found = json!({"total_count": 1, "incomplete_results": false, "items": [project]});
+    answer(server, "/search/repositories", 1, ok(found)).await;
+    answer(server, "/v2/search", 1, ok(json!({"total": 0, "results": []}))).await;
+    lookup(server, "nuget.org", "nbig", 5_000, "acme/nbig", 9_000).await;
+}
+
+fn assert_parts_make_the_score(row: &Value) {
+    let parts: f64 = row["contributions"].as_object().unwrap().values().map(|v| v.as_f64().unwrap()).sum();
+    assert!((parts - row["score"].as_f64().unwrap()).abs() < 0.001, "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_popular_package_with_one_of_the_words_stays_behind_the_project() {
+    let server = all_well().await;
+    popular_with_one_of_the_words(&server).await;
+    let out = search(&server, json!({"query": "zorblat parser"})).await;
+    assert_eq!(names(&out), ["acme/ghzorb", "NBig"]);
+    assert_parts_make_the_score(row(&out, "NBig"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_language_a_popular_package_keeps_its_full_weight() {
+    let server = all_well().await;
+    popular_with_one_of_the_words(&server).await;
+    let any = search(&server, json!({"query": "zorblat parser"})).await;
+    let dotnet = search(&server, json!({"query": "zorblat parser", "language": "csharp"})).await;
+    let popularity = |out: &Value| row(out, "NBig")["contributions"]["popularity"].as_f64().unwrap();
+    assert!(popularity(&any) < 0.8 * popularity(&dotnet), "{} {}", popularity(&any), popularity(&dotnet));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_with_every_word_keeps_its_full_weight() {
+    let server = all_well().await;
+    let any = search(&server, json!({"query": "zorblat parser"})).await;
+    let python = search(&server, json!({"query": "zorblat parser", "language": "python"})).await;
+    let (any, python) = (row(&any, "pyzorb"), row(&python, "pyzorb"));
+    assert_eq!(any["contributions"], python["contributions"]);
+    assert_parts_make_the_score(any);
+}
+
+/// One wording of several fits the package: it counts for that one only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_found_by_one_of_three_wordings_gets_a_third() {
+    let server = all_well().await;
+    let args = json!({"query": "zorblat parser", "language": "csharp"});
+    let one = search(&server, args).await;
+    let args = json!({"query": "zorblat parser", "wordings": ["glimmer tool", "frobnicate files"],
+                      "language": "csharp"});
+    let three = search(&server, args).await;
+    let order = |out: &Value| row(out, "NZorb")["contributions"]["package_order"].as_f64().unwrap();
+    let share = order(&three) / order(&one);
+    assert!((share - 1.0 / 3.0).abs() < 0.01, "{share}");
+}
+
+/// A small package of the same repository does not lend its words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_popular_package_does_not_borrow_the_words_of_a_small_one() {
+    let server = all_well().await;
+    let both = nuget_rows(&[("NBig", "A parser", 5_000_000), ("NBig.Small", "A zorblat parser", 10)]);
+    answer(&server, NUGET, 1, both).await;
+    popular_with_one_of_the_words(&server).await;
+    lookup(&server, "nuget.org", "nbig.small", 0, "acme/nbig", 9_000).await;
+    let out = search(&server, json!({"query": "zorblat parser"})).await;
+    assert_eq!(names(&out), ["acme/ghzorb", "NBig"]);
+    assert_eq!(row(&out, "NBig")["other_packages"], json!(["NBig.Small"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_github_found_too_keeps_its_full_weight() {
+    let server = all_well().await;
+    popular_with_one_of_the_words(&server).await;
+    let alone = search(&server, json!({"query": "zorblat parser"})).await;
+    let server = all_well().await;
+    let found = json!({"total_count": 1, "incomplete_results": false, "items": [
+        {"full_name": "acme/nbig", "html_url": "https://github.com/acme/nbig", "description": "a repo",
+         "language": "C#", "stargazers_count": 9000, "forks_count": 1,
+         "pushed_at": "2999-01-01T00:00:00Z", "archived": false, "topics": []}]});
+    answer(&server, "/search/repositories", 1, ok(found)).await;
+    popular_with_one_of_the_words(&server).await;
+    let too = search(&server, json!({"query": "zorblat parser"})).await;
+    let popularity = |out: &Value| row(out, "NBig")["contributions"]["popularity"].as_f64().unwrap();
+    assert!(popularity(&alone) < 0.8 * popularity(&too), "{} {}", popularity(&alone), popularity(&too));
+}
+
+/// A wording the registry did not answer says nothing about the package, and
+/// two phrases of one search are one search.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_answered_searches_count_against_a_package() {
+    let order = |out: &Value| row(out, "NZorb")["contributions"]["package_order"].as_f64().unwrap();
+    let server = all_well().await;
+    let one = order(&search(&server, json!({"query": "zorblat parser", "language": "csharp"})).await);
+    let phrases = json!({"query": "zorblat parser; glimmer tool", "language": "csharp"});
+    assert!((order(&search(&server, phrases).await) - one).abs() < 0.001);
+    Mock::given(method("GET"))
+        .and(path(NUGET))
+        .and(query_param_contains("q", "glimmer"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let failed = json!({"query": "zorblat parser", "wordings": ["glimmer glimmery"], "language": "csharp"});
+    assert!((order(&search(&server, failed).await) - one).abs() < 0.001);
+}

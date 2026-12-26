@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use std::ops::Range;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oss_core::{shorten, BackendStatus};
 use oss_facade::{is_gone, CratesIoClient, EcosystemsClient, EcosystemsPackageMeta, NugetClient, PackageHit, PackageOrder,
@@ -175,6 +175,11 @@ pub(crate) struct Package {
     pub words: f64,
     /// Those words and how much it is used, 0 to 1.
     pub fit: f64,
+    /// Share of the words in each wording it was found by, by the wording's
+    /// place in the plan.
+    shares: Vec<(usize, f64)>,
+    /// Like `fit`, but over all wordings: one that did not find it counts zero.
+    pub fit_to_all: f64,
     /// The searches that found it, by their place in the call.
     pub wordings: Vec<usize>,
 }
@@ -484,6 +489,23 @@ fn fit(words: f64, hit: &PackageHit) -> f64 {
     words * (0.3 + 0.7 * usage(hit))
 }
 
+/// The share of words over all searches of the call, `texts` says which search
+/// each wording is from. A search without an answer is left out, one that did
+/// not find the package counts zero.
+fn share_of_all(shares: &[(usize, f64)], texts: &[Vec<usize>], answered: &BTreeSet<usize>) -> f64 {
+    let mut best: BTreeMap<usize, f64> = BTreeMap::new();
+    for (nth, texts) in texts.iter().enumerate() {
+        let share = shares.iter().find(|(of, _)| *of == nth).map_or(0.0, |(_, share)| *share);
+        if share > 0.0 || answered.contains(&nth) {
+            for &text in texts {
+                let known = best.entry(text).or_insert(0.0);
+                *known = known.max(share);
+            }
+        }
+    }
+    best.values().sum::<f64>() / best.len().max(1) as f64
+}
+
 /// The share of the wording's words the package has. A registry that says it
 /// matched a word we cannot see may have it from the keywords (PyPI's rows
 /// come without them), which counts in full, or from a readme that only
@@ -568,6 +590,8 @@ fn questions(registry: Registry, wordings: &[Wording], parts: bool) -> Vec<Quest
 }
 
 struct Searched {
+    /// The wordings with at least one answer.
+    answered: BTreeSet<usize>,
     packages: Vec<Package>,
     asked: usize,
     /// What went wrong, by the place of the wording.
@@ -576,7 +600,7 @@ struct Searched {
 }
 
 async fn search_one(registries: &Registries, registry: Registry, wordings: &[Wording], until: Instant) -> Searched {
-    let mut out = Searched { packages: Vec::new(), asked: 0, failures: Vec::new(), more: false };
+    let mut out = Searched { answered: BTreeSet::new(), packages: Vec::new(), asked: 0, failures: Vec::new(), more: false };
     // PyPI's index wants every word, so the parts go along at once.
     let mut rounds = vec![questions(registry, wordings, false)];
     let parts = questions(registry, wordings, true);
@@ -621,6 +645,7 @@ async fn search_one(registries: &Registries, registry: Registry, wordings: &[Wor
                 Ok(None) => break,
                 Ok(Some(Ok((question, Ok(page))))) => {
                     close(&mut open, question.nth);
+                    out.answered.insert(question.nth);
                     out.more |= page.total.is_some_and(|t| t > page.hits.len() as u64);
                     for hit in page.hits {
                         add_match(&mut out.packages, hit, &question);
@@ -656,6 +681,10 @@ fn add_match(packages: &mut Vec<Package>, hit: PackageHit, question: &Question) 
     let found_by = (words >= 0.5).then_some(question.nth);
     match packages.iter_mut().find(|p| same_name(hit.registry, &p.hit.name, &hit.name)) {
         Some(known) => {
+            match known.shares.iter_mut().find(|(nth, _)| *nth == question.nth) {
+                Some((_, share)) => *share = share.max(words),
+                None => known.shares.push((question.nth, words)),
+            }
             known.wordings.extend(found_by);
             if fit > known.fit {
                 (known.words, known.fit) = (words, fit);
@@ -663,7 +692,8 @@ fn add_match(packages: &mut Vec<Package>, hit: PackageHit, question: &Question) 
         }
         None => {
             let wordings = found_by.into_iter().collect();
-            packages.push(Package { hit, meta: None, unknown: false, words, fit, wordings });
+            let shares = vec![(question.nth, words)];
+            packages.push(Package { hit, meta: None, unknown: false, words, fit, shares, fit_to_all: 0.0, wordings });
         }
     }
 }
@@ -685,6 +715,9 @@ fn best(registry: Registry, mut packages: Vec<Package>, names: &[String], keep: 
     packages.truncate(keep);
     for named in packages.iter_mut().filter(|p| is_named(p)) {
         named.words = 1.0;
+        // The name is the search itself, the first wording.
+        named.shares.retain(|(nth, _)| *nth != 0);
+        named.shares.push((0, 1.0));
     }
     (packages, cut)
 }
@@ -706,6 +739,8 @@ fn only_a_name(registry: Registry, name: &str) -> Package {
         unknown: false,
         words: 1.0,
         fit: 0.0,
+        shares: vec![(0, 1.0)],
+        fit_to_all: 0.0,
         // Only the search itself can be a name, and it is the first.
         wordings: vec![0],
     }
@@ -779,6 +814,7 @@ async fn one_registry(
             hit.dependents = meta.dependent_packages_count.or(hit.dependents);
             package.fit = package.fit.max(fit(package.words, hit));
         }
+        package.fit_to_all = fit(share_of_all(&package.shares, &plan.texts, &searched.answered), &package.hit);
     }
 
     let mut notes = Vec::new();

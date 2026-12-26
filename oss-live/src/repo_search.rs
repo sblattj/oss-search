@@ -124,6 +124,10 @@ struct CandidateRow {
     other_packages: Vec<(Option<Registry>, String)>,
     /// How well the package fits by [`package_search`]; 0 for npm packages.
     package_fit: f64,
+    /// The same over all wordings, see [`Package::fit_to_all`].
+    package_fit_to_all: f64,
+    /// The share of the searched words the package has; 0 for npm packages.
+    package_words: f64,
     /// The searches of the call whose words a package registry found it by.
     package_wordings: Vec<usize>,
     /// Named exactly like the search, in the language that was asked for.
@@ -691,7 +695,7 @@ fn add_packages(
 }
 
 fn package_row(package: Package) -> CandidateRow {
-    let Package { hit, meta, unknown, fit, wordings, .. } = package;
+    let Package { hit, meta, unknown, fit, fit_to_all, words, wordings, .. } = package;
     let mut sources = vec![hit.registry.label()];
     if meta.is_some() || hit.registry == Registry::Pypi {
         sources.push("ecosyste.ms");
@@ -730,6 +734,8 @@ fn package_row(package: Package) -> CandidateRow {
         registry: Some(hit.registry),
         other_packages: Vec::new(),
         package_fit: fit,
+        package_fit_to_all: fit_to_all,
+        package_words: words,
         package_wordings: wordings,
         asked_by_name: false,
         description: hit.description,
@@ -1043,6 +1049,8 @@ async fn search_once(
             package: hit.repo.clone(),
             registry: None,
             package_fit: 0.0,
+            package_fit_to_all: 0.0,
+            package_words: 0.0,
             package_wordings: Vec::new(),
             asked_by_name: false,
             other_packages: Vec::new(),
@@ -1193,6 +1201,8 @@ async fn search_once(
             package: None,
             registry: None,
             package_fit: 0.0,
+            package_fit_to_all: 0.0,
+            package_words: 0.0,
             package_wordings: Vec::new(),
             asked_by_name: false,
             other_packages: Vec::new(),
@@ -1291,6 +1301,7 @@ fn one_row_per_repo(rows: Vec<CandidateRow>, wanted: &str) -> Vec<CandidateRow> 
                 }
                 row.github_places.extend(other.github_places);
                 row.package_fit = row.package_fit.max(other.package_fit);
+                row.package_fit_to_all = row.package_fit_to_all.max(other.package_fit_to_all);
                 row.package_wordings.extend(other.package_wordings);
                 row.asked_by_name |= other.asked_by_name;
                 row.description = row.description.take().or(other.description);
@@ -1361,12 +1372,23 @@ fn rank_and_filter(
             .with_signals(signals_for(row))
             .with_source(CandidateSource::RegistrySearch);
         let mut rank = inner.ranker.score(&cand);
+        // Nothing but a registry knows this row, and without a language it stands
+        // beside projects that were found by the whole search. What is known about
+        // the package (its use, stars, upkeep) then counts for as much as it has
+        // of the words.
+        let only_a_package =
+            row.registry.is_some() && row.github_places.is_empty() && row.npms_places.is_empty();
+        if only_a_package && params.language.is_none() {
+            for part in rank.contributions.values_mut() {
+                *part *= row.package_words;
+            }
+        }
         let known = f64::from(!is_refused_namesake(row, wanted));
         add_source_order(
             &mut rank,
             known * GITHUB_ORDER * order_score(&row.github_places, asked.github),
             known * NPMS_ORDER * order_score(&row.npms_places, asked.npms),
-            known * PACKAGE_ORDER * row.package_fit,
+            known * PACKAGE_ORDER * row.package_fit_to_all,
         );
         row.rank = Some(rank);
     }
