@@ -605,6 +605,7 @@ impl SearchEngine for HotsetEngine {
                     url: format!("https://github.com/{repo}/blob/HEAD/{}", doc.path),
                     source: "docs folder",
                     text: self.read_doc(doc)?.to_string(),
+                    aside: false,
                 });
             }
         }

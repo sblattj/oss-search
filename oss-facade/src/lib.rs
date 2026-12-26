@@ -31,6 +31,7 @@ pub use github::{
 };
 pub use github_content::{
     GithubContentClient, GhFileContent, GhTree, GhTreeEntry, GITHUB_CONTENT_RPH, GITHUB_CONTENT_RPM,
+    TEXTS_PER_REQUEST,
 };
 pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_BASE};
 pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};

@@ -170,10 +170,10 @@ async fn a_lookup_sends_few_requests_and_a_second_one_fewer() {
     let requests = || async {
         (world.github.received_requests().await.unwrap().len(), world.site.received_requests().await.unwrap().len())
     };
-    // ecosyste.ms, README, file list, 12 files; two places for llms.txt, 6 pages.
-    assert_eq!(requests().await, (15, 8));
+    // ecosyste.ms, README, file list, a big request that fails, 12 files; two places for llms.txt, 6 pages.
+    assert_eq!(requests().await, (16, 8));
     ask(&engine, json!({"repo": "acme/zorb", "pattern": "pool", "limit": 20})).await.unwrap();
-    assert_eq!(requests().await, (15, 8), "the same pages are not fetched twice");
+    assert_eq!(requests().await, (17, 8), "the same pages are not fetched twice");
 }
 
 #[tokio::test]
@@ -186,6 +186,49 @@ async fn more_pages_are_read_when_the_first_ones_do_not_answer() {
     let out = world.ask("drain pool").await;
     assert_eq!(out["results"][0]["page"], "docs/settings.md", "{out}");
     assert!(out.get("not_read").is_none(), "{out}");
+}
+
+#[tokio::test]
+async fn a_large_docs_folder_is_searched_by_its_text() {
+    // No name says which file has the answer.
+    let files: Vec<(String, String)> = (0..150).map(|i| (format!("docs/part{i:03}.md"), String::new())).collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let world = World::new("", &files).await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(|request: &wiremock::Request| {
+            let sent: Value = request.body_json().unwrap();
+            let mut found = serde_json::Map::new();
+            for i in 0..100 {
+                let Some(path) = sent["variables"][format!("p{i}")].as_str() else { break };
+                let text = if path == "HEAD:docs/part149.md" { "# Limits\n\nThe pool drains at ten." } else { "# Part\n\nText." };
+                found.insert(format!("f{i}"), json!({"text": text, "isTruncated": false}));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"repository": found}}))
+        })
+        .mount(&world.github)
+        .await;
+    let engine = world.engine().await;
+    for limit in [5, 6] {
+        let args = json!({"repo": "acme/zorb", "pattern": "when does the pool drain", "limit": limit});
+        let out = ask(&engine, args).await.unwrap();
+        assert_eq!(out["results"][0]["page"], "docs/part149.md", "{out}");
+        assert!(out.get("not_read").is_none(), "{out}");
+    }
+    let sent = world.github.received_requests().await.unwrap();
+    // ecosyste.ms, README, file list and two big requests, for both lookups.
+    assert_eq!(sent.len(), 5);
+}
+
+#[tokio::test]
+async fn an_index_of_a_shared_host_must_name_the_project() {
+    for (index, counts) in [("# Host\n\nPages of many projects.", false), ("# Host\n\n- [zorb](/zorb/pool.md)", true)] {
+        let world = World::new("https://docs.zorb.example/zorb", &[]).await;
+        on(&world.site, "/llms.txt", text(index)).await;
+        on(&world.site, "/zorb/pool.md", text("# Pool\n\nThe pool holds ten.")).await;
+        let out = world.ask("pool projects").await;
+        assert_eq!(out["results"].as_array().is_some_and(|rows| !rows.is_empty()), counts, "{out}");
+    }
 }
 
 #[tokio::test]

@@ -717,6 +717,7 @@ impl SearchEngine for StubEngine {
                 url: doc.url.to_string(),
                 source: "docs folder",
                 text: doc.lines.join("\n"),
+                aside: false,
             })
             .collect();
         Ok(query.search(r.repo, &pages).page(offset, params.limit))

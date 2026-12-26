@@ -19,6 +19,9 @@ pub struct DocPage {
     /// `readme`, `docs folder`, `docs site` or `llms.txt`.
     pub source: &'static str,
     pub text: String,
+    /// Release notes, blog posts and the like: they mention everything and
+    /// explain little, so they rank lower.
+    pub aside: bool,
 }
 
 /// What a search found.
@@ -328,6 +331,7 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
                     _ if section.mostly_links() => 0.7,
                     _ => 1.0,
                 };
+                let prior = if page.aside { prior * 0.5 } else { prior };
                 pieces.push((p, section, prior));
             }
         }
@@ -386,12 +390,10 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
 /// The last heading of a section and how its text begins, without marks.
 fn opening(section: &Section) -> String {
     let title = section.heading.rsplit(" > ").next().unwrap_or("");
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let text = section.text.lines().filter(|l| fence_mark(l).is_none()).map(without_links);
-    std::iter::once(title.to_string())
-        .chain(text)
-        .flat_map(|line| line.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<_>>())
-        .take(title.len() + 160)
-        .collect()
+    let text: String = text.flat_map(|line| plain(&line).chars().collect::<Vec<_>>()).take(160).collect();
+    format!("{} {text}", plain(title))
 }
 
 /// The telling part of a path or address.
@@ -620,6 +622,7 @@ mod tests {
             url: format!("https://github.com/acme/zorb/blob/HEAD/{name}"),
             source: "docs folder",
             text: text.into(),
+            aside: false,
         }
     }
 
@@ -670,10 +673,11 @@ mod tests {
     #[test]
     fn a_page_held_twice_is_shown_once() {
         let site = SERVER.replace("`with_state(state)`", "[`with_state(state)`](/api)");
+        let site = site.replace("## Sharing state", "## Sharing state \u{200b}");
         let mut twin = page("https://zorb.example/server.md", &site);
         twin.source = "docs site";
         let rows = find("sharing state", &[page("docs/server.md", SERVER), twin]);
-        assert_eq!(rows.iter().filter(|r| r["heading"] == "Server > Sharing state").count(), 1);
+        assert_eq!(rows.iter().filter(|r| r["heading"].as_str().unwrap().contains("Sharing state")).count(), 1);
         // The same heading over other text stays.
         let other = page("docs/other.md", "# Server\n\n## Sharing state\n\nState is shared by a channel.\n");
         assert_eq!(find("sharing state", &[page("docs/server.md", SERVER), other]).len(), 2);

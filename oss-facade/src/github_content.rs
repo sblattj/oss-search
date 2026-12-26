@@ -19,6 +19,11 @@ use crate::token::GithubToken;
 pub const GITHUB_CONTENT_RPH: u32 = 5000;
 /// Pacer equivalent of [`GITHUB_CONTENT_RPH`]: 5000/hour ≈ 83/minute.
 pub const GITHUB_CONTENT_RPM: u32 = 83;
+/// Most files [`GithubContentClient::texts`] asks for in one request.
+pub const TEXTS_PER_REQUEST: usize = 100;
+/// A hundred files take 2 to 4 seconds.
+const TEXTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_TEXTS_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct GithubContentClient {
@@ -28,6 +33,9 @@ pub struct GithubContentClient {
     limiter: RateLimiter,
     /// One bucket for every contents/trees request.
     cooldown: Cooldown,
+    /// GraphQL has a quota of its own.
+    texts_http: Http,
+    texts_cooldown: Cooldown,
 }
 
 impl GithubContentClient {
@@ -63,7 +71,14 @@ impl GithubContentClient {
             token,
             limiter,
             cooldown: Cooldown::new(),
+            texts_http: Http::with_timeout(TEXTS_TIMEOUT),
+            texts_cooldown: Cooldown::new(),
         }
+    }
+
+    /// Whether requests carry a token.
+    pub async fn has_token(&self) -> bool {
+        self.token.get().await.is_some()
     }
 
     fn headers(token: Option<&str>) -> Vec<(&'static str, String)> {
@@ -171,6 +186,65 @@ impl GithubContentClient {
             .map(|r| vec![("ref", r.to_string())])
             .unwrap_or_default();
         self.contents(path, build_url(&self.base, &api_path, &params)?).await
+    }
+
+    /// Read many files at HEAD in one GraphQL request, in the order asked.
+    /// An entry is `None` when the file is absent, binary or cut by GitHub.
+    /// At most [`TEXTS_PER_REQUEST`] paths; GraphQL needs a token.
+    pub async fn texts(&self, owner: &str, repo: &str, paths: &[&str]) -> Result<Vec<Option<String>>> {
+        if let Some(rem) = self.texts_cooldown.remaining() {
+            return Err(FacadeError::GitHub(skipped_reason("github graphql", rem)));
+        }
+        let Some(token) = self.token.get().await else {
+            return Err(FacadeError::GitHub("reading many files at once needs a GitHub token".into()));
+        };
+        // Paths go in as variables, never into the query text.
+        let paths = &paths[..paths.len().min(TEXTS_PER_REQUEST)];
+        let mut variables = serde_json::json!({ "owner": owner, "repo": repo });
+        let (mut declared, mut fields) = (String::new(), String::new());
+        for (i, path) in paths.iter().enumerate() {
+            variables[format!("p{i}")] = format!("HEAD:{path}").into();
+            declared.push_str(&format!(",$p{i}:String!"));
+            fields.push_str(&format!("f{i}:object(expression:$p{i}){{...on Blob{{text isTruncated}}}}"));
+        }
+        let query =
+            format!("query($owner:String!,$repo:String!{declared}){{repository(owner:$owner,name:$repo){{{fields}}}}}");
+        let body = serde_json::json!({ "query": query, "variables": variables });
+        let url = format!("{}/graphql", self.base.trim_end_matches('/'));
+        let mut resp = self.texts_http.post_json_once(&url, &body, &Self::headers(Some(&token))).await?;
+        let status = resp.status();
+        let wait = rate_limit_wait(resp.headers());
+        if is_rate_limited(status, resp.headers()) {
+            self.texts_cooldown.trip(wait);
+        }
+        if !status.is_success() {
+            return Err(FacadeError::GitHub(format!("graphql: unexpected status {status}")));
+        }
+        let decode = |detail: String| FacadeError::Decode { backend: "github", detail };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| decode(e.to_string()))? {
+            if bytes.len() + chunk.len() > MAX_TEXTS_BYTES {
+                return Err(decode(format!("graphql: more than {MAX_TEXTS_BYTES} bytes")));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| decode(e.to_string()))?;
+        let found = parsed["data"]["repository"].take();
+        if !found.is_object() {
+            let error = &parsed["errors"][0];
+            // A spent quota comes with status 200.
+            if error["type"].as_str().is_some_and(|t| t.starts_with("RATE_LIMIT")) {
+                self.texts_cooldown.trip(wait);
+            }
+            let why = error["message"].as_str().unwrap_or("no repository in the answer");
+            return Err(FacadeError::GitHub(format!("graphql: {}", crate::error_snippet(why))));
+        }
+        let text = |i: usize| {
+            let file = &found[format!("f{i}")];
+            let whole = file["isTruncated"] == false;
+            file["text"].as_str().filter(|_| whole).map(str::to_string)
+        };
+        Ok((0..paths.len()).map(text).collect())
     }
 
     /// Read the README GitHub shows for a repo, whatever its file name.
@@ -343,6 +417,46 @@ mod tests {
         assert_eq!(tree.entries[0].kind, "tree");
         assert_eq!(tree.entries[1].kind, "blob");
         assert_eq!(tree.entries[1].size, Some(120));
+    }
+
+    #[tokio::test]
+    async fn many_files_come_in_one_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"repository": {
+                "f0": {"text": "one", "isTruncated": false},
+                "f1": null,
+                "f2": {"text": "cut", "isTruncated": true}
+            }}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GithubContentClient::with_base(server.uri(), Some("tok".into()));
+        let odd = "docs/a\"){evil}.md";
+        let texts = client.texts("o", "r", &[odd, "docs/b.md", "docs/c.md"]).await.unwrap();
+        assert_eq!(texts, [Some("one".to_string()), None, None]);
+        let sent = &server.received_requests().await.unwrap()[0];
+        let sent: serde_json::Value = sent.body_json().unwrap();
+        assert!(!sent["query"].as_str().unwrap().contains("evil"), "a path never becomes query text");
+        assert_eq!(sent["variables"]["p0"], format!("HEAD:{odd}"));
+        // Without a token nothing is sent.
+        assert!(GithubContentClient::with_base(server.uri(), None).texts("o", "r", &["a.md"]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_spent_graphql_quota_is_not_asked_again() {
+        let server = MockServer::start().await;
+        let spent = json!({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]});
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(spent))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GithubContentClient::with_base(server.uri(), Some("tok".into()));
+        for _ in 0..2 {
+            assert!(client.texts("o", "r", &["a.md"]).await.is_err());
+        }
     }
 
     #[tokio::test]
