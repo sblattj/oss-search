@@ -251,9 +251,10 @@ async fn slow_file_does_not_hold_the_answer() {
     let slow = ResponseTemplate::new(200).set_body_string(FILE).set_delay(Duration::from_secs(60));
     raw_file(&server, "acme/zorblat", "src/a.rs", slow).await;
     others_find_nothing(&server).await;
+    let engine = live(&server).await;
     let start = Instant::now();
-    let out = search(&server, json!({"probes": ["spawn_zorb"]})).await;
-    assert!(start.elapsed() < Duration::from_secs(20), "took {:?}", start.elapsed());
+    let out = ask(&engine, json!({"probes": ["spawn_zorb"]})).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(7), "took {:?}", start.elapsed());
     let text = out["results"][0]["sample_evidence"].as_str().unwrap();
     assert!(text.contains("(line number unknown) pub fn spawn_zorb"), "{text}");
 }
@@ -285,7 +286,7 @@ async fn grep_app_row_shows_the_matching_line_of_the_right_snippet() {
     let out = search(&server, json!({"probes": ["spawn_zorb"]})).await;
     assert_eq!(
         out["results"][0]["sample_evidence"],
-        json!("src/b.rs:169 let z = spawn_zorb(3); <- probe 'spawn_zorb'")
+        json!("src/b.rs:169 (line may have moved) let z = spawn_zorb(3); <- probe 'spawn_zorb'")
     );
 }
 
@@ -399,11 +400,12 @@ async fn source_that_hangs_is_named_and_not_waited_for() {
         grep(&server, answer("grep.app", grep_answer("Repository: acme/two\nPath: 2.rs\n--- Snippet 1 (Line 3) ---\nspawn_zorb spawn_blarg\n"))).await;
         sourcegraph(&server, answer("sourcegraph", sourcegraph_match("acme/three", "3.rs", "spawn_zorb spawn_blarg", 0))).await;
 
+        // Not timed: building the engine takes seconds on a busy machine.
+        let engine = live(&server).await;
         let start = Instant::now();
-        let out = search(&server, json!({"probes": ["spawn_zorb", "spawn_blarg"]})).await;
+        let out = ask(&engine, json!({"probes": ["spawn_zorb", "spawn_blarg"]})).await.unwrap();
         let took = start.elapsed();
-        // Far above 5 s for a busy machine, far below what the source takes.
-        assert!(took < Duration::from_secs(20), "{slow}: took {took:?}");
+        assert!(took < Duration::from_secs(9), "{slow}: took {took:?}");
         let asked = match slow {
             "github" => sent_queries(&server, "/search/code").await.len(),
             "sourcegraph" => sent_queries(&server, "/.api/search/stream").await.len(),
@@ -477,6 +479,48 @@ async fn time_limit_of_sourcegraph_is_not_nothing_found() {
     let out = search(&server, json!({"probes": ["spawn_zorb"]})).await;
     assert_eq!(status(&out, "sourcegraph")["status"], json!("error"));
     assert!(detail(&out, "sourcegraph").contains("Timed out while searching"), "{}", out["backend_status"]);
+}
+
+// ---------------------------------------------------------- older copies
+
+/// grep.app counts the lines of its own copy but links to the branch, where
+/// lines were added since: the number is the one in the linked file.
+#[tokio::test]
+async fn number_of_an_older_copy_is_corrected_from_the_file() {
+    let server = MockServer::start().await;
+    let text = "Repository: acme/two\nPath: 2.rs\nURL: https://github.com/acme/two/blob/main/2.rs\n--- Snippet 1 (Line 4) ---\n    spawn_zorb(2);\n";
+    grep(&server, grep_answer(text)).await;
+    Mock::given(method("GET"))
+        .and(path("/acme/two/main/2.rs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("spawn_zorb(1);\n\n\nspawn_zorb(3);\n\nspawn_zorb(2);\n"))
+        .mount(&server)
+        .await;
+    others_find_nothing(&server).await;
+    let out = search(&server, json!({"probes": ["spawn_zorb"], "mode": "snippets"})).await;
+    let row = &out["results"][0];
+    assert_eq!(row["locator"], json!("2.rs:6"), "{row}");
+    assert_eq!(row["snippet"], json!("spawn_zorb(2);"));
+    assert!(row["note"].is_null(), "{row}");
+}
+
+#[tokio::test]
+async fn number_of_an_older_copy_that_cannot_be_checked_says_so() {
+    let text = "Repository: acme/two\nPath: 2.rs\nURL: https://github.com/acme/two/blob/main/2.rs\n--- Snippet 1 (Line 4) ---\nspawn_zorb(2);\n";
+    for file in [ResponseTemplate::new(404), ResponseTemplate::new(200).set_body_string("changed\n")] {
+        let server = MockServer::start().await;
+        grep(&server, grep_answer(text)).await;
+        Mock::given(method("GET")).and(path("/acme/two/main/2.rs")).respond_with(file).mount(&server).await;
+        others_find_nothing(&server).await;
+        let out = search(&server, json!({"probes": ["spawn_zorb"], "mode": "snippets"})).await;
+        let row = &out["results"][0];
+        assert_eq!((&row["match_line"], &row["snippet"]), (&json!(4), &json!("spawn_zorb(2);")), "{row}");
+        assert!(row["note"].as_str().unwrap_or_default().contains("may have moved"), "{row}");
+        let out = search(&server, json!({"probes": ["spawn_zorb"]})).await;
+        assert_eq!(
+            out["results"][0]["sample_evidence"],
+            json!("2.rs:4 (line may have moved) spawn_zorb(2); <- probe 'spawn_zorb'")
+        );
+    }
 }
 
 // ------------------------------------------------------------- local index

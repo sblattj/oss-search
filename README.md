@@ -180,9 +180,9 @@ How to read an `oss_search_repos` answer:
 - **The line that matches**, with its number: in `sample_evidence`
   (`src/a.rs:5 pub fn spawn_zorb() {} <- probe 'spawn_zorb'`), or with
   `mode: "snippets"` in `snippet`, `match_line` and `locator`. GitHub sends no
-  line numbers, so the files of the rows shown are read once, for 2 s at most.
-  A row says so when its line or number is still not known. grep.app counts
-  the lines of its own copy, which can be older than the file it links to.
+  line numbers and grep.app counts those of an older copy, so the files of the
+  rows shown are read once, for 2 s at most. A row says so when its line or
+  number is still not known, or when the line may have moved.
 - **Several words are one exact phrase**, with or without quotes around them.
   GitHub ignores the punctuation in a phrase and has no regex search; the
   answer says so. Quotes that belong to the code go into a regex: `/"text"/`.

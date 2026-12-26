@@ -2,9 +2,10 @@
 //!
 //! The sources differ in what they send. Sourcegraph and grep.app send lines
 //! with their numbers. GitHub sends parts of the file without numbers, and not
-//! always the part that matches. So the rows about to be shown that lack a
-//! line or its number are looked up in the file itself, all at once and within
-//! [`LOOKUP_TIME`]. What is still not known then is said in the row.
+//! always the part that matches. grep.app counts the lines of its own copy,
+//! often older than the file it links to. So the rows about to be shown that
+//! lack a line or a sure number are looked up in the file itself, all at once
+//! and within [`LOOKUP_TIME`]. What is still not sure then is said in the row.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,9 +58,16 @@ impl Probe {
 
     fn first_match<'a>(
         &self,
-        mut lines: impl Iterator<Item = (Option<u64>, &'a str)>,
+        lines: impl Iterator<Item = (Option<u64>, &'a str)>,
     ) -> Option<Line> {
-        lines.find_map(|(number, line)| {
+        self.matches(lines).next()
+    }
+
+    fn matches<'a>(
+        &self,
+        lines: impl Iterator<Item = (Option<u64>, &'a str)>,
+    ) -> impl Iterator<Item = Line> {
+        lines.filter_map(|(number, line)| {
             let at = self.finds.find(line)?.start();
             Some(Line { number, text: around(line, at) })
         })
@@ -93,6 +101,8 @@ struct Line {
 pub(crate) struct Evidence {
     probe: String,
     line: Option<Line>,
+    /// The number is that of the linked file, not of another version of it.
+    sure: bool,
 }
 
 impl Evidence {
@@ -101,21 +111,24 @@ impl Evidence {
         let line = probe
             .first_match(numbered)
             .or_else(|| probe.first_match(hit.snippet.lines().map(|l| (None, l))));
-        Self { probe: probe.text.clone(), line }
+        Self { probe: probe.text.clone(), line, sure: hit.url.as_deref().is_some_and(names_a_commit) }
     }
 
-    /// The best is the least: a line with its number, a line, nothing.
+    /// The best is the least: a line with a sure number, with a number, a line,
+    /// nothing.
     pub fn rank(&self) -> u8 {
         match &self.line {
-            Some(Line { number: Some(_), .. }) => 0,
-            Some(_) => 1,
-            None => 2,
+            Some(Line { number: Some(_), .. }) if self.sure => 0,
+            Some(Line { number: Some(_), .. }) => 1,
+            Some(_) => 2,
+            None => 3,
         }
     }
 
     fn write(&self, row: &mut Value, mode: CodeSearchMode, path: &str, nothing: &str) {
         let note = match &self.line {
-            Some(Line { number: Some(_), .. }) => None,
+            Some(Line { number: Some(_), .. }) if self.sure => None,
+            Some(Line { number: Some(_), .. }) => Some("line may have moved"),
             Some(_) => Some("line number unknown"),
             None => Some(nothing),
         };
@@ -124,7 +137,8 @@ impl Evidence {
         match mode {
             CodeSearchMode::Repos => {
                 let place = match (number, note) {
-                    (Some(number), _) => format!("{path}:{number}"),
+                    (Some(number), None) => format!("{path}:{number}"),
+                    (Some(number), Some(note)) => format!("{path}:{number} ({note})"),
                     (None, Some(note)) => format!("{path} ({note})"),
                     (None, None) => path.to_string(),
                 };
@@ -179,7 +193,12 @@ pub(crate) fn write(row: &mut Value, mode: CodeSearchMode, mut files: Vec<FileEv
             })
             .take(FILES_PER_REPO)
             .collect();
-        row[LOOKUP_KEY] = json!({ "files": files, "has_text": best.evidence.rank() == 1 });
+        let line = best.evidence.line.as_ref();
+        row[LOOKUP_KEY] = json!({
+            "files": files,
+            "text": line.map(|line| &line.text),
+            "number": line.and_then(|line| line.number),
+        });
     }
 }
 
@@ -209,20 +228,34 @@ pub(crate) async fn look_up(raw: &RawFileClient, rows: &mut [Value], mode: CodeS
 /// and have no such line. `None` when there is nothing better to say.
 async fn find_line(raw: &RawFileClient, wanted: &Value) -> Option<(String, Evidence)> {
     let mut read_without_match = None;
+    // Of several matching lines the one shown so far, or the closest to it.
+    let far = |line: &Line| {
+        let moved = match (wanted["number"].as_u64(), line.number) {
+            (Some(was), Some(is)) => was.abs_diff(is),
+            _ => 0,
+        };
+        (wanted["text"] != json!(line.text), moved)
+    };
     for file in wanted["files"].as_array()? {
         let (path, url) = (file["path"].as_str()?, file["url"].as_str()?);
         let Ok(text) = raw.text(url).await else { continue };
         for probe in file["probes"].as_array()?.iter().filter_map(Value::as_str) {
             let Ok(probe) = Probe::new(probe) else { continue };
             let lines = text.lines().zip(1..).map(|(line, number)| (Some(number), line));
-            let line = probe.first_match(lines);
+            let line = probe.matches(lines).min_by_key(far);
             let found = line.is_some();
-            let evidence = (path.to_string(), Evidence { probe: probe.text, line });
+            let evidence = (path.to_string(), Evidence { probe: probe.text, line, sure: true });
             if found {
                 return Some(evidence);
             }
             read_without_match.get_or_insert(evidence);
         }
     }
-    read_without_match.filter(|_| wanted["has_text"] == json!(false))
+    read_without_match.filter(|_| wanted["text"].is_null())
+}
+
+/// Whether a file link names a commit, so that the file cannot change.
+fn names_a_commit(url: &str) -> bool {
+    let version = url.split("/blob/").nth(1).and_then(|rest| rest.split('/').next());
+    version.is_some_and(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
