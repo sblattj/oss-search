@@ -574,7 +574,7 @@ async fn open_project(
         }
     }
     if elsewhere > 0 {
-        not_read.push(format!("{elsewhere} links in llms.txt that leave the project's site"));
+        not_read.push(format!("{elsewhere} links in llms.txt that leave the project's site or have an unsafe address"));
     }
     let detail = problems.iter().chain(&done).cloned().collect::<Vec<_>>().join("; ");
     let github = match (problems.is_empty(), failures) {

@@ -348,16 +348,12 @@ fn best_sections(terms: &[Term], repo: &str, pages: &[DocPage]) -> DocMatches {
             let plain: String = section.text.split_whitespace().collect::<Vec<_>>().join(" ");
             // The site and the repository often hold the same page, with small
             // differences in links and code marks. A page of another version
-            // begins alike too, but says something of its own.
+            // begins alike too, but one word less can turn its meaning round.
             let twin = match opened.entry(opening(&section)) {
                 Entry::Occupied(mut first) => {
                     let (at, words) = first.get_mut();
                     let (on, other, _) = &pieces[*at];
-                    *on != p && {
-                        // All its words, in the same order.
-                        let mut shown = words.get_or_insert_with(|| words_of(other)).iter();
-                        words_of(&section).iter().all(|word| shown.any(|w| w == word))
-                    }
+                    *on != p && *words.get_or_insert_with(|| words_of(other)) == words_of(&section)
                 }
                 Entry::Vacant(free) => {
                     if !seen.contains(&plain) {
@@ -656,6 +652,8 @@ fn sections(page: &DocPage) -> Vec<Section> {
             *nth += 1;
             above.retain(|(l, _)| *l < level);
             above.push((level, title));
+            // The names above it can also leave too little room for it.
+            let long = long || above.iter().map(|(_, t)| t.chars().count() + 3).sum::<usize>() > MAX_HEADINGS;
             start = if long { i } else { i + taken };
             i += taken;
             continue;
@@ -861,6 +859,11 @@ mod tests {
             let found = DocQuery::new("zeppelin", &Value::Null).unwrap().search("a/b", &[page("a.md", &text)]);
             assert!(found.rows[0]["quote"].as_str().unwrap().contains("zeppelin"), "{:?}", found.rows);
         }
+        // Three that fit alone, but not together.
+        let [a, b, c] = ["alpha ", "beta ", "gamma "].map(|w| w.repeat(190 / w.len()));
+        let nested = format!("# {a}\n\n## {b}\n\n### zeppelin {c}\n\nBody.");
+        let found = DocQuery::new("zeppelin", &Value::Null).unwrap().search("a/b", &[page("a.md", &nested)]);
+        assert!(found.words_nowhere.is_empty() && found.rows.len() == 1, "{:?}", found.rows);
     }
 
     #[test]
@@ -871,7 +874,9 @@ mod tests {
         let found = query.search("acme/zorb", &pages);
         assert_eq!(found.rows[0]["page"], "docs/v2/limits.md");
         assert!(found.words_nowhere.is_empty(), "{:?}", found.words_nowhere);
-        // The same words in another order say something else.
+        // One word less, or the same words in another order, say something else.
+        let pages = [page("docs/v1/limits.md", &format!("{same} It must not be shared.")), page("docs/v2/limits.md", &format!("{same} It must be shared."))];
+        assert_eq!(query.search("acme/zorb", &pages).rows.len(), 2);
         let pages = [page("docs/v1/limits.md", &format!("{same} From ten to twenty.")), page("docs/v2/limits.md", &format!("{same} From twenty to ten."))];
         assert_eq!(query.search("acme/zorb", &pages).rows.len(), 2);
         // A real copy is shown once, and what only its name has still counts.
