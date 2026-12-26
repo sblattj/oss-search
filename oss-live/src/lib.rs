@@ -232,7 +232,7 @@ impl LiveEngine {
                     &config.ecosystems_packages_base,
                 ),
                 deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
-                ranker: Ranker::with_default_config(),
+                ranker: Ranker::new(repo_search::signal_weights()),
                 repo_search_deadline: config.repo_search_deadline,
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),

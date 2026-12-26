@@ -21,15 +21,16 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "oss_search_repos",
-            description: "Find open-source repositories by topic, name, or description. Returns a ranked shortlist with pre-computed fitness evidence (stars, license class, last release, archived flag, one-line what-it-is, one-line the-catch), not a link dump. Lead with this for 'is there a tool for X' questions; use oss_search_code when the capability is an implementation detail no README advertises. A project named exactly like the query comes first (name_match). If fewer_words is present, nothing matched every word and the rows are looser matches for fewer_words.used only. If incomplete is present, a source failed: do not conclude that nothing exists.",
+            description: "Find open-source repositories by topic, name, or description. Returns a ranked shortlist with pre-computed fitness evidence (stars, license class, last release, archived flag, one-line what-it-is, one-line the-catch), not a link dump. Lead with this for 'is there a tool for X' questions; use oss_search_code when the capability is an implementation detail no README advertises. Describing a need? Give a few short wordings of it in one call (query plus wordings): projects that several wordings find rank higher. A project named exactly like the query comes first (name_match). If fewer_words is present, nothing matched every word and the rows are looser matches for fewer_words.used only. If incomplete is present, a source failed: do not conclude that nothing exists.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Topic or name search; 2-4 distinctive words work best. Exact names, owner/name and @scope/name all work. Alternative phrasings can be ';' separated: when nothing matches the whole text, the first three are tried one by one." },
+                    "wordings": { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 3, "description": "Up to 3 other short wordings (1-3 words each) of the same need, all searched in this call, e.g. query 'command line fuzzy finder' with ['fuzzy finder', 'interactive filter']. Use the words such a project would use about itself. Each costs one GitHub search; one that a source did not search is named in incomplete." },
                     "topic": { "type": "string", "description": "Exact topic tag (kebab-case), e.g. 'temporal-io'." },
                     "language": { "type": "string", "description": "Language constraint filter, e.g. 'TypeScript'." },
                     "min_stars": { "type": "integer", "minimum": 0 },
-                    "sort": { "type": "string", "enum": ["fitness", "stars", "updated"], "default": "fitness", "description": "'fitness' = activity >= license-compat >= maturity >= stars; star-sort alone buries newcomers." },
+                    "sort": { "type": "string", "enum": ["fitness", "stars", "updated"], "default": "fitness", "description": "'fitness' = the sources' own order plus dependents, stars, upkeep and license; star-sort alone buries newcomers." },
                     "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 30 },
                     "cursor": { "type": "string", "description": "Opaque cursor from a previous response's next_cursor." },
                     "fields": { "type": "array", "items": { "type": "string", "enum": ["what", "catch", "license", "recency", "stars", "urls"] }, "description": "Subset to return per row. Omitted fields still count toward total." },

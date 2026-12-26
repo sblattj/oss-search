@@ -418,9 +418,9 @@ impl SearchEngine for StubEngine {
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
         let offset = cursor_offset(&params.cursor, &input)?;
-        let phrasings: Vec<String> = params
-            .query
-            .split(';')
+        let phrasings: Vec<String> = std::iter::once(&params.query)
+            .chain(&params.wordings)
+            .flat_map(|q| q.split(';'))
             .map(|p| p.trim().to_lowercase())
             .filter(|p| !p.is_empty())
             .collect();

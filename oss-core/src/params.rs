@@ -33,6 +33,9 @@ pub struct LineRange {
 #[serde(deny_unknown_fields)]
 pub struct SearchReposParams {
     pub query: String,
+    /// Other short wordings of the same need, searched in the same call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wordings: Vec<String>,
     pub topic: Option<String>,
     pub language: Option<String>,
     pub min_stars: Option<u64>,
@@ -44,6 +47,10 @@ pub struct SearchReposParams {
     pub fields: Option<Vec<String>>,
     pub response_format: Option<ResponseFormat>,
 }
+
+/// Most `wordings` one `oss_search_repos` call takes besides its `query`: each
+/// one is a GitHub search, out of 10 a minute without a login.
+pub const MAX_WORDINGS: usize = 3;
 
 fn search_repos_default_limit() -> u64 {
     10
@@ -188,6 +195,7 @@ impl ToolParams for SearchReposParams {
     fn known_fields() -> &'static [&'static str] {
         &[
             "query",
+            "wordings",
             "topic",
             "language",
             "min_stars",
@@ -206,6 +214,22 @@ impl ToolParams for SearchReposParams {
                 "limit",
                 format!("limit {} exceeds maximum 30", self.limit),
                 "use limit <= 30, or page with cursor",
+                input,
+            ));
+        }
+        if self.wordings.len() > MAX_WORDINGS {
+            return Err(invalid(
+                "wordings",
+                format!("{} wordings exceed the maximum of {MAX_WORDINGS}", self.wordings.len()),
+                "pass the query and up to 3 other short wordings",
+                input,
+            ));
+        }
+        if self.wordings.iter().any(|w| w.trim().is_empty()) {
+            return Err(invalid(
+                "wordings",
+                "an empty wording finds nothing".to_string(),
+                "leave empty wordings out",
                 input,
             ));
         }
