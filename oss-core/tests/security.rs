@@ -2,7 +2,11 @@
 //! path, oss_fetch_file prompt-injection hygiene, error-echo sanitization,
 //! and ReDoS-shaped patterns through the escaper.
 
-use oss_core::{call_tool, sanitize_multiline, sanitize_str, SanitizeReport, StubEngine};
+use oss_core::{
+    call_tool, sanitize_multiline, sanitize_str, BackendState, BackendStatus, EngineOutput, FetchDocsParams,
+    FetchFileParams, FewerWords, GuideParams, RepoProfileParams, RepoTreeParams, SanitizeReport, SearchCodeParams,
+    SearchEngine, SearchReposParams, StubEngine, ToolError,
+};
 use serde_json::{json, Value};
 
 const FIXTURE_REPO: &str = "helix/edge-sdk";
@@ -221,4 +225,57 @@ fn long_names_in_an_error_stay_under_the_limit() {
             assert!(size <= oss_core::BYTE_CAP, "{size} bytes: {}", err.code());
         }
     }
+}
+
+/// An engine whose notices repeat text from outside.
+struct Noisy;
+
+impl SearchEngine for Noisy {
+    fn backend_status(&self, _tool: &str) -> Vec<BackendStatus> {
+        vec![BackendStatus {
+            backend: "github".into(),
+            status: BackendState::Error,
+            detail: Some("answered \u{202E}evil\u{2066}".into()),
+        }]
+    }
+    fn search_repos(&self, _: &SearchReposParams) -> Result<EngineOutput, ToolError> {
+        let mut out = EngineOutput::complete(vec![json!({"re\u{202E}po": {"in\u{2069}ner": 1}})]);
+        out.partial = true;
+        out.fewer_words = Some(FewerWords {
+            used: Some("a\u{202E}b".into()),
+            tried: vec!["a\u{202E}b".into(), "\u{1b}[31ma".into()],
+            note: "looked for a\u{202B}b".into(),
+        });
+        Ok(out)
+    }
+    fn search_code(&self, _: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
+        unreachable!()
+    }
+    fn repo_profile(&self, _: &RepoProfileParams) -> Result<EngineOutput, ToolError> {
+        unreachable!()
+    }
+    fn repo_tree(&self, _: &RepoTreeParams) -> Result<EngineOutput, ToolError> {
+        unreachable!()
+    }
+    fn fetch_file(&self, _: &FetchFileParams) -> Result<EngineOutput, ToolError> {
+        unreachable!()
+    }
+    fn fetch_docs(&self, _: &FetchDocsParams) -> Result<EngineOutput, ToolError> {
+        unreachable!()
+    }
+    fn guide(&self, _: &GuideParams) -> Result<EngineOutput, ToolError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn notices_and_keys_hold_no_raw_direction_characters() {
+    let out = call_tool(&Noisy, "oss_search_repos", Some(json!({"query": "x"}))).unwrap();
+    let raw = out.to_string();
+    for c in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
+        assert!(!raw.contains(c), "raw U+{:04X}: {raw}", c as u32);
+    }
+    assert!(!raw.contains("\\u001b") && raw.contains("<U+202E>"), "{raw}");
+    assert_eq!(out["results"][0]["re<U+202E>po"]["in<U+2069>ner"], 1);
+    assert_eq!(out["fewer_words"]["used"], "a<U+202E>b");
 }

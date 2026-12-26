@@ -87,6 +87,11 @@ pub fn malformed_cursor(cursor: &str, input: &Value) -> ToolError {
 }
 
 pub trait SearchEngine: Send + Sync {
+    /// Set when the data is made up. Every answer and error then says so, in
+    /// these words.
+    fn samples_note(&self) -> Option<&'static str> {
+        None
+    }
     fn backend_status(&self, tool: &str) -> Vec<BackendStatus>;
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError>;
     fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError>;

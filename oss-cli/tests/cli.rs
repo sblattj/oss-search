@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 fn run_cli(args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_oss-cli"))
+        .args(["--engine", "samples"])
         .args(args)
         .output()
         .expect("run oss-cli");
@@ -33,6 +34,7 @@ fn mcp_call(name: &str, args: Value) -> Value {
         "oss-mcp binary not built; run `cargo test -p oss-mcp -p oss-cli -p oss-core` so both binaries exist",
     );
     let mut child = Command::new(binary)
+        .args(["--engine", "samples"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -202,7 +204,7 @@ fn guide_snapshot_matches_dispatch() {
 #[test]
 fn cli_error_is_typed_json_on_stderr() {
     let out = Command::new(env!("CARGO_BIN_EXE_oss-cli"))
-        .args(["search-repos", "--query", "x", "--limit", "999"])
+        .args(["--engine", "samples", "search-repos", "--query", "x", "--limit", "999"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -230,5 +232,49 @@ fn cli_parity_with_mcp_all_seven_tools() {
         let cli = run_cli(&cli_args);
         let mcp = mcp_call(tool, args);
         assert_eq!(cli, mcp, "CLI and MCP payloads differ for {tool}");
+    }
+}
+
+/// Without a setting the command line asks the remote sources, as the server
+/// does; samples only come by name, and say so on stdout and stderr.
+#[test]
+fn default_asks_the_remote_sources_and_samples_come_by_name() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oss-cli"))
+            .args(args)
+            // Nothing listens there, so every request fails at once.
+            .envs([("HTTPS_PROXY", "http://127.0.0.1:1"), ("NO_PROXY", ""), ("GITHUB_TOKEN", "")])
+            .env("GITHUB_TOKEN_COMMAND", "")
+            .env("OSS_SEARCH_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (answer, String::from_utf8(out.stderr).unwrap())
+    };
+    for live in [&[][..], &["--live"]] {
+        let (answer, _) = run(&[live, &["search-code", "--probe", "spawn_worker"]].concat());
+        assert_eq!(answer["results"], json!([]), "{answer}");
+        assert_eq!(answer["partial"], true, "{answer}");
+        assert!(answer.get("samples").is_none(), "{answer}");
+        assert!(answer["backend_status"].to_string().contains("grep.app"), "{answer}");
+    }
+    let (answer, stderr) = run(&["--engine", "samples", "search-code", "--probe", "spawn_worker"]);
+    assert_ne!(answer["results"], json!([]));
+    assert_eq!(answer["samples"], oss_core::SAMPLES_NOTE);
+    assert!(stderr.contains(oss_core::SAMPLES_NOTE), "{stderr}");
+}
+
+#[test]
+fn engine_options_work_after_the_command_and_the_last_one_wins() {
+    for args in [
+        &["guide", "--engine", "samples"][..],
+        &["--live", "--live", "--engine", "live", "--engine", "samples", "guide"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_oss-cli")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(answer["samples"].is_string(), "{args:?}: {answer}");
     }
 }

@@ -322,6 +322,9 @@ fn corpus() -> Vec<StubRepo> {
     ]
 }
 
+/// Carried by every answer of [`StubEngine`].
+pub const SAMPLES_NOTE: &str = "These are made-up samples, not search results: the repositories, code and numbers do not exist. Start without --engine samples to search for real.";
+
 pub struct StubEngine;
 
 impl Default for StubEngine {
@@ -394,25 +397,16 @@ fn repo_row(r: &StubRepo, fields: &Option<Vec<String>>) -> Value {
 }
 
 impl SearchEngine for StubEngine {
-    fn backend_status(&self, tool: &str) -> Vec<BackendStatus> {
-        match tool {
-            "oss_search_repos" | "oss_search_code" => vec![
-                BackendStatus::ok("grep.app"),
-                BackendStatus::ok("sourcegraph"),
-            ],
-            "oss_repo_profile" | "oss_repo_tree" | "oss_fetch_file" => {
-                vec![BackendStatus::ok("github-raw")]
-            }
-            "oss_fetch_docs" => vec![
-                BackendStatus::ok("llms-txt"),
-                BackendStatus {
-                    backend: "docs-pages".into(),
-                    status: BackendState::Degraded,
-                    detail: Some("one page behind origin".into()),
-                },
-            ],
-            _ => vec![BackendStatus::ok("static")],
-        }
+    fn samples_note(&self) -> Option<&'static str> {
+        Some(SAMPLES_NOTE)
+    }
+
+    fn backend_status(&self, _tool: &str) -> Vec<BackendStatus> {
+        vec![BackendStatus {
+            backend: "samples".into(),
+            status: BackendState::Ok,
+            detail: Some("made-up data; no source was asked".into()),
+        }]
     }
 
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
@@ -745,7 +739,7 @@ impl SearchEngine for StubEngine {
                 "status": "not_served",
                 "build_command": "oss-cli hotset build",
                 "index_dir": "<OSS_SEARCH_HOME ?? ~/.cache/oss-search>/index",
-                "note": "oss-mcp auto-detects a built hot-set at startup and serves local results first (backend local_index); build one to enable it"
+                "note": "a built hot-set is found at startup and answers alone (backend local_index); start with --live to ask the remote sources too"
             },
             "license_classes": {
                 "permissive": "MIT/Apache-2.0/BSD — safe to vendor",

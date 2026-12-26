@@ -1,17 +1,16 @@
+mod transport;
+
 use std::sync::Arc;
 
-use oss_core::{SearchEngine, StubEngine};
-use oss_live::hotset::{BrokenIndexEngine, HotsetEngine, MergedEngine};
-use oss_live::LiveEngine;
+use oss_core::{sanitize_str, shorten, SanitizeReport, SearchEngine};
+use oss_live::select::{open_engine, parse_engine_flag, EngineFlag};
 use oss_mcp::version::VERSION;
-use oss_mcp::{choose_engine, parse_engine_flag, EngineChoice};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, ContentBlock, ListToolsResult, PaginatedRequestParams,
     ServerCapabilities, ServerInfo, TextContent, Tool,
 };
 use rmcp::service::{QuitReason, RequestContext, RoleServer};
-use rmcp::transport::io::stdio;
 use rmcp::ServiceExt;
 use serde_json::Value;
 
@@ -25,11 +24,13 @@ struct OssServer {
 
 impl ServerHandler for OssServer {
     fn get_info(&self) -> ServerInfo {
+        let mut instructions = "OSS search for agents: discover repos, vet by code idioms, drill into files and docs. Call oss_guide once when unsure which tool to use.".to_string();
+        if let Some(samples) = self.engine.samples_note() {
+            instructions = format!("{samples} {instructions}");
+        }
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new("oss-mcp", VERSION))
-            .with_instructions(
-                "OSS search for agents: discover repos, vet by code idioms, drill into files and docs. Call oss_guide once when unsure which tool to use.",
-            )
+            .with_instructions(instructions)
     }
 
     async fn list_tools(
@@ -68,13 +69,13 @@ impl ServerHandler for OssServer {
         // synchronous dispatch must run on a blocking thread, not this one.
         let engine = self.engine.clone();
         let result =
-            tokio::task::spawn_blocking(move || oss_core::call_tool(engine.as_ref(), &name, arguments))
+            tokio::task::spawn_blocking(move || oss_core::answer(engine.as_ref(), &name, arguments))
                 .await
                 .map_err(|e| rmcp::ErrorData::internal_error(format!("engine join error: {e}"), None))?
                 ;
         let (payload, is_ok) = match result {
             Ok(v) => (v, true),
-            Err(e) => (e.to_json(), false),
+            Err(e) => (e, false),
         };
         let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         let block = ContentBlock::Text(TextContent::new(text));
@@ -98,35 +99,36 @@ const USAGE: &str = "\
 oss-mcp — OSS search MCP server for agents
 
 USAGE:
-    oss-mcp [--live] [--engine stub|live|hotset]
+    oss-mcp [--live] [--engine live|hotset|samples]
 
 OPTIONS:
-        --live      Federate with real backends (GitHub code search, grep.app, Sourcegraph,
-                    npms.io, crates.io, NuGet, PyPI through ecosyste.ms, deps.dev).
-        --engine E  Force an engine: stub (offline fixtures), live (remote
-                    backends only), or hotset (local index only; exits if no
-                    index is built).
+        --live      With a local index: also ask the remote sources. Without
+                    one this is already the default.
+        --engine E  Force an engine: live (remote sources only), hotset (local
+                    index only; exits if no index is built), or samples (made-up
+                    data for trying out the tools, no network; every answer says
+                    it is made up; was called stub before 0.6.0).
     -h, --help      Print this help and exit (never starts the stdio server)
     -V, --version   Print version and exit
 
 ENGINE SELECTION
-    An explicit --engine value wins. Without one, oss-mcp auto-detects a
-    built hot-set at <OSS_SEARCH_HOME ?? ~/.cache/oss-search>/index: when
-    it exists and loads, local results are served first (backend
-    local_index), merged with the remote backends when --live is also
-    passed; otherwise the offline stub engine serves, and --live alone
-    serves the live engine. Build the hot-set with `oss-cli hotset build`.
+    By default oss-mcp searches for real: it asks GitHub, grep.app, Sourcegraph,
+    npms.io, ecosyste.ms and deps.dev. When a hot-set is built at
+    <OSS_SEARCH_HOME ?? ~/.cache/oss-search>/index, that local index answers
+    instead, and --live adds the remote sources to it. Build one with
+    `oss-cli hotset build`. An explicit --engine value wins over all of this.
+    oss-cli takes the same options and follows the same rules.
 
 With no arguments, oss-mcp serves MCP over stdio; run it from your agent host
-and it exits when stdin closes. Set GITHUB_TOKEN in the environment for --live
+and it exits when stdin closes. Set GITHUB_TOKEN in the environment to add
 GitHub code search, or GITHUB_TOKEN_COMMAND (e.g. `gh auth token`) to read the
 token from a command that is re-run after a 401, so a rotated token needs no
 restart.";
 
 /// Parse the argument vector (argv[1..]) into (live, engine).
-fn parse_args(args: &[String]) -> Result<(bool, Option<String>), String> {
+fn parse_args(args: &[String]) -> Result<(bool, Option<EngineFlag>), String> {
     let mut live = false;
-    let mut engine: Option<String> = None;
+    let mut engine: Option<EngineFlag> = None;
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -134,16 +136,13 @@ fn parse_args(args: &[String]) -> Result<(bool, Option<String>), String> {
             "--live" => live = true,
             "--engine" => {
                 let value = args.get(i + 1).ok_or_else(|| {
-                    "--engine requires a value (stub, live, or hotset)".to_string()
+                    "--engine requires a value (live, hotset, or samples)".to_string()
                 })?;
-                parse_engine_flag(value)?;
-                engine = Some(value.clone());
+                engine = Some(parse_engine_flag(value)?);
                 i += 1;
             }
             _ if arg.starts_with("--engine=") => {
-                let value = &arg["--engine=".len()..];
-                parse_engine_flag(value)?;
-                engine = Some(value.to_string());
+                engine = Some(parse_engine_flag(&arg["--engine=".len()..])?);
             }
             other => {
                 return Err(format!("unrecognized argument '{other}'"));
@@ -154,22 +153,18 @@ fn parse_args(args: &[String]) -> Result<(bool, Option<String>), String> {
     Ok((live, engine))
 }
 
-fn live_engine() -> LiveEngine {
-    if std::env::var("GITHUB_TOKEN").map_or(true, |t| t.is_empty())
-            && std::env::var("GITHUB_TOKEN_COMMAND").map_or(true, |t| t.trim().is_empty())
-        {
-        eprintln!(
-            "warning: GITHUB_TOKEN is not set; GitHub code search requires auth and will answer 401 (unauthenticated contents/tree budget is 60/hr)"
-        );
-    }
-    LiveEngine::new()
+/// An error that can quote an argument or a message from the client, made safe
+/// and short enough to print.
+fn brief(problem: &str) -> String {
+    shorten(&sanitize_str(problem, &mut SanitizeReport::default()), 300)
 }
 
 fn main() {
     // Invocation guard: resolve --help/--version and reject unknown arguments
     // BEFORE any environment read or engine construction, so inspection and
     // typo'd invocations can never start (or block on) the stdio server.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> =
+        std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return;
@@ -181,92 +176,40 @@ fn main() {
     let (live, engine_flag) = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(problem) => {
-            eprintln!("oss-mcp: {problem}\n\n{USAGE}");
+            eprintln!("oss-mcp: {}\n\n{USAGE}", brief(&problem));
             std::process::exit(2);
         }
     };
 
-    // Hot-set auto-detection (only after the invocation guards): attempt a
-    // load only when the index directory exists, and fall back with a
-    // warning when a present index fails to load. Code search answers repeat
-    // that warning, unless --engine says not to use the index anyway.
-    let hotset_dir = oss_live::hotset::default_index_dir();
-    let mut broken_index = None;
-    // An error here (no permission, say) means it cannot be read, not that it
-    // is absent.
-    let hotset = if hotset_dir.try_exists().unwrap_or(true) {
-        match HotsetEngine::open(&hotset_dir) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!(
-                    "oss-mcp: warning: hot-set at {} failed to load ({e}); serving without it",
-                    hotset_dir.display()
-                );
-                broken_index = engine_flag.is_none().then_some(e);
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let choice = match choose_engine(live, engine_flag.as_deref(), hotset.is_some()) {
-        Ok(c) => c,
+    let opened = match open_engine(live, engine_flag) {
+        Ok(opened) => opened,
         Err(problem) => {
             eprintln!("oss-mcp: {problem}\n\n{USAGE}");
             std::process::exit(2);
         }
     };
-    let mut handler = match choice {
-        EngineChoice::Stub => OssServer {
-            engine: Arc::new(StubEngine::new()),
-        },
-        EngineChoice::Live => OssServer {
-            engine: Arc::new(live_engine()),
-        },
-        EngineChoice::Hotset => {
-            let hotset = hotset.expect("choice Hotset implies hotset loaded");
-            eprintln!(
-                "oss-mcp: engine: hotset ({} docs from {})",
-                hotset.doc_count(),
-                hotset.index_dir().display()
-            );
-            OssServer {
-                engine: Arc::new(hotset),
-            }
-        }
-        EngineChoice::Merged => {
-            let hotset = hotset.expect("choice Merged implies hotset loaded");
-            eprintln!(
-                "oss-mcp: engine: hotset+live ({} docs from {})",
-                hotset.doc_count(),
-                hotset.index_dir().display()
-            );
-            OssServer {
-                engine: Arc::new(MergedEngine::new(hotset, live_engine())),
-            }
-        }
-    };
-    if let Some(reason) = broken_index {
-        handler.engine = Arc::new(BrokenIndexEngine::new(handler.engine, reason));
+    for warning in &opened.warnings {
+        eprintln!("oss-mcp: warning: {warning}");
     }
+    eprintln!("oss-mcp: engine: {}", opened.serving);
+    let handler = OssServer { engine: opened.engine };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     runtime.block_on(async move {
-        let transport = stdio();
+        let transport = transport::GuardedStdio::new(tokio::io::stdin(), tokio::io::stdout());
         let server = match handler.serve(transport).await {
             Ok(server) => server,
             Err(e) => {
-                eprintln!("oss-mcp: stdio server failed to start: {e}");
+                eprintln!("oss-mcp: stdio server failed to start: {}", brief(&e.to_string()));
                 std::process::exit(1);
             }
         };
         let code = match server.waiting().await {
             Ok(QuitReason::Closed) | Ok(QuitReason::Cancelled) => 0,
             Ok(QuitReason::JoinError(e)) | Err(e) => {
-                eprintln!("oss-mcp: server stopped abnormally: {e}");
+                eprintln!("oss-mcp: server stopped abnormally: {}", brief(&e.to_string()));
                 1
             }
             _ => 0,

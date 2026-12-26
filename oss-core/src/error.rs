@@ -115,6 +115,15 @@ impl ToolError {
     }
 
     pub fn to_json(&self) -> Value {
+        self.labeled_json(None)
+    }
+
+    /// The error as `engine` answers it: marked when its data is made up.
+    pub(crate) fn to_json_from(&self, engine: &dyn crate::SearchEngine) -> Value {
+        self.labeled_json(engine.samples_note())
+    }
+
+    fn labeled_json(&self, samples: Option<&str>) -> Value {
         let mut v = serde_json::json!({
             "error": {
                 "code": self.code(),
@@ -124,6 +133,9 @@ impl ToolError {
                 "correction": self.correction(),
             }
         });
+        if let Some(samples) = samples {
+            v["samples"] = samples.into();
+        }
         // Error responses must meet the same output-hygiene bar as success
         // responses: attacker-controlled input is echoed in message/
         // input_echo, so strip control chars and escape bidi overrides here
@@ -131,10 +143,10 @@ impl ToolError {
         crate::shaping::sanitize_value(&mut v, &mut crate::shaping::SanitizeReport::default());
         // The caller's own text can be any length, in the echo and quoted in the
         // message. If that is not enough the echo goes, never the advice.
-        if v.to_string().len() > crate::BYTE_CAP {
+        if crate::wire_len(&v) > crate::BYTE_CAP {
             shorten_strings(&mut v, 2_000);
         }
-        if v.to_string().len() > crate::BYTE_CAP {
+        if crate::wire_len(&v) > crate::BYTE_CAP {
             v["error"]["input_echo"] = Value::String("left out: too long to repeat".to_string());
         }
         v
