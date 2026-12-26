@@ -435,7 +435,10 @@ async fn a_hostile_index_costs_little_and_is_cut() {
     let world = World::new("https://docs.zorb.example", &[]).await;
     let index = format!("# Zorb\n\n{}", "](/a.md)".repeat(100_000));
     on(&world.site, "/llms.txt", text(&index)).await;
+    let started = std::time::Instant::now();
     let out = world.ask("pool").await;
+    // Seconds at most; the room is for a busy machine.
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     assert!(not_read(&out).contains("after the first 5000"), "{out}");
     assert!(out.to_string().len() <= oss_core::BYTE_CAP);
 }
