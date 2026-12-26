@@ -809,3 +809,78 @@ async fn many_reasons_hide_no_wording() {
         assert!(said.contains(part), "{part}: {said}");
     }
 }
+
+/// Everything slow at once: GitHub needs its time for each of four wordings
+/// and a registry hangs. One limit holds for all of it, and the answer has what
+/// came in time and names what did not.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_wordings_and_a_hung_registry_share_one_limit() {
+    let server = all_well().await;
+    let hit = json!({"full_name": "acme/ghzorb", "html_url": "https://github.com/acme/ghzorb",
+                     "description": "a repo", "language": "Rust", "stargazers_count": 50, "forks_count": 1,
+                     "pushed_at": "2999-01-01T00:00:00Z", "archived": false, "topics": []});
+    let slow = ok(json!({"total_count": 1, "incomplete_results": false, "items": [hit]}));
+    answer(&server, "/search/repositories", 1, slow.set_delay(Duration::from_millis(1_400))).await;
+    answer(&server, CRATES, 1, crate_rows(&[]).set_delay(Duration::from_secs(60))).await;
+    let mut config = LiveEngineConfig::all_at(server.uri());
+    config.package_search = true;
+    config.package_search_limit = Duration::from_secs(2);
+    config.repo_search_deadline = Duration::from_secs(4);
+
+    let args = json!({"query": "zorblat parser", "wordings": ["parse zorblat", "zorblat reader", "zorblat grammar"]});
+    let (out, took) = search_with(config, args).await;
+
+    assert!(took < Duration::from_secs(7), "took {took:?}");
+    let names = names(&out);
+    for name in ["acme/ghzorb", "pyzorb", "NZorb"] {
+        assert!(names.iter().any(|n| n.contains(name)), "{name}: {names:?}");
+    }
+    let said = out["incomplete"].as_str().unwrap();
+    assert!(said.contains("github") && said.contains("crates.io"), "{said}");
+    assert!(said.contains("zorblat grammar"), "{said}");
+}
+
+/// Long texts full of quotes from every source at once, and reasons for what is
+/// missing: the answer stays under the limit and paging still shows every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_answer_of_every_source_stays_under_the_size_limit() {
+    let server = all_well().await;
+    let what = "zorblat parser \"\\\" ".repeat(400);
+    let named = |start: &str| -> Vec<String> { (0..15).map(|n| format!("{start}{n}")).collect() };
+    let (py, rs, net) = (named("pyz"), named("rz"), named("NZ"));
+    let rows = |of: &[String]| -> Vec<(String, u64)> { of.iter().map(|n| (n.clone(), 5_000)).collect() };
+    let (py, rs, net) = (rows(&py), rows(&rs), rows(&net));
+    let with_text = |of: &[(String, u64)]| -> Vec<(String, String, u64)> {
+        of.iter().map(|(n, u)| (n.clone(), what.clone(), *u)).collect()
+    };
+    let (py, rs, net) = (with_text(&py), with_text(&rs), with_text(&net));
+    fn refs(of: &[(String, String, u64)]) -> Vec<(&str, &str, u64)> {
+        of.iter().map(|(n, w, u)| (n.as_str(), w.as_str(), *u)).collect()
+    }
+    answer(&server, PYPI, 2, pypi_rows(&refs(&py))).await;
+    answer(&server, CRATES, 2, crate_rows(&refs(&rs))).await;
+    answer(&server, NUGET, 2, nuget_rows(&refs(&net))).await;
+    let wordings = json!(["zorblat reader", "gizmo user:acme", "snark user:acme"]);
+    let (mut seen, mut cursor) = (Vec::new(), Value::Null);
+    for page in 0.. {
+        assert!(page < 20, "no end: {seen:?}");
+        let mut args = json!({"query": "zorblat parser", "wordings": wordings, "limit": 30});
+        if !cursor.is_null() {
+            args["cursor"] = cursor;
+        }
+        let out = search(&server, args).await;
+        let bytes = oss_core::wire_len(&out);
+        assert!(bytes <= oss_core::BYTE_CAP, "page {page}: {bytes} bytes");
+        seen.extend(names(&out));
+        cursor = out["next_cursor"].clone();
+        if cursor.is_null() {
+            assert_eq!(seen.len() as u64, out["total"].as_u64().unwrap(), "{seen:?}");
+            break;
+        }
+    }
+    let every = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), every, "a row came twice");
+    assert!(every > 20, "{every} rows");
+}

@@ -443,6 +443,19 @@ async fn a_hostile_index_costs_little_and_is_cut() {
     assert!(out.to_string().len() <= oss_core::BYTE_CAP);
 }
 
+/// A page that is not read is named by its address, and a site can list
+/// addresses of up to 1,000 characters.
+#[tokio::test]
+async fn long_addresses_do_not_break_the_size_limit() {
+    let world = World::new("https://docs.zorb.example", &[]).await;
+    let links: String =
+        (0..12).map(|n| format!("- [Pool {n}](https://docs.zorb.example/pool-{n}-{}.md)\n", "a".repeat(950))).collect();
+    on(&world.site, "/llms.txt", text(&format!("# Zorb\n\n{links}"))).await;
+    let out = world.ask("pool").await;
+    assert!(oss_core::wire_len(&out) <= oss_core::BYTE_CAP, "{} bytes", oss_core::wire_len(&out));
+    assert!(not_read(&out).contains("docs.zorb.example/pool-"), "{out}");
+}
+
 #[tokio::test]
 async fn the_page_named_like_the_search_leads_the_list() {
     // Tried first, but only a web page; the other links are named otherwise.
