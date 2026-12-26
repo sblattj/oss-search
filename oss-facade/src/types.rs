@@ -12,12 +12,22 @@ pub struct Filters {
     pub regexp: bool,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    /// How long to wait for the source, from the moment it is asked. Our own
+    /// request pace may take as long again before that. `None` leaves it to the client.
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {
     pub start: u64,
     pub end: u64,
+}
+
+/// One line of a file; `number` counts from 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub number: u64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +40,8 @@ pub struct Hit {
     pub repository: Option<String>,
     pub line_ranges: Vec<LineRange>,
     pub snippet: String,
+    /// The snippet line by line, when the source says where its lines are.
+    pub lines: Vec<Line>,
     pub license: Option<String>,
     pub score: Option<f64>,
 }
@@ -39,6 +51,10 @@ pub enum Status {
     Ok,
     Degraded { reason: String },
     Unavailable { reason: String },
+    /// Still answering when `Filters::timeout` was over. Hits that arrived by
+    /// then are kept. `own_pace`: it was not asked at all, our own limit of
+    /// requests a minute did not allow it yet.
+    TooSlow { waited: Duration, own_pace: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +80,13 @@ impl BackendResponse {
             },
             warnings: Vec::new(),
             elapsed,
+        }
+    }
+
+    pub fn too_slow(waited: Duration, own_pace: bool) -> Self {
+        Self {
+            status: Status::TooSlow { waited, own_pace },
+            ..Self::unavailable("", waited)
         }
     }
 

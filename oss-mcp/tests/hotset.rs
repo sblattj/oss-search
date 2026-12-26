@@ -246,11 +246,7 @@ fn hotset_snippets_and_stub_probe_negative_over_stdio() {
         .iter()
         .find(|r| r["path"] == "src/lib.rs")
         .unwrap_or_else(|| panic!("no src/lib.rs snippet row: {rows:?}"));
-    assert!(
-        row["locator"].as_str().unwrap().starts_with("src/lib.rs:L"),
-        "locator: {}",
-        row["locator"]
-    );
+    assert_eq!(row["locator"], json!(format!("src/lib.rs:{}", row["match_line"])));
     assert_eq!(row["backends"][0], "local_index");
 
     // The stub fixture idiom is a true negative against the hot-set.

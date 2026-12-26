@@ -47,6 +47,11 @@ impl Http {
         Self { client, timeout }
     }
 
+    /// The same client with another time limit per request.
+    pub fn with_limit(&self, timeout: Duration) -> Self {
+        Self { client: self.client.clone(), timeout }
+    }
+
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -112,7 +117,7 @@ impl Http {
         let mut short_retry_used = false;
         loop {
             attempt += 1;
-            let mut req = self.client.request(method.clone(), url);
+            let mut req = self.client.request(method.clone(), url).timeout(self.timeout);
             for (key, value) in headers {
                 req = req.header(*key, value.as_str());
             }

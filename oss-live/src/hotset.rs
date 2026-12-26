@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 
 use crate::LiveEngine;
 use crate::code_search::{query_error, Cursor};
+use crate::evidence::{Probe, LOOKUP_KEY, MAY_HAVE_MOVED};
 use crate::status;
 use crate::util::strip_probe_delimiters;
 
@@ -195,6 +196,8 @@ struct FileHit {
     repo: String,
     path: String,
     matches: Vec<LineMatch>,
+    /// The probe the matches are for; `probes` has every one that hit.
+    matched: String,
     probes: BTreeSet<String>,
 }
 
@@ -240,11 +243,11 @@ fn repo_rollup_rows(
             let sample = hits.iter().find_map(|h| {
                 h.matches.first().map(|m| {
                     format!(
-                        "{}:{} {} <- probe '{}'",
+                        "{}:{} ({MAY_HAVE_MOVED}) {} <- probe '{}'",
                         h.path,
                         m.line_no,
                         m.line_text,
-                        h.probes.iter().next().cloned().unwrap_or_default()
+                        h.matched
                     )
                 })
             });
@@ -269,11 +272,14 @@ fn snippet_rows(hits: &[FileHit]) -> Vec<Value> {
             Some(json!({
                 "repo": hit.repo,
                 "path": hit.path,
-                "locator": hit.path,
+                "locator": format!("{}:{}", hit.path, first.line_no),
                 "start_line": 0,
                 "end_line": 0,
                 "match_line": first.line_no,
-                "probe": hit.probes.iter().next().cloned().unwrap_or_default(),
+                "snippet": first.line_text,
+                // The index can hold an older copy than the branch linked to.
+                "note": MAY_HAVE_MOVED,
+                "probe": hit.matched,
                 "lines": [],
                 "backends": [LOCAL_INDEX_BACKEND],
                 "url": format!("https://github.com/{}/blob/main/{}", hit.repo, hit.path),
@@ -292,7 +298,7 @@ impl HotsetEngine {
         // pattern/kind/filters so typed errors match across engines.
         let mut probes: Vec<(String, bool)> = Vec::new();
         for probe in &params.probes {
-            let (pattern, is_regex) = strip_probe_delimiters(probe);
+            let (pattern, is_regex) = oss_core::probe_pattern(probe);
             let mut obj = json!({ "pattern": pattern });
             if is_regex {
                 obj["kind"] = json!("regex");
@@ -351,17 +357,22 @@ impl HotsetEngine {
                         repo: r.repo.clone(),
                         path: r.path.clone(),
                         matches: Vec::new(),
+                        matched: String::new(),
                         probes: BTreeSet::new(),
                     });
                 entry.place = entry.place.min(place);
-                entry.probes.insert(pattern.clone());
+                // As written, like the rows of the other sources.
+                let written = &params.probes[probe];
+                entry.probes.insert(written.clone());
                 if entry.matches.is_empty() {
                     entry.matches = r.matches.clone();
+                    entry.matched = written.clone();
                 }
             }
         }
 
         let mut hits: Vec<FileHit> = merged.into_values().collect();
+        self.show_the_match(&mut hits);
         hits.sort_by_key(|hit| hit.place);
         let all_rows: Vec<Value> = match params.mode {
             CodeSearchMode::Repos => {
@@ -386,9 +397,30 @@ impl HotsetEngine {
         Ok((all_rows, status))
     }
 
+    /// The index cuts a long line at its end, and the match can be behind that.
+    fn show_the_match(&self, hits: &mut [FileHit]) {
+        for hit in hits {
+            let (Some(first), Ok(probe)) = (hit.matches.first_mut(), Probe::new(&hit.matched)) else {
+                continue;
+            };
+            let whole = first
+                .line_text
+                .ends_with('…')
+                .then(|| self.read_doc(self.find_doc(&hit.repo, &hit.path)?).ok())
+                .flatten()
+                .and_then(|text| Some(text.lines().nth(first.line_no as usize - 1)?.to_string()));
+            first.line_text = probe.show(whole.as_deref().unwrap_or(&first.line_text));
+        }
+    }
+
     /// Reads the matching lines into the local rows of a page.
     fn fill_snippets(&self, page: &mut [Value]) {
         for row in page {
+            // The rows with the line of a source have no `lines`: the local
+            // copy can be older than the file it found.
+            if !row["lines"].is_array() {
+                continue;
+            }
             let (Some(repo), Some(path), Some(line)) =
                 (row["repo"].as_str(), row["path"].as_str(), row["match_line"].as_u64())
             else {
@@ -400,7 +432,6 @@ impl HotsetEngine {
             let file_lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
             let snip = format_snippet(path, &file_lines, line, DEFAULT_CONTEXT_LINES);
             row["lines"] = json!(snip.lines);
-            row["locator"] = json!(snip.locator);
             row["start_line"] = json!(snip.start_line);
             row["end_line"] = json!(snip.end_line);
         }
@@ -790,6 +821,28 @@ fn merge_local_remote(mut rows: Vec<Value>, remote: Vec<Value>, mode: CodeSearch
     rows
 }
 
+/// The line of a source goes with a link to the version it is in, so it beats
+/// the one of the local copy. Line, number and link are taken together.
+fn take_evidence(local: &mut Value, remote: &Value) {
+    let has_line = |row: &Value| {
+        row["snippet"].is_string()
+            || (row["sample_evidence"].is_string()
+                && row.get(LOOKUP_KEY).is_none_or(|wanted| !wanted["text"].is_null()))
+    };
+    if has_line(local) && !has_line(remote) {
+        return;
+    }
+    let (Some(local), Some(remote)) = (local.as_object_mut(), remote.as_object()) else { return };
+    const TAKEN: [&str; 8] =
+        ["sample_evidence", "locator", "probe", "match_line", "snippet", "note", "url", LOOKUP_KEY];
+    for key in TAKEN.into_iter().chain(["lines", "start_line", "end_line"]) {
+        local.remove(key);
+        if let Some(value) = remote.get(key) {
+            local.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 fn union_into(local: &mut Value, remote: &Value) {
     let mut backends: Vec<Value> = local["backends"].as_array().cloned().unwrap_or_default();
     for b in remote["backends"].as_array().unwrap_or(&Vec::new()) {
@@ -810,9 +863,7 @@ fn union_into(local: &mut Value, remote: &Value) {
         local["probes_hit"] = Value::Array(probes.clone());
         local["probe_breadth"] = json!(probes.len());
     }
-    if local["sample_evidence"].is_null() && !remote["sample_evidence"].is_null() {
-        local["sample_evidence"] = remote["sample_evidence"].clone();
-    }
+    take_evidence(local, remote);
     if local["hit_files"].is_u64() && remote["hit_files"].is_u64() {
         local["hit_files"] =
             json!(local["hit_files"].as_u64().unwrap_or(0) + remote["hit_files"].as_u64().unwrap_or(0));
@@ -841,6 +892,7 @@ impl SearchEngine for MergedEngine {
         group.statuses.insert(0, local_status);
         let mut out = group.page(&cursor, params.limit);
         self.hotset.fill_snippets(&mut out.results);
+        self.live.look_up_lines(&mut out.results, params);
         Ok(out)
     }
 
@@ -1045,7 +1097,7 @@ mod tests {
             .find(|r| r["path"] == "src/lib.rs")
             .unwrap_or_else(|| panic!("no src/lib.rs snippet row: {rows:?}"));
         assert!(
-            row["locator"].as_str().unwrap().starts_with("src/lib.rs:L"),
+            row["locator"].as_str().unwrap() == format!("src/lib.rs:{}", row["match_line"]),
             "locator: {}",
             row["locator"]
         );

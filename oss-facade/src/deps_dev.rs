@@ -329,6 +329,7 @@ impl BackendClient for DepsDevClient {
                     path: None,
                     url: None,
                     line_ranges: Vec::new(),
+                    lines: Vec::new(),
                     snippet: format!("{snippet} @ {}", v.version),
                     license: None,
                     score: None,

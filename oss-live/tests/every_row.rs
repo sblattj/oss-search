@@ -723,12 +723,14 @@ async fn every_tree_row_has_a_type() {
 }
 
 #[tokio::test]
-async fn github_text_wins_over_grep_app() {
+async fn line_with_a_number_wins_over_one_without() {
     let server = MockServer::start().await;
     github(&server, files(0..1, 5)).await;
     grep(&server, &files(0..1, 5)).await;
     let out = call(&server, "oss_search_code", snippets(5)).await.unwrap();
-    assert_eq!(out["results"][0]["snippet"], json!("spawn_worker()"));
+    // GitHub sends "spawn_worker()" without a number, grep.app this with one.
+    assert_eq!(out["results"][0]["snippet"], json!("spawn_worker();"));
+    assert_eq!(out["results"][0]["match_line"], json!(1));
 }
 
 #[tokio::test]

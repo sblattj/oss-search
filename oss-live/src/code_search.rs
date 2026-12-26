@@ -14,7 +14,12 @@
 //!
 //! A probe or source that fails is left out of the rest of the walk, and the
 //! cursor names it (`without:g2@1`): the other rows keep their places, and
-//! every later page still says what is missing.
+//! every later page still says what is missing. A source that was cut off with
+//! some rows can give others when asked again. The cursor has a checksum of those
+//! rows (`cut:s1@N`), and is turned down when asking again gave other ones.
+//!
+//! A source gets `wait_seconds` per question. After that it is left out like
+//! one that failed, and its other probes are not asked either.
 //!
 //! Requests: the answers are remembered for the next page, so a call makes at
 //! most one request per probe and source. Without that memory (a new process)
@@ -33,8 +38,8 @@ use oss_facade::{BackendClient, BackendResponse, Filters, Status};
 use oss_query::{Backend as PlannedBackend, Query, QueryError};
 use serde_json::{json, Value};
 
+use crate::evidence::{self, Evidence, FileEvidence, Probe};
 use crate::status;
-use crate::util::strip_probe_delimiters;
 use crate::Inner;
 
 /// Matches asked for at once: the most GitHub and Sourcegraph give. Fixed, so
@@ -45,7 +50,9 @@ const GITHUB_GROUPS: u64 = 10;
 
 pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
     let cursor = Cursor::parse(params)?;
-    Ok(group(inner, params, &cursor).await?.page(&cursor, params.limit))
+    let mut out = group(inner, params, &cursor).await?.page(&cursor, params.limit);
+    evidence::look_up(&inner.raw_files, &mut out.results, params.mode).await;
+    Ok(out)
 }
 
 /// Groups this search has at most: all its GitHub pages fit in one minute.
@@ -93,32 +100,58 @@ impl Source {
 /// What this walk goes on without: the first group whose answer failed.
 type Missing = BTreeMap<(Source, usize), u64>;
 
+/// A checksum of the rows of each answer that was cut off, by source and probe.
+type Kept = BTreeMap<(Source, usize), u64>;
+
+fn kept(answered: &Answered, missing: &Missing) -> Kept {
+    answered
+        .iter()
+        .filter(|((source, probe, page), resp)| {
+            *page == 1 && cut_off(resp) && missing.get(&(*source, *probe)) != Some(&1)
+        })
+        .map(|((source, probe, _), resp)| ((*source, *probe), checksum(resp)))
+        .collect()
+}
+
+/// Of the files in their order, which is what the place of a row hangs on
+/// (FNV-1a, short enough for a cursor).
+fn checksum(resp: &BackendResponse) -> u64 {
+    let names = resp.hits.iter().flat_map(|hit| [&hit.repo, &hit.path]);
+    let bytes = names.flat_map(|name| name.as_deref().unwrap_or("").bytes().chain([0]));
+    let sum = bytes.fold(0x811c_9dc5_u32, |sum, byte| (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    u64::from(sum)
+}
+
 /// `off:N` in the first group, `off:N:group:G:after:R` in a later one, where R
 /// is the number of rows in the groups before it. `:without:g2@1,a1@1` follows
-/// when GitHub failed for probe 2, and grep.app for probe 1, in group 1.
+/// when GitHub failed for probe 2, and grep.app for probe 1, in group 1;
+/// `:cut:s1@N` when Sourcegraph was cut off after some rows for probe 1.
 pub(crate) struct Cursor {
     row: u64,
     pub group: u64,
     rows_before: u64,
     missing: Missing,
+    kept: Kept,
 }
 
 impl Cursor {
     pub fn parse(params: &SearchCodeParams) -> Result<Self, ToolError> {
         let input = serde_json::to_value(params).unwrap_or(Value::Null);
         let Some(text) = params.cursor.as_deref() else {
-            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new() });
+            return Ok(Cursor { row: 0, group: 1, rows_before: 0, missing: Missing::new(), kept: Kept::new() });
         };
         Self::read(text, params).ok_or_else(|| malformed_cursor(text, &input))
     }
 
     fn read(text: &str, params: &SearchCodeParams) -> Option<Self> {
-        let (place, without) = match text.split_once(":without:") {
-            Some((place, without)) => (place, Some(without)),
-            None => (text, None),
+        let split = |text: &'_ str, at: &str| match text.split_once(at) {
+            Some((before, after)) => (before.to_string(), Some(after.to_string())),
+            None => (text.to_string(), None),
         };
+        let (text, cut_off) = split(text, ":cut:");
+        let (place, without) = split(&text, ":without:");
         let (row, group, rows_before) = match place.split_once(":group:") {
-            None => (place, 1, 0),
+            None => (place.as_str(), 1, 0),
             Some((row, later)) => {
                 let (group, before) = later.split_once(":after:")?;
                 let group = digits(group).filter(|g| (2..=groups(params)).contains(g))?;
@@ -127,25 +160,31 @@ impl Cursor {
         };
         let row = digits(row.strip_prefix("off:")?)?;
         let mut missing = Missing::new();
-        for item in without.into_iter().flat_map(|w| w.split(',')) {
+        let item = |item: &str| {
             let source = Source::ALL.into_iter().find(|s| item.starts_with(s.letter()))?;
-            let (probe, since) = item[1..].split_once('@')?;
+            let (probe, number) = item[1..].split_once('@')?;
             let probe = digits(probe).filter(|p| (1..=params.probes.len() as u64).contains(p))?;
-            let last = if source == Source::Github { group } else { 1 };
-            let since = digits(since).filter(|g| (1..=last).contains(g))?;
-            missing.insert((source, probe as usize - 1), since);
+            Some(((source, probe as usize - 1), digits(number)?))
+        };
+        for text in without.iter().flat_map(|w| w.split(',')) {
+            let (key, since) = item(text)?;
+            let last = if key.0 == Source::Github { group } else { 1 };
+            missing.insert(key, Some(since).filter(|g| (1..=last).contains(g))?);
         }
-        Some(Cursor { row, group, rows_before, missing })
+        let kept = cut_off.iter().flat_map(|k| k.split(',')).map(item).collect::<Option<Kept>>()?;
+        Some(Cursor { row, group, rows_before, missing, kept })
     }
 
-    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing) -> String {
+    fn at(row: u64, group: u64, rows_before: u64, missing: &Missing, kept: &Kept) -> String {
         let mut text = format!("off:{row}");
         if group > 1 {
             text += &format!(":group:{group}:after:{rows_before}");
         }
-        for (i, ((source, probe), since)) in missing.iter().enumerate() {
-            text += if i == 0 { ":without:" } else { "," };
-            text += &format!("{}{}@{since}", source.letter(), probe + 1);
+        for (name, items) in [(":without:", missing), (":cut:", kept)] {
+            for (i, ((source, probe), number)) in items.iter().enumerate() {
+                text += if i == 0 { name } else { "," };
+                text += &format!("{}{}@{number}", source.letter(), probe + 1);
+            }
         }
         text
     }
@@ -164,6 +203,7 @@ pub(crate) struct Group {
     /// cursor asks again.
     refused: bool,
     missing: Missing,
+    kept: Kept,
     /// GitHub had matches for this group, shown before or not.
     matched: bool,
     partial: bool,
@@ -184,12 +224,12 @@ impl Group {
         }
         let page = EngineOutput::window(&self.rows, cursor.row, limit, Value::clone);
         let end = cursor.row.min(page.total) + page.results.len() as u64;
-        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing);
+        let end_cursor = Cursor::at(end, cursor.group, cursor.rows_before, &self.missing, &self.kept);
         let total = cursor.rows_before.saturating_add(page.total);
         let next_cursor = if page.has_more {
             Some(end_cursor.clone())
         } else {
-            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing))
+            self.more.then(|| Cursor::at(0, cursor.group + 1, total, &self.missing, &self.kept))
         };
         EngineOutput {
             total,
@@ -210,6 +250,10 @@ type Answered = BTreeMap<Ask, Arc<BackendResponse>>;
 
 fn failed(resp: &BackendResponse) -> bool {
     resp.status != Status::Ok && resp.hits.is_empty()
+}
+
+fn cut_off(resp: &BackendResponse) -> bool {
+    resp.status != Status::Ok && !resp.hits.is_empty()
 }
 
 /// The last few searches, newest at the back.
@@ -244,11 +288,9 @@ pub(crate) async fn group(
 
     // 1. One typed Query per probe: from_json + plan so typed errors
     //    (unknown fields, invalid regex, non-indexable regex) propagate.
-    let mut probe_queries: Vec<(String, Query)> = Vec::new();
-    let mut any_regex = false;
+    let mut probe_queries: Vec<(Probe, Query)> = Vec::new();
     for probe in &params.probes {
-        let (pattern, is_regex) = strip_probe_delimiters(probe);
-        any_regex |= is_regex;
+        let (pattern, is_regex) = oss_core::probe_pattern(probe);
         let mut obj = json!({ "pattern": pattern });
         if is_regex {
             obj["kind"] = json!("regex");
@@ -265,7 +307,13 @@ pub(crate) async fn group(
             }
         let q = Query::from_json(&obj.to_string()).map_err(|e| query_error(e, &input))?;
         q.plan().map_err(|e| query_error(e, &input))?;
-        probe_queries.push((pattern.to_string(), q));
+        let probe = Probe::new(probe).map_err(|e| ToolError::InvalidValue {
+            field: "probes".to_string(),
+            message: format!("invalid probe `{pattern}`: {e}"),
+            input: input.clone(),
+            correction: "use RE2-style /regex/ syntax, or plain text; see oss_guide".to_string(),
+        })?;
+        probe_queries.push((probe, q));
     }
 
     // 2. Shared filters; only GitHub has pages.
@@ -276,11 +324,11 @@ pub(crate) async fn group(
             .clone()
             .filter(|f| f.contains('/') && !f.ends_with('/')),
         path: params.path.clone(),
-        regexp: any_regex,
         limit: Some(GROUP_SIZE as u32),
         offset: Some(0),
         ..Filters::default()
     };
+    let wait = params.wait_seconds.map_or(inner.code_search_wait, Duration::from_secs);
     // 3. Fan out: GitHub and grep.app always; Sourcegraph when the plan
     //    selected it (Unavailable tolerated for every backend). A search
     //    without a cursor is a new one and asks everybody.
@@ -313,9 +361,9 @@ pub(crate) async fn group(
     let sourcegraph =
         if sourcegraph_planned { to_ask(Source::Sourcegraph, 1..=1) } else { Vec::new() };
     let (github, grep, sourcegraph) = tokio::join!(
-        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters),
-        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters),
-        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters),
+        ask_all(&inner.github, to_ask(Source::Github, first..=cursor.group), &probe_queries, &filters, wait),
+        ask_all(&inner.grep_app, to_ask(Source::GrepApp, 1..=1), &probe_queries, &filters, wait),
+        ask_all(&inner.sourcegraph, sourcegraph, &probe_queries, &filters, wait),
     );
 
     // 4. A failed answer. On the first page of its group nothing was shown
@@ -328,6 +376,23 @@ pub(crate) async fn group(
         if failed(&resp) {
             failures.insert(ask, resp);
         } else {
+            // Asked again for an answer that the pages before were cut from.
+            let (source, probe, page) = ask;
+            let same = match cursor.kept.get(&(source, probe)) {
+                Some(sum) => *sum == checksum(&resp),
+                None => !cut_off(&resp),
+            };
+            if page == 1 && (cursor.row > 0 || cursor.group > 1) && !same {
+                return Err(ToolError::InvalidValue {
+                    field: "cursor".to_string(),
+                    message: format!(
+                        "{} was cut off in this search and may have other rows now than the pages before were made of, so this page could repeat or skip some",
+                        source.name()
+                    ),
+                    input,
+                    correction: "pass the same cursor again with wait_seconds: 30, or start over without a cursor; a higher limit (up to 40) needs fewer pages".to_string(),
+                });
+            }
             answered.insert(ask, resp);
         }
     }
@@ -352,7 +417,7 @@ pub(crate) async fn group(
             continue;
         }
         let into = if *page == cursor.group { &mut merged } else { &mut before };
-        absorb(into, *source, *probe, &params.probes, resp);
+        absorb(into, *source, *probe, &probe_queries[*probe].0, resp);
     }
     let matched = !merged.is_empty();
     match params.mode {
@@ -397,8 +462,9 @@ pub(crate) async fn group(
             continue;
         }
         let resps = answers(source);
-        let mut status =
-            status::aggregate(source.name(), &resps.iter().map(|r| &**r).collect::<Vec<_>>());
+        let resps_of: Vec<&BackendResponse> = resps.iter().map(|r| &**r).collect();
+        let ask_again = refused && failures.keys().any(|(s, _, _)| *s == source);
+        let mut status = status::aggregate(source.name(), &resps_of, ask_again);
         let mut say = Vec::new();
         match source {
             Source::Github => {
@@ -414,6 +480,12 @@ pub(crate) async fn group(
                     say.push("GitHub ran out of time and gave only part of its matches".to_string());
                 }
                 say.extend(github_left_out(params, github_total));
+                if probe_queries.iter().any(|(probe, _)| probe.is_regex) {
+                    say.push("GitHub has no regex search: a /regex/ probe was searched as its plain words".to_string());
+                }
+                if probe_queries.iter().any(|(probe, _)| probe.is_phrase()) {
+                    say.push("GitHub ignores punctuation inside a phrase; the other sources take it exactly".to_string());
+                }
             }
             Source::Sourcegraph if resps.iter().any(|r| r.has_more) => say.push(format!(
                 "stopped at its limit of {GROUP_SIZE} matches and has no pages; narrow with repo_filter, path or language to see others"
@@ -435,14 +507,12 @@ pub(crate) async fn group(
                 without.join(", ")
             ));
         }
-        // What to do comes first: `incomplete` quotes only the start.
-        let refusal = (refused && failures.keys().any(|(s, _, _)| *s == source))
-            .then(|| "no rows shown: pass the same cursor again".to_string());
-        let detail: Vec<String> =
-            refusal.into_iter().chain(status.detail.take()).chain(say).collect();
+        let detail: Vec<String> = status.detail.take().into_iter().chain(say).collect();
         status.detail = (!detail.is_empty()).then(|| detail.join("; "));
         statuses.push(status);
     }
+    let mut kept = kept(&answered, &missing);
+    kept.extend(&cursor.kept);
     let partial = statuses
         .iter()
         .any(|s| s.status == BackendState::Error || s.status == BackendState::Degraded);
@@ -458,7 +528,7 @@ pub(crate) async fn group(
         CodeSearchMode::Snippets => snippet_rows(&hits),
     };
     inner.record("oss_search_code", statuses.clone());
-    Ok(Group { rows, more, refused, missing, matched, partial, statuses })
+    Ok(Group { rows, more, refused, missing, kept, matched, partial, statuses })
 }
 
 /// A probe as named in a message: the size cap cannot shorten those.
@@ -490,31 +560,69 @@ struct MergedHit {
     repo: String,
     path: String,
     url: Option<String>,
-    snippet: String,
+    evidence: Evidence,
     license: Option<String>,
     backends: BTreeSet<&'static str>,
     probes: BTreeSet<String>,
 }
 
+impl MergedHit {
+    fn file(&self) -> FileEvidence<'_> {
+        FileEvidence {
+            path: &self.path,
+            url: self.url.as_deref(),
+            evidence: &self.evidence,
+            probes: self.probes.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// What a source may take for all probes and pages of one call, beyond its time
+/// for one.
+const EXTRA_WAIT: Duration = Duration::from_secs(5);
+
 /// Asks one after the other. After a failed page the pages behind it are of no
-/// use, so they are not asked for.
+/// use, so they are not asked for. A source that was too slow for one probe is
+/// not asked the others: each would cost the same wait.
 async fn ask_all<C: BackendClient>(
     client: &C,
     asks: Vec<Ask>,
-    probes: &[(String, Query)],
+    probes: &[(Probe, Query)],
     filters: &Filters,
+    wait: Duration,
 ) -> Vec<(Ask, BackendResponse)> {
+    let extra = if asks.len() > 1 { EXTRA_WAIT } else { Duration::ZERO };
+    let end = Instant::now() + wait + extra;
     let mut out: Vec<(Ask, BackendResponse)> = Vec::with_capacity(asks.len());
     for ask in asks {
         let (_, probe, page) = ask;
         if out.iter().any(|((_, _, before), resp)| *before < page && failed(resp)) {
             break;
         }
-        let filters = Filters { offset: Some(((page - 1) * GROUP_SIZE) as u32), ..filters.clone() };
-        let resp = match client.search_code(&probes[probe].0, &filters).await {
+        let slow = out.iter().find_map(|(_, resp)| match resp.status {
+            Status::TooSlow { own_pace, .. } => Some(own_pace),
+            _ => None,
+        });
+        let left = end.saturating_duration_since(Instant::now());
+        if slow.is_some() || left.is_zero() {
+            out.push((ask, BackendResponse::too_slow(wait, slow.unwrap_or(false))));
+            continue;
+        }
+        let probe = &probes[probe].0;
+        let filters = Filters {
+            offset: Some(((page - 1) * GROUP_SIZE) as u32),
+            regexp: probe.is_regex,
+            timeout: Some(wait.min(left)),
+            ..filters.clone()
+        };
+        let mut resp = match client.search_code(&probe.pattern, &filters).await {
             Ok(resp) => resp,
             Err(e) => BackendResponse::unavailable(e.to_string(), Duration::ZERO),
         };
+        // Say how long the caller waits, not what was left of that.
+        if let Status::TooSlow { waited, .. } = &mut resp.status {
+            *waited = wait;
+        }
         out.push((ask, resp));
     }
     out
@@ -524,13 +632,9 @@ fn absorb(
     merged: &mut Merged,
     source: Source,
     probe_idx: usize,
-    probes: &[String],
+    probe: &Probe,
     resp: &BackendResponse,
 ) {
-    let probe = probes
-        .get(probe_idx)
-        .cloned()
-        .unwrap_or_else(|| probe_idx.to_string());
     let backend = source.name();
     for (rank, hit) in resp.hits.iter().enumerate() {
         let place = (rank, source, probe_idx);
@@ -543,21 +647,24 @@ fn absorb(
         if let Some(existing) = merged.get_mut(&key) {
             existing.place = existing.place.min(place);
             existing.backends.insert(backend);
-            existing.probes.insert(probe.clone());
-            if existing.url.is_none() {
-                existing.url = hit.url.clone();
-            }
+            existing.probes.insert(probe.text.clone());
             if existing.license.is_none() {
                 existing.license = hit.license.clone();
             }
-            if existing.snippet.is_empty() {
-                existing.snippet = hit.snippet.clone();
+            // A line and the link to its version of the file belong together.
+            let evidence = Evidence::new(probe, hit);
+            let better = evidence.rank() < existing.evidence.rank();
+            if existing.url.is_none() || (better && hit.url.is_some()) {
+                existing.url = hit.url.clone();
+            }
+            if better {
+                existing.evidence = evidence;
             }
         } else {
             let mut backends = BTreeSet::new();
             backends.insert(backend);
             let mut probe_set = BTreeSet::new();
-            probe_set.insert(probe.clone());
+            probe_set.insert(probe.text.clone());
             let (repo, path) = key;
             merged.insert(
                 (repo.clone(), path.clone()),
@@ -566,7 +673,7 @@ fn absorb(
                     repo,
                     path,
                     url: hit.url.clone(),
-                    snippet: hit.snippet.clone(),
+                    evidence: Evidence::new(probe, hit),
                     license: hit.license.clone(),
                     backends,
                     probes: probe_set,
@@ -590,24 +697,13 @@ fn repo_rows(merged: &[MergedHit], total_probes: usize) -> Vec<Value> {
                 .collect();
             let breadth = probes_hit.len();
             let license = hits.iter().find_map(|h| h.license.clone());
-            let sample = hits
-                .iter()
-                .find(|h| !h.snippet.is_empty())
-                .map(|h| {
-                    format!(
-                        "{}: {} <- probe '{}'",
-                        h.path,
-                        first_line(&h.snippet),
-                        h.probes.iter().next().cloned().unwrap_or_default()
-                    )
-                });
             let backends: Vec<&str> = hits
                 .iter()
                 .flat_map(|h| h.backends.iter().copied())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let row = json!({
+            let mut row = json!({
                 "repo": repo,
                 "probes_hit": probes_hit.into_iter().collect::<Vec<_>>(),
                 "probe_breadth": breadth,
@@ -615,8 +711,10 @@ fn repo_rows(merged: &[MergedHit], total_probes: usize) -> Vec<Value> {
                 "hit_files": hits.len(),
                 "license": license,
                 "backends": backends,
-                "sample_evidence": sample,
+                "sample_evidence": null,
             });
+            let files = hits.iter().map(|hit| hit.file()).collect();
+            evidence::write(&mut row, CodeSearchMode::Repos, files);
             (breadth, hits.len(), repo, row)
         })
         .collect();
@@ -628,22 +726,16 @@ fn snippet_rows(merged: &[MergedHit]) -> Vec<Value> {
     merged
         .iter()
         .map(|hit| {
-            json!({
+            let mut row = json!({
                 "repo": hit.repo,
                 "path": hit.path,
-                "locator": hit.path,
                 "url": hit.url,
-                "probe": hit.probes.iter().next().cloned().unwrap_or_default(),
-                "snippet": first_line(&hit.snippet),
                 "backends": hit.backends.iter().copied().collect::<Vec<_>>(),
-            })
+            });
+            evidence::write(&mut row, CodeSearchMode::Snippets, vec![hit.file()]);
+            row
         })
         .collect()
-}
-
-fn first_line(s: &str) -> String {
-    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    line.chars().take(200).collect()
 }
 
 pub(crate) fn query_error(e: QueryError, input: &Value) -> ToolError {

@@ -784,6 +784,8 @@ impl<H> Answer<H> {
     fn new(status: oss_facade::Status, hits: Vec<H>, has_more: bool, notes: Vec<String>) -> Self {
         let trouble = match status {
             oss_facade::Status::Unavailable { reason } => return Self::down(reason),
+            // Only for a request with its own time limit; these have none.
+            oss_facade::Status::TooSlow { .. } => return Self::down("too slow".to_string()),
             oss_facade::Status::Degraded { reason } => Some(reason),
             oss_facade::Status::Ok => None,
         };
@@ -996,6 +998,7 @@ async fn search_once(
                     url: Some(format!("https://www.npmjs.com/package/{wanted}")),
                     repository: meta.repository_url.clone(),
                     line_ranges: Vec::new(),
+                    lines: Vec::new(),
                     snippet: meta.description.clone().unwrap_or_default(),
                     license: None,
                     score: None,

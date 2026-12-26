@@ -259,7 +259,7 @@ fn snippets_mode_uses_line_locators() {
     let envelope = envelope_of(&resp, "oss_search_code");
     let row = &envelope["results"][0];
     let locator = row["locator"].as_str().unwrap();
-    assert!(locator.contains(":L"), "locator {locator}");
+    assert!(locator.ends_with(&format!(":{}", row["match_line"])), "locator {locator}");
     assert!(locator.starts_with("src/") || locator.contains(".py"), "locator {locator}");
     assert!(row["lines"].as_array().unwrap().len() >= 3);
     assert!(row["lines"].as_array().unwrap().len() <= 11);

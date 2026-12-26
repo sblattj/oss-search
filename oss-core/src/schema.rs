@@ -34,7 +34,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 30 },
                     "cursor": { "type": "string", "description": "Opaque cursor from a previous response's next_cursor." },
                     "fields": { "type": "array", "items": { "type": "string", "enum": ["what", "catch", "license", "recency", "stars", "urls"] }, "description": "Subset to return per row. Omitted fields still count toward total." },
-                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = narration rows; detailed adds follow-up-call fields (catch, recency details, urls)." }
+                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "description": "detailed (also when left out) = every field; concise = narration rows, without follow-up-call fields (catch, recency details, urls)." }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -46,16 +46,17 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "probes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5, "description": "Distinctive code fingerprints: function names, error strings, config keys, endpoints. '/.../' = regex (grep.app + Sourcegraph only). Search for code, not concepts: 'special_closes' not 'market calendars'; uniqueness beats correctness." },
+                    "probes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5, "description": "Distinctive code fingerprints: function names, error strings, config keys, endpoints. Case is ignored (a local index minds it in a regex). Several words are searched as one exact phrase, quotes around them are optional; GitHub ignores the punctuation in it. '/.../' = regex (grep.app + Sourcegraph; GitHub gets its plain words). Search for code, not concepts: 'special_closes' not 'market calendars'; uniqueness beats correctness." },
                     "language": { "type": "string" },
                     "path": { "type": "string", "description": "Path substring filter, e.g. 'src/'." },
                     "repo_filter": { "type": "string", "description": "Restrict to org ('vercel/') or one repo ('owner/name')." },
-                    "mode": { "type": "string", "enum": ["repos", "snippets"], "default": "repos", "description": "'repos' = per-repo aggregation with probe attribution; 'snippets' = match-centered snippets with path:Lx-Ly locators." },
+                    "mode": { "type": "string", "enum": ["repos", "snippets"], "default": "repos", "description": "'repos' = per-repo aggregation with probe attribution; 'snippets' = one row per file: snippet = the matching line, match_line = its number, locator = path:line; a note says when one is not known or may have moved." },
                     "snippets_per_repo": { "type": "integer", "default": 2, "maximum": 5 },
                     "limit": { "type": "integer", "default": 15, "minimum": 1, "maximum": 40 },
                     "exclude_known": { "type": "string", "description": "Local corpus dir; marks repos already owned." },
-                    "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same. Every row comes once. Paging reaches GitHub's first 1,000 matches for one probe, shared between several probes, plus what the other sources gave; backend_status says when there was more, and which probe or source failed and was left out. A row counts the matches read up to its page." },
-                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = aggregation rows only; detailed adds sample evidence and snippet lines." }
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "How long to wait for a source. Several probes get 5 s more in total. A source that takes longer is left out and named in backend_status and incomplete. The public Sourcegraph usually is, so by default expect no rows of it; ask for them with e.g. 30." },
+                    "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same (wait_seconds may differ). Every row comes once; a cursor is refused when a source that was cut off gives other rows now. Paging reaches GitHub's first 1,000 matches for one probe, shared between several probes, plus what the other sources gave; backend_status says when there was more, and which probe or source failed and was left out. A row counts the matches read up to its page." },
+                    "response_format": { "type": "string", "enum": ["concise", "detailed"], "description": "detailed (also when left out) = every field; concise leaves out sample evidence, links and the lines around a match." }
                 },
                 "required": ["probes"],
                 "additionalProperties": false

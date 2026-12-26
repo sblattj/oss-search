@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::Deserialize;
 
 use crate::error::{FacadeError, Result};
@@ -6,7 +8,7 @@ use crate::http::{
     build_url, error_chain, header_value, is_html, is_rate_limited, rate_limit_wait, Http,
 };
 use crate::types::{
-    BackendResponse, Capabilities, Filters, Hit, LineRange, Status,
+    BackendResponse, Capabilities, Filters, Hit, Line, LineRange, Status,
 };
 use crate::BackendClient;
 
@@ -160,6 +162,7 @@ impl BackendClient for GrepAppClient {
                 path: h.content.path,
                 url: None,
                 line_ranges: Vec::new(),
+                lines: Vec::new(),
                 snippet: clean_snippet(h.content.snippet.as_deref().unwrap_or_default()),
                 license: h.content.license,
                 score: h.score,
@@ -249,7 +252,7 @@ impl McpGrepAppClient {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn ensure_session(&self) -> Result<()> {
+    async fn ensure_session(&self, http: &Http) -> Result<()> {
         let mut guard = self.inner.session.lock().await;
         if guard.is_some() {
             return Ok(());
@@ -265,7 +268,7 @@ impl McpGrepAppClient {
                 "clientInfo": { "name": "oss-facade", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        let resp = self.inner.http.post_json(&endpoint, &body, &[mcp_accept()]).await?;
+        let resp = http.post_json(&endpoint, &body, &[mcp_accept()]).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             return Err(FacadeError::McpGrepApp(format!(
@@ -283,20 +286,18 @@ impl McpGrepAppClient {
         if let Some(sid) = session_id.clone() {
             notify_headers.push(("mcp-session-id", sid));
         }
-        self.inner
-            .http
-            .post_json(&endpoint, &notification, &notify_headers)
-            .await?;
+        http.post_json(&endpoint, &notification, &notify_headers).await?;
         *guard = Some(session_id);
         Ok(())
     }
 
     async fn tools_call_search(
         &self,
+        http: &Http,
         query: &str,
         filters: &Filters,
     ) -> std::result::Result<ToolsCallOutcome, FacadeError> {
-        self.ensure_session().await?;
+        self.ensure_session(http).await?;
         let sid = self
             .inner
             .session
@@ -328,7 +329,7 @@ impl McpGrepAppClient {
         if let Some(sid) = sid {
             headers.push(("mcp-session-id", sid));
         }
-        let resp = self.inner.http.post_json_once(&endpoint, &body, &headers).await?;
+        let resp = http.post_json_once(&endpoint, &body, &headers).await?;
         let status = resp.status();
         if status.as_u16() == 404 || status.as_u16() == 400 {
             return Ok(ToolsCallOutcome::SessionExpired);
@@ -447,21 +448,12 @@ fn parse_github_blob_url(line: &str) -> Option<(String, String, String)> {
     ))
 }
 
-fn parse_line_no(line: &str) -> Option<u64> {
-    let trimmed = line.trim_start();
-    let digit_count = trimmed
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .count();
-    if digit_count == 0 {
-        return None;
-    }
-    let digits = &trimmed[..digit_count];
-    let rest = &trimmed[digit_count..];
-    match rest.chars().next() {
-        Some('│') | Some('|') | Some(':') | Some('\t') | Some(' ') => digits.parse().ok(),
-        _ => None,
-    }
+/// `12│ code`, the number and what follows the separator.
+fn parse_numbered_line(line: &str) -> Option<Line> {
+    let line = line.trim_start();
+    let (digits, rest) = line.split_at(line.find(|c: char| !c.is_ascii_digit())?);
+    let text = rest.strip_prefix(['│', '|', ':', '\t', ' '])?;
+    Some(Line { number: digits.parse().ok()?, text: text.to_string() })
 }
 
 /// Parse the block format the production endpoint returns:
@@ -474,7 +466,7 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
         path: Option<String>,
         url: Option<String>,
         license: Option<String>,
-        snippet: String,
+        (snippet, lines): (String, Vec<Line>),
         range: Option<(u64, u64)>,
     ) {
         let (Some(repo), Some(path)) = (repo, path) else { return };
@@ -487,6 +479,7 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
             line_ranges: range
                 .map(|(start, end)| vec![LineRange { start, end }])
                 .unwrap_or_default(),
+            lines,
             snippet: snippet.trim().to_string(),
             license: license.filter(|l| !l.eq_ignore_ascii_case("unknown")),
             score: None,
@@ -495,6 +488,7 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let (mut repo, mut path, mut url, mut license) = (None, None, None, None);
     let mut snippet = String::new();
+    let mut lines: Vec<Line> = Vec::new();
     let mut range: Option<(u64, u64)> = None;
     let mut cur_start: Option<u64> = None;
     let mut cur_lines = 0u64;
@@ -517,7 +511,7 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
                 path.take(),
                 url.take(),
                 license.take(),
-                std::mem::take(&mut snippet),
+                (std::mem::take(&mut snippet), std::mem::take(&mut lines)),
                 range.take(),
             );
             repo = Some(r.trim().to_string());
@@ -533,14 +527,15 @@ fn parse_repository_blocks(text: &str) -> Vec<Hit> {
         {
             close_snippet(&mut range, &mut cur_start, &mut cur_lines);
             cur_start = rest.trim_end_matches(" ---").trim_end_matches(')').trim().parse().ok();
-        } else if cur_start.is_some() {
+        } else if let Some(first) = cur_start {
+            lines.push(Line { number: first + cur_lines, text: line.to_string() });
             snippet.push_str(line);
             snippet.push('\n');
             cur_lines += 1;
         }
     }
     close_snippet(&mut range, &mut cur_start, &mut cur_lines);
-    finish(&mut hits, repo, path, url, license, snippet, range);
+    finish(&mut hits, repo, path, url, license, (snippet, lines), range);
     hits
 }
 
@@ -560,7 +555,7 @@ pub fn parse_hits_from_text(text: &str) -> (Vec<Hit>, usize) {
         url: String,
         license: Option<String>,
         snippet: String,
-        line_numbers: Vec<u64>,
+        lines: Vec<Line>,
     }
     let mut hits: Vec<Hit> = Vec::new();
     let mut current: Option<Partial> = None;
@@ -574,13 +569,14 @@ pub fn parse_hits_from_text(text: &str) -> (Vec<Hit>, usize) {
                 path: Some(p.path),
                 url: Some(p.url),
                 line_ranges: p
-                    .line_numbers
+                    .lines
                     .iter()
-                    .copied()
+                    .map(|l| l.number)
                     .min()
-                    .zip(p.line_numbers.iter().copied().max())
+                    .zip(p.lines.iter().map(|l| l.number).max())
                     .map(|(start, end)| vec![LineRange { start, end }])
                     .unwrap_or_default(),
+                lines: p.lines,
                 snippet: p.snippet.trim().to_string(),
                 license: p
                     .license
@@ -598,7 +594,7 @@ pub fn parse_hits_from_text(text: &str) -> (Vec<Hit>, usize) {
                 url,
                 license: None,
                 snippet: String::new(),
-                line_numbers: Vec::new(),
+                lines: Vec::new(),
             });
             continue;
         }
@@ -616,8 +612,8 @@ pub fn parse_hits_from_text(text: &str) -> (Vec<Hit>, usize) {
         if let Some(p) = current.as_mut() {
             p.snippet.push_str(line);
             p.snippet.push('\n');
-            if let Some(n) = parse_line_no(line) {
-                p.line_numbers.push(n);
+            if let Some(line) = parse_numbered_line(line) {
+                p.lines.push(line);
             }
         } else {
             unparsed += 1;
@@ -637,11 +633,16 @@ impl BackendClient for McpGrepAppClient {
                 start.elapsed(),
             ));
         }
+        let http = match filters.timeout {
+            // Longer than ours, so that the limit is always told the same way.
+            Some(limit) => self.inner.http.with_limit(limit + Duration::from_secs(1)),
+            None => self.inner.http.clone(),
+        };
         let attempt = async {
-            match self.tools_call_search(query, filters).await {
+            match self.tools_call_search(&http, query, filters).await {
                 Ok(ToolsCallOutcome::SessionExpired) => {
                     *self.inner.session.lock().await = None;
-                    match self.tools_call_search(query, filters).await {
+                    match self.tools_call_search(&http, query, filters).await {
                         Ok(ToolsCallOutcome::SessionExpired) => {
                             Err(FacadeError::McpGrepApp(
                                 "session expired twice; server rejected re-initialization"
@@ -653,8 +654,14 @@ impl BackendClient for McpGrepAppClient {
                 }
                 other => other,
             }
-        }
-        .await;
+        };
+        let attempt = match filters.timeout {
+            None => attempt.await,
+            Some(limit) => match tokio::time::timeout(limit, attempt).await {
+                Ok(attempt) => attempt,
+                Err(_) => return Ok(BackendResponse::too_slow(limit, false)),
+            },
+        };
         let outcome = match attempt {
             Ok(other) => other,
             Err(FacadeError::RateLimited { retry_after }) => {
@@ -861,10 +868,11 @@ mod tests {
 
     #[test]
     fn parses_line_numbers() {
-        assert_eq!(parse_line_no("  12│fn main() {"), Some(12));
-        assert_eq!(parse_line_no("7:let x = 1;"), Some(7));
-        assert_eq!(parse_line_no("no digits here"), None);
-        assert_eq!(parse_line_no("fn main() {}"), None);
+        let parse = |line| parse_numbered_line(line).map(|l| (l.number, l.text));
+        assert_eq!(parse("  12│fn main() {"), Some((12, "fn main() {".to_string())));
+        assert_eq!(parse("7:  let x = 1;"), Some((7, "  let x = 1;".to_string())));
+        assert_eq!(parse("no digits here"), None);
+        assert_eq!(parse("fn main() {}"), None);
     }
 
     #[test]

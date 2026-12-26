@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -11,6 +13,9 @@ use crate::BackendClient;
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 pub const GITHUB_CODE_SEARCH_RPM: u32 = 10;
+/// GitHub's minute, and a second for requests that take unequally long to
+/// reach it.
+pub const GITHUB_CODE_SEARCH_WINDOW: Duration = Duration::from_secs(61);
 pub const GITHUB_RESULT_CAP: u64 = 1000;
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -32,7 +37,7 @@ impl GitHubSearchClient {
         Self::with_token_source(
             GITHUB_API_BASE,
             GithubToken::from_env(),
-            RateLimiter::new(GITHUB_CODE_SEARCH_RPM, std::time::Duration::from_secs(60)),
+            RateLimiter::burst(GITHUB_CODE_SEARCH_RPM, GITHUB_CODE_SEARCH_WINDOW),
         )
     }
 
@@ -104,6 +109,7 @@ struct GhTextMatch {
 
 fn build_query(query: &str, filters: &Filters, warnings: &mut Vec<String>) -> Result<String> {
     let mut q = query.trim().to_string();
+    let is_phrase = !filters.regexp && q.contains(char::is_whitespace);
     if filters.regexp {
         warnings.push(
             "GitHub REST /search/code speaks legacy syntax only: no regex, symbol:, or boolean operators; the regex flag was dropped and the pattern is sent as literal terms"
@@ -123,6 +129,11 @@ fn build_query(query: &str, filters: &Filters, warnings: &mut Vec<String>) -> Re
         return Err(FacadeError::InvalidQuery(
             "GitHub requires at least one search term (bare qualifiers are rejected)".to_string(),
         ));
+    }
+    if is_phrase {
+        // Unquoted, GitHub looks for the words anywhere in the file. It ignores
+        // punctuation, so quotes in the text can go: they would end the phrase.
+        q = format!("\"{}\"", q.replace(['"', '\\'], " "));
     }
     let mut parts = vec![q];
     if let Some(v) = &filters.language {
@@ -473,8 +484,69 @@ impl BackendClient for GitHubSearchClient {
                 ("page", page.to_string()),
             ],
         )?;
+        if let Some(rem) = self.code_cooldown.remaining() {
+            return Ok(BackendResponse::unavailable(
+                skipped_reason("github code search", rem),
+                start.elapsed(),
+            ));
+        }
+        let Some(limit) = filters.timeout else {
+            self.limiter.acquire().await;
+            return self.ask_code_search(&self.http, &url, offset, warnings, start).await;
+        };
+        // One limit for all of it. The token first: a command that is slow to
+        // print it would use up a permit for nothing.
+        let end = Instant::now() + limit;
+        if tokio::time::timeout_at(end, self.token.get()).await.is_err() {
+            return Ok(BackendResponse::too_slow(limit, false));
+        }
+        if tokio::time::timeout_at(end, self.limiter.acquire()).await.is_err() {
+            return Ok(BackendResponse::too_slow(limit, true));
+        }
+        // Longer than ours, so that the limit is always told the same way.
+        let http = self.http.with_limit(limit + Duration::from_secs(1));
+        let asked = self.ask_code_search(&http, &url, offset, warnings, start);
+        match tokio::time::timeout_at(end, asked).await {
+            Ok(answer) => answer,
+            Err(_) => Ok(BackendResponse::too_slow(limit, false)),
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            name: "github",
+            regex: false,
+            language_filter: true,
+            repo_filter: true,
+            org_filter: true,
+            path_filter: true,
+            max_results: Some(GITHUB_RESULT_CAP),
+            rate_limit_per_minute: Some(GITHUB_CODE_SEARCH_RPM),
+            auth_required: true,
+            line_numbers: false,
+            notes: &[
+                "legacy query syntax only: punctuation is stripped, no regex, no symbol:, no boolean operators",
+                "1,000 results max per query; total_count above that is not pageable",
+                "default branch only; files <384 KB; repos <500k files; queries search at most 4,000 matching repos",
+                "client-side limiter enforces 10 requests/min regardless of token",
+            ],
+        }
+    }
+}
+
+impl GitHubSearchClient {
+    /// The caller has the permit for the first request.
+    async fn ask_code_search(
+        &self,
+        http: &Http,
+        url: &str,
+        offset: u64,
+        mut warnings: Vec<String>,
+        start: Instant,
+    ) -> Result<BackendResponse> {
         let mut backoff = INITIAL_BACKOFF;
         let mut attempt = 0;
+        let mut requests = 0;
         let mut auth_retried = false;
         loop {
             attempt += 1;
@@ -492,8 +564,11 @@ impl BackendClient for GitHubSearchClient {
                     start.elapsed(),
                 ));
             }
-            self.limiter.acquire().await;
-            let resp = match self.http.get_once(&url, &headers).await {
+            requests += 1;
+            if requests > 1 {
+                self.limiter.acquire().await;
+            }
+            let resp = match http.get_once(url, &headers).await {
                 Ok(resp) => resp,
                 Err(FacadeError::RateLimited { retry_after }) => {
                     self.code_cooldown.trip(retry_after);
@@ -549,6 +624,7 @@ impl BackendClient for GitHubSearchClient {
                             path: item.path.clone(),
                             url: item.html_url.clone(),
                             line_ranges: Vec::new(),
+                            lines: Vec::new(),
                             snippet: snippets.join("\n...\n"),
                             license: item
                                 .repository
@@ -631,27 +707,6 @@ impl BackendClient for GitHubSearchClient {
                 "unexpected status {status}: {}",
                 crate::error_snippet(&body)
             )));
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            name: "github",
-            regex: false,
-            language_filter: true,
-            repo_filter: true,
-            org_filter: true,
-            path_filter: true,
-            max_results: Some(GITHUB_RESULT_CAP),
-            rate_limit_per_minute: Some(GITHUB_CODE_SEARCH_RPM),
-            auth_required: true,
-            line_numbers: false,
-            notes: &[
-                "legacy query syntax only: punctuation is stripped, no regex, no symbol:, no boolean operators",
-                "1,000 results max per query; total_count above that is not pageable",
-                "default branch only; files <384 KB; repos <500k files; queries search at most 4,000 matching repos",
-                "client-side limiter enforces 10 requests/min regardless of token",
-            ],
         }
     }
 }
@@ -903,6 +958,25 @@ mod tests {
         assert!(matches!(resp.status, Status::Unavailable { .. }));
         let received = server.received_requests().await.unwrap().len();
         assert_eq!(received, 3);
+    }
+
+    /// Waiting for a permit and for the answer share the one limit.
+    #[tokio::test]
+    async fn our_own_pace_counts_as_waiting() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let limiter = RateLimiter::burst(1, Duration::from_secs(2));
+        limiter.acquire().await;
+        let client = GitHubSearchClient::with_base_and_limiter(server.uri(), Some("tok".into()), limiter);
+        let wait = |seconds| Filters { timeout: Some(Duration::from_secs(seconds)), ..Filters::default() };
+        let slow = |seconds, own_pace| Status::TooSlow { waited: Duration::from_secs(seconds), own_pace };
+        assert_eq!(client.search_code("foo", &wait(1)).await.unwrap().status, slow(1, true));
+        let start = std::time::Instant::now();
+        assert_eq!(client.search_code("foo", &wait(4)).await.unwrap().status, slow(4, false));
+        assert!(start.elapsed() < Duration::from_millis(4700), "{:?}", start.elapsed());
     }
 
     #[tokio::test(start_paused = true)]

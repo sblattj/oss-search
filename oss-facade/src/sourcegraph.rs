@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::error::{FacadeError, Result};
 use crate::cooldown::{skipped_reason, Cooldown, SHORT_RETRY_MAX};
 use crate::http::{build_url, error_chain, is_rate_limited, rate_limit_wait};
-use crate::types::{BackendResponse, Capabilities, Filters, Hit, LineRange, Status};
+use crate::types::{BackendResponse, Capabilities, Filters, Hit, Line, LineRange, Status};
 use crate::BackendClient;
 
 pub const SOURCEGRAPH_BASE: &str = "https://sourcegraph.com";
@@ -85,6 +85,7 @@ struct SgMatch {
 #[serde(default)]
 struct SgLine {
     line: String,
+    /// Counts from 0.
     #[serde(rename = "lineNumber")]
     line_number: u64,
 }
@@ -116,13 +117,20 @@ pub(crate) fn build_query(query: &str, filters: &Filters, count: u32) -> Result<
         ));
     }
     let mut parts: Vec<String> = Vec::new();
-    // Literal mode keeps the whole text (spaces included) as one literal
-    // string; regexp mode splits on spaces, so spaces become `\s`.
+    // Bare words are read as operators and filters (`file not found`,
+    // `type: x`), hence `content:`. In quotes the text is one literal string;
+    // a regex has none around it, so its spaces become `\s` and a quote it
+    // starts with is escaped.
     if filters.regexp {
-        parts.push(pattern.split_whitespace().collect::<Vec<_>>().join("\\s"));
+        let mut regex = pattern.split_whitespace().collect::<Vec<_>>().join("\\s");
+        if let Some(quote @ ('"' | '\'')) = regex.chars().next() {
+            regex.replace_range(..1, &format!("\\x{:02x}", quote as u32));
+        }
+        parts.push(format!("content:{regex}"));
         parts.push("patternType:regexp".to_string());
     } else {
-        parts.push(pattern.to_string());
+        let text = pattern.replace('\\', "\\\\").replace('"', "\\\"");
+        parts.push(format!("content:\"{text}\""));
         parts.push("patternType:literal".to_string());
     }
     parts.push("type:file".to_string());
@@ -145,6 +153,10 @@ pub(crate) fn build_query(query: &str, filters: &Filters, count: u32) -> Result<
         parts.push(format!("file:\\.{}$", regex_escape(v.trim_start_matches('.'))));
     }
     parts.push(format!("count:{count}"));
+    // Sourcegraph gives up by itself after 10 to 20 s unless told to go on.
+    if let Some(wait) = filters.timeout.filter(|wait| wait.as_secs() > 10) {
+        parts.push(format!("timeout:{}s", wait.as_secs()));
+    }
     Ok(parts.join(" "))
 }
 
@@ -206,6 +218,11 @@ fn error_message(data: &str) -> String {
     msg.chars().take(300).collect()
 }
 
+fn alert_title(data: &str) -> String {
+    let alert: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
+    alert["title"].as_str().unwrap_or_default().chars().take(100).collect()
+}
+
 fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
     if m.kind != "content" && m.kind != "path" {
         return None;
@@ -229,9 +246,14 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
         .line_matches
         .iter()
         .map(|l| LineRange {
-            start: l.line_number,
-            end: l.line_number,
+            start: l.line_number + 1,
+            end: l.line_number + 1,
         })
+        .collect();
+    let lines = m
+        .line_matches
+        .iter()
+        .map(|l| Line { number: l.line_number + 1, text: l.line.clone() })
         .collect();
     let snippet = m
         .line_matches
@@ -246,6 +268,7 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
         path: Some(path),
         url: Some(url),
         line_ranges,
+        lines,
         snippet,
         license: None,
         score: None,
@@ -255,12 +278,18 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
 #[derive(Default)]
 struct StreamState {
     hits: Vec<Hit>,
+    /// The search is over. An alert about it can still follow.
+    searched: bool,
+    /// Nothing follows.
     done: bool,
     error: Option<String>,
     warnings: Vec<String>,
     match_limit: bool,
     /// What the latest progress event says did not answer.
     not_searched: Option<String>,
+    /// The alert that Sourcegraph hit its own time limit: it answers 200 and
+    /// has no rows, which must not look like nothing found.
+    ran_out_of_time: Option<String>,
 }
 
 impl StreamState {
@@ -279,9 +308,7 @@ impl StreamState {
             }
             "progress" => {
                 if let Ok(p) = serde_json::from_str::<SgProgress>(&ev.data) {
-                    if p.done {
-                        self.done = true;
-                    }
+                    self.searched |= p.done;
                     if p.skipped.iter().any(|s| s.reason.ends_with("limit")) {
                         self.match_limit = true;
                     }
@@ -292,9 +319,13 @@ impl StreamState {
                         .map(|s| format!("{} ({})", s.title, s.reason));
                 }
             }
-            "alert" => self
-                .warnings
-                .push(format!("sourcegraph alert: {}", error_message(&ev.data))),
+            "alert" => {
+                let title = alert_title(&ev.data);
+                if title.to_lowercase().contains("timed out") {
+                    self.ran_out_of_time = Some(title);
+                }
+                self.warnings.push(format!("sourcegraph alert: {}", error_message(&ev.data)));
+            }
             "error" => {
                 self.error
                     .get_or_insert_with(|| error_message(&ev.data));
@@ -398,7 +429,8 @@ impl BackendClient for SourcegraphClient {
             }
             Ok(())
         };
-        let outcome = tokio::time::timeout(self.deadline, run).await;
+        let deadline = filters.timeout.unwrap_or(self.deadline);
+        let outcome = tokio::time::timeout(deadline, run).await;
 
         match outcome {
             Ok(Ok(())) => {}
@@ -410,6 +442,16 @@ impl BackendClient for SourcegraphClient {
                 ));
             }
             Ok(Err(e)) => return Err(e),
+            // Every match is here, only the end of the stream is not.
+            Err(_) if state.searched => {}
+            Err(_) if filters.timeout.is_some() => {
+                let slow = finish(state, offset, limit, count, None, start);
+                return Ok(BackendResponse {
+                    partial: !slow.hits.is_empty(),
+                    status: Status::TooSlow { waited: deadline, own_pace: false },
+                    ..slow
+                });
+            }
             Err(_) => {
                 let reason = format!(
                     "Sourcegraph stream exceeded the {:?} deadline",
@@ -423,7 +465,14 @@ impl BackendClient for SourcegraphClient {
             .take()
             .map(|e| format!("Sourcegraph reported an error: {e}"))
             .or_else(|| {
-                let what = state.not_searched.take()?;
+                // It says when it is through. Cut off on the way, or too long.
+                let no_end = !state.searched && !state.done;
+                let no_end = no_end.then(|| "its answer stopped before the end".to_string());
+                let parts = [state.ran_out_of_time.take(), state.not_searched.take(), no_end];
+                let what = parts.into_iter().flatten().collect::<Vec<_>>().join("; ");
+                if what.is_empty() {
+                    return None;
+                }
                 Some(format!("Sourcegraph searched only partly: {what}"))
             });
         Ok(finish(state, offset, limit, count, error, start))
@@ -495,6 +544,18 @@ mod tests {
             .set_body_string(body.to_string())
     }
 
+    /// It always ends its answer, so this one was cut off on the way.
+    #[tokio::test]
+    async fn answer_without_an_end_is_not_nothing_found() {
+        for body in ["", "event: progress\ndata: {\"done\":false}\n\n"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).respond_with(sse(body)).mount(&server).await;
+            let client = SourcegraphClient::with_base(server.uri(), None);
+            let resp = client.search_code("foo", &Filters::default()).await.unwrap();
+            assert_ne!(resp.status, Status::Ok, "{body:?}");
+        }
+    }
+
     #[test]
     fn query_literal_with_filters() {
         let f = Filters {
@@ -506,7 +567,7 @@ mod tests {
         let q = build_query("spawn worker", &f, 10).unwrap();
         assert_eq!(
             q,
-            "spawn worker patternType:literal type:file lang:rust repo:tokio-rs/tokio file:src/ count:10"
+            "content:\"spawn worker\" patternType:literal type:file lang:rust repo:tokio-rs/tokio file:src/ count:10"
         );
     }
 
@@ -520,11 +581,38 @@ mod tests {
             ..Filters::default()
         };
         let q = build_query("use(Effect|Memo)\\( x", &f, 5).unwrap();
-        assert!(q.starts_with("use(Effect|Memo)\\(\\sx patternType:regexp"), "{q}");
+        assert!(q.starts_with("content:use(Effect|Memo)\\(\\sx patternType:regexp"), "{q}");
         assert!(q.contains("repo:^github\\.com/a\\.b/"), "{q}");
         assert!(q.contains("file:\\.rs$"), "{q}");
         assert!(q.contains("file:(^|/)lib\\.rs$"), "{q}");
         assert!(q.ends_with("count:5"), "{q}");
+    }
+
+    /// Bare words are read as operators and filters: `file not found` means
+    /// "has file, lacks found". Checked with Sourcegraph's parseSearchQuery.
+    #[test]
+    fn phrase_is_not_read_as_operators_or_filters() {
+        let start = |pattern: &str, regexp| {
+            let q = build_query(pattern, &Filters { regexp, ..Filters::default() }, 5).unwrap();
+            q.split(" patternType:").next().unwrap().to_string()
+        };
+        assert_eq!(start("file not found", false), r#"content:"file not found""#);
+        assert_eq!(start("type: module", false), r#"content:"type: module""#);
+        assert_eq!(start(r#"say "hi" \n"#, false), r#"content:"say \"hi\" \\n""#);
+        // In quotes a regex would be plain text.
+        assert_eq!(start("not found[0-9]", true), r"content:not\sfound[0-9]");
+        assert_eq!(start(r#""text""#, true), r#"content:\x22text""#);
+    }
+
+    /// Sourcegraph gives up by itself after 10 to 20 s when not told.
+    #[test]
+    fn longer_wait_is_passed_on() {
+        let query = |seconds| {
+            let timeout = Some(Duration::from_secs(seconds));
+            build_query("foo", &Filters { timeout, ..Filters::default() }, 5).unwrap()
+        };
+        assert!(query(30).ends_with(" timeout:30s"), "{}", query(30));
+        assert!(!query(5).contains("timeout:"), "{}", query(5));
     }
 
     #[test]
@@ -563,7 +651,7 @@ mod tests {
             first.url.as_deref(),
             Some("https://github.com/sixstars/starctf2022/blob/64f067089fd97638cf5bcc5e679c0593d98aeffd/web-oh-my-grafana/docker/grafana-8.2.6/grafana-8.2.6/packages/grafana-ui/src/utils/storybook/UseState.tsx")
         );
-        assert_eq!(first.line_ranges[0], LineRange { start: 9, end: 9 });
+        assert_eq!(first.line_ranges[0], LineRange { start: 10, end: 10 });
         assert!(first.snippet.starts_with("export class UseState<T>"));
         assert_eq!(resp.hits[1].repo.as_deref(), Some("ChrisFeldmeier/OpenCodeRust"));
     }

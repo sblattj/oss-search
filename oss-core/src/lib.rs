@@ -4,6 +4,7 @@ mod envelope;
 mod error;
 mod line_matcher;
 mod params;
+mod probe;
 mod schema;
 mod shaping;
 mod stub;
@@ -24,4 +25,5 @@ pub use shaping::{
     MAX_CONTEXT_LINES, MAX_LINE_LEN, MIN_CONTEXT_LINES,
 };
 pub use line_matcher::LineMatcher;
+pub use probe::probe_pattern;
 pub use stub::StubEngine;
