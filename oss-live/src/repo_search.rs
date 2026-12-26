@@ -21,8 +21,9 @@
 //! words it used. A failed source never triggers a retry: it marks the answer
 //! as incomplete instead. One deadline covers the whole call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use oss_core::shorten;
 use oss_core::BackendStatus;
 use oss_core::EngineOutput;
 use oss_core::FewerWords;
@@ -254,6 +255,20 @@ fn is_refused_namesake(row: &CandidateRow, wanted: &str) -> bool {
     name_match(row, wanted) == NameMatch::None && bare_name_match(row, wanted) != NameMatch::None
 }
 
+/// What to look up first: packages named like the search, then one package of
+/// each repository named like it.
+fn lookup_keys<'a>(hits: impl Iterator<Item = &'a Hit>, wanted: &str) -> Vec<(NameMatch, bool)> {
+    let mut seen = HashSet::new();
+    hits.map(|hit| {
+        let named = repo_of(None, None, Some(hit)).is_some_and(|repo| {
+            let full = repo.1.to_lowercase();
+            (full == wanted || full.rsplit('/').next() == Some(wanted)) && seen.insert(repo_key(&repo))
+        });
+        (package_match(hit.repo.as_deref().unwrap_or(""), wanted), !named)
+    })
+    .collect()
+}
+
 fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let mut best = NameMatch::None;
     for package in row.package.iter().chain(&row.other_packages) {
@@ -429,8 +444,6 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
     let mut asked = wordings(params);
     let mut steps = shorter_searches(&params.query);
-    // A wording that is searched anyway need not be searched again.
-    steps.retain(|s| !asked.iter().any(|w| same_words(s, w)));
     // A query GitHub would reject is replaced by its first shorter form that
     // fits: next to the other wordings, or alone as the first step.
     let fitting = steps.iter().position(|s| fits_github(s)).filter(|_| !fits_github(&asked[0]));
@@ -439,8 +452,16 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     if let Some(at) = fitting.filter(|_| asked.len() > 1) {
         asked[0] = steps.remove(at);
         steps.drain(..at);
-        replaced = Some(asked[0].clone());
+        let short = asked[0].clone();
+        let mut at = 0;
+        asked.retain(|w| {
+            at += 1;
+            at == 1 || !same_words(w, &short)
+        });
+        replaced = Some(short);
     }
+    // A wording that is searched anyway need not be searched again.
+    steps.retain(|s| !asked.iter().any(|w| same_words(s, w)));
     // Every wording and every shorter search is one GitHub search; together
     // they stay within what one call may cost.
     steps.truncate((1 + MAX_SHORTER).saturating_sub(asked.len()));
@@ -467,14 +488,15 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     let fewer_words = match (&replaced, step) {
         (None, 0) => None,
         (Some(short), 0) => Some(FewerWords {
-            used: (!found.rows.is_empty()).then(|| short.clone()),
+            used: found.rows.iter().any(found_by_query).then(|| short.clone()),
             tried: vec![short.clone()],
             note: format!(
                 "The query is longer than GitHub accepts, so `{short}` was searched in its place, next to the other wordings."
             ),
         }),
         _ => {
-            let mut sent: Vec<String> = replaced.into_iter().collect();
+            // A later page sends only the search it belongs to.
+            let mut sent: Vec<String> = replaced.into_iter().filter(|_| first == 0).collect();
             sent.extend_from_slice(&steps[first.max(1) - 1..step]);
             Some(fewer_words(&sent, &found, too_long))
         }
@@ -509,6 +531,11 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         fewer_words,
         statuses: Some(statuses),
     })
+}
+
+/// Found by the query itself, not only by the other wordings.
+fn found_by_query(row: &CandidateRow) -> bool {
+    row.npms_places.iter().chain(&row.github_places).any(|p| p.wording == 0)
 }
 
 fn same_words(a: &str, b: &str) -> bool {
@@ -574,41 +601,37 @@ fn source_status<H>(
             None => status::ok(backend),
         };
     };
-    if answers.iter().all(|a| a.down) {
-        return status::unavailable(backend, why);
-    } else if answers.len() == 1 {
-        return status::degraded(backend, why);
-    }
-    // One part per kind of trouble. Names and reasons are cut one by one, so
-    // that every wording is named and every kind keeps its reason.
-    let mut parts: Vec<String> = Vec::new();
-    for (label, down, too_long) in [
-        ("not searched", true, false),
-        ("not searched", true, true),
-        ("cut short", false, false),
-    ] {
-        let mut names: Vec<String> = Vec::new();
-        let mut reason: Option<&str> = None;
-        for (word, answer) in words.iter().zip(answers) {
-            let Some(trouble) = &answer.trouble else { continue };
-            if answer.down == down && (trouble == TOO_LONG) == too_long {
-                names.push(head(word, 24));
-                reason.get_or_insert(trouble);
+    // One part per reason, wordings that were not searched first.
+    let mut parts: Vec<(bool, &str, Vec<String>)> = Vec::new();
+    for down in [true, false] {
+        for (word, answer) in words.iter().zip(answers).filter(|(_, a)| a.down == down) {
+            let Some(reason) = answer.trouble.as_deref() else { continue };
+            let name = shorten(word, 19);
+            match parts.iter_mut().find(|p| p.0 == down && p.1 == reason) {
+                Some(part) => part.2.push(name),
+                None => parts.push((down, reason, vec![name])),
             }
         }
-        if let Some(reason) = reason {
-            parts.push(format!("{label}: {} ({})", quoted(&names), head(reason, 75)));
-        }
     }
-    status::degraded(backend, parts.join("; "))
-}
-
-/// The start of a text, at most `max` characters long.
-fn head(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
+    let all_down = answers.iter().all(|a| a.down);
+    let text = if answers.len() == 1 || (all_down && parts.len() == 1) {
+        why
+    } else {
+        // Names and reasons are cut one by one, so that every wording is named
+        // and every reason shows. All parts together take at most about 330
+        // characters: four names 112, and around each reason 24.
+        let room = 218 / parts.len() - 24;
+        let part = |(down, reason, names): &(bool, &str, Vec<String>)| {
+            let label = if *down { "not searched" } else { "cut short" };
+            format!("{label}: {} ({})", quoted(names), shorten(reason, room))
+        };
+        parts.iter().map(part).collect::<Vec<_>>().join("; ")
+    };
+    if all_down {
+        status::unavailable(backend, text)
+    } else {
+        status::degraded(backend, text)
     }
-    text.chars().take(max - 3).collect::<String>() + "..."
 }
 
 /// All hits of a source, each project once, with its places. The one with
@@ -711,11 +734,14 @@ async fn search_once(
     let npms_failed = npms_answers.iter().any(|a| a.trouble.is_some());
     // The first page of every wording is merged; what a call looks at stays
     // bounded, however many wordings it has.
-    let mut npms_merged = merge_answers(&npms_answers, |h| h.repo.clone().unwrap_or_default());
+    let npms_merged = merge_answers(&npms_answers, |h| h.repo.clone().unwrap_or_default());
     let npms_has_more = npms_answers.iter().any(|a| a.has_more) || npms_merged.len() > MAX_NPM_ROWS;
     // The package named like the search must survive the cut.
     let wanted = wanted_name(params);
-    npms_merged.sort_by_key(|(h, _)| package_match(h.repo.as_deref().unwrap_or(""), &wanted));
+    let keys = lookup_keys(npms_merged.iter().map(|(h, _)| h), &wanted);
+    let mut keyed: Vec<_> = keys.into_iter().zip(npms_merged).collect();
+    keyed.sort_by_key(|(key, _)| *key);
+    let mut npms_merged: Vec<_> = keyed.into_iter().map(|(_, hit)| hit).collect();
     npms_merged.truncate(MAX_NPM_ROWS);
     let (mut npms_hits, mut npms_places): (Vec<Hit>, Vec<Vec<Place>>) = npms_merged.into_iter().unzip();
 
@@ -784,6 +810,7 @@ async fn search_once(
     // Packages named like the search are looked up first, so the cap cannot
     // leave them without the data that tells a live project from a dead one.
     let mut order: Vec<usize> = (0..npms_hits.len()).collect();
+    // Repositories named like it already come next, from the cut above.
     order.sort_by_key(|&i| package_match(npms_hits[i].repo.as_deref().unwrap_or(""), &wanted));
     // Filters and sorts on stars, language or age need the data of every row
     // (at most 25); the fitness order can live with the first ones.
@@ -884,7 +911,11 @@ async fn search_once(
     }
     // Rows past the cap get what is already known about their repository, so a
     // renamed one still meets its other packages under one name.
+    let key_of = |row: &CandidateRow| row.repo.as_ref().map(repo_key);
+    let checked: HashSet<_> = rows.iter().filter(|r| !r.skipped).filter_map(key_of).collect();
     for row in rows.iter_mut().filter(|r| r.skipped) {
+        // Nobody asked how many packages depend on this project.
+        row.package_unknown = !key_of(row).is_some_and(|k| checked.contains(&k));
         let known = row.repo.as_ref().and_then(|r| repos.get(&repo_key(r)));
         if let Some(Ok(Some(meta))) = known {
             row.repo = repo_of(None, Some(meta), None).or(row.repo.take());

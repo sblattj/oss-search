@@ -178,7 +178,8 @@ How to read an `oss_search_repos` answer:
   results are looser matches. Quoted searches, qualifiers, and `NOT`/`OR` are
   never loosened. With `wordings` fewer of them run, to stay within four
   GitHub searches. A search longer than GitHub accepts (256, counting two extra
-  for every word) starts with the first shorter one that fits.
+  for every word) starts with the first shorter one that fits; with `wordings`
+  that one takes the place of the query and is searched next to them.
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
   limit, or ran out of time, and names it. An empty answer with `incomplete`
   does not mean there is nothing. One call takes at most 30 s.
