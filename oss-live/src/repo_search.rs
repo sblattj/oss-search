@@ -467,6 +467,8 @@ async fn search_once(
         Ok(Err(e)) => npms_down(e.to_string()),
         Ok(Ok(resp)) => match resp.status {
             oss_facade::Status::Unavailable { reason } => npms_down(reason),
+            // Only for a request with its own time limit; this one has none.
+            oss_facade::Status::TooSlow { .. } => npms_down("too slow".to_string()),
             oss_facade::Status::Degraded { reason } => (
                 resp.hits,
                 resp.has_more,
@@ -501,6 +503,8 @@ async fn search_once(
         Some(Ok(Err(e))) => gh_down(e.to_string()),
         Some(Ok(Ok(resp))) => match resp.status {
             oss_facade::Status::Unavailable { reason } => gh_down(reason),
+            // Only for a request with its own time limit; this one has none.
+            oss_facade::Status::TooSlow { .. } => gh_down("too slow".to_string()),
             oss_facade::Status::Degraded { reason } => (
                 resp.hits,
                 resp.has_more,
@@ -545,6 +549,7 @@ async fn search_once(
                     url: Some(format!("https://www.npmjs.com/package/{wanted}")),
                     repository: meta.repository_url.clone(),
                     line_ranges: Vec::new(),
+                    lines: Vec::new(),
                     snippet: meta.description.clone().unwrap_or_default(),
                     license: None,
                     score: None,

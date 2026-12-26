@@ -63,6 +63,8 @@ enum Command {
         limit: Option<u64>,
         #[arg(long)]
         exclude_known: Option<String>,
+        #[arg(long, help = "How long to wait for a slow source, 1 to 50 (default 5)")]
+        wait_seconds: Option<u64>,
         #[arg(long)]
         cursor: Option<String>,
         #[arg(long)]
@@ -166,6 +168,7 @@ fn args_for(command: &Command) -> (String, Value) {
             snippets_per_repo,
             limit,
             exclude_known,
+            wait_seconds,
             cursor,
             response_format,
         } => {
@@ -178,6 +181,7 @@ fn args_for(command: &Command) -> (String, Value) {
             put(&mut m, "snippets_per_repo", snippets_per_repo.map(|v| json!(v)));
             put(&mut m, "limit", limit.map(|v| json!(v)));
             put(&mut m, "exclude_known", opt_str(exclude_known));
+            put(&mut m, "wait_seconds", wait_seconds.map(|v| json!(v)));
             put(&mut m, "cursor", opt_str(cursor));
             put(&mut m, "response_format", opt_str(response_format));
             ("oss_search_code".into(), Value::Object(m))

@@ -175,6 +175,22 @@ How to read an `oss_search_repos` answer:
   does not mean there is nothing. One call takes at most 30 s.
   Having no local index is not a failure; one that cannot be read is.
 
+`oss_search_code` answers with these on top:
+
+- **The line that matches**, with its number: in `sample_evidence`
+  (`src/a.rs:5 pub fn spawn_zorb() {} <- probe 'spawn_zorb'`), or with
+  `mode: "snippets"` in `snippet`, `match_line` and `locator`. GitHub sends no
+  line numbers, so the files of the rows shown are read once, for 2 s at most.
+  A row says so when its line or number is still not known. grep.app counts
+  the lines of its own copy, which can be older than the file it links to.
+- **Several words are one exact phrase**, with or without quotes around them.
+  GitHub ignores the punctuation in a phrase and has no regex search; the
+  answer says so. Quotes that belong to the code go into a regex: `/"text"/`.
+- **A slow source is left out after 5 s** and named in `backend_status` and
+  `incomplete`; the others answer as usual. Search again with
+  `wait_seconds: 30` (1 to 50, `--wait-seconds` in the CLI) to get its rows
+  too. The public Sourcegraph is often that slow.
+
 The CLI prints the last two as `note:` lines on stderr too. Sourcegraph answers anonymously; set
 `SOURCEGRAPH_TOKEN` for higher rate limits.
 

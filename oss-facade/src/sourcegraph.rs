@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::error::{FacadeError, Result};
 use crate::cooldown::{skipped_reason, Cooldown, SHORT_RETRY_MAX};
 use crate::http::{build_url, error_chain, is_rate_limited, rate_limit_wait};
-use crate::types::{BackendResponse, Capabilities, Filters, Hit, LineRange, Status};
+use crate::types::{BackendResponse, Capabilities, Filters, Hit, Line, LineRange, Status};
 use crate::BackendClient;
 
 pub const SOURCEGRAPH_BASE: &str = "https://sourcegraph.com";
@@ -85,6 +85,7 @@ struct SgMatch {
 #[serde(default)]
 struct SgLine {
     line: String,
+    /// Counts from 0.
     #[serde(rename = "lineNumber")]
     line_number: u64,
 }
@@ -206,6 +207,11 @@ fn error_message(data: &str) -> String {
     msg.chars().take(300).collect()
 }
 
+fn alert_title(data: &str) -> String {
+    let alert: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
+    alert["title"].as_str().unwrap_or_default().chars().take(100).collect()
+}
+
 fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
     if m.kind != "content" && m.kind != "path" {
         return None;
@@ -229,9 +235,14 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
         .line_matches
         .iter()
         .map(|l| LineRange {
-            start: l.line_number,
-            end: l.line_number,
+            start: l.line_number + 1,
+            end: l.line_number + 1,
         })
+        .collect();
+    let lines = m
+        .line_matches
+        .iter()
+        .map(|l| Line { number: l.line_number + 1, text: l.line.clone() })
         .collect();
     let snippet = m
         .line_matches
@@ -246,6 +257,7 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
         path: Some(path),
         url: Some(url),
         line_ranges,
+        lines,
         snippet,
         license: None,
         score: None,
@@ -255,12 +267,18 @@ fn hit_from_match(m: SgMatch, base: &str) -> Option<Hit> {
 #[derive(Default)]
 struct StreamState {
     hits: Vec<Hit>,
+    /// The search is over. An alert about it can still follow.
+    searched: bool,
+    /// Nothing follows.
     done: bool,
     error: Option<String>,
     warnings: Vec<String>,
     match_limit: bool,
     /// What the latest progress event says did not answer.
     not_searched: Option<String>,
+    /// The alert that Sourcegraph hit its own time limit: it answers 200 and
+    /// has no rows, which must not look like nothing found.
+    ran_out_of_time: Option<String>,
 }
 
 impl StreamState {
@@ -279,9 +297,7 @@ impl StreamState {
             }
             "progress" => {
                 if let Ok(p) = serde_json::from_str::<SgProgress>(&ev.data) {
-                    if p.done {
-                        self.done = true;
-                    }
+                    self.searched |= p.done;
                     if p.skipped.iter().any(|s| s.reason.ends_with("limit")) {
                         self.match_limit = true;
                     }
@@ -292,9 +308,13 @@ impl StreamState {
                         .map(|s| format!("{} ({})", s.title, s.reason));
                 }
             }
-            "alert" => self
-                .warnings
-                .push(format!("sourcegraph alert: {}", error_message(&ev.data))),
+            "alert" => {
+                let title = alert_title(&ev.data);
+                if title.to_lowercase().contains("timed out") {
+                    self.ran_out_of_time = Some(title);
+                }
+                self.warnings.push(format!("sourcegraph alert: {}", error_message(&ev.data)));
+            }
             "error" => {
                 self.error
                     .get_or_insert_with(|| error_message(&ev.data));
@@ -398,7 +418,8 @@ impl BackendClient for SourcegraphClient {
             }
             Ok(())
         };
-        let outcome = tokio::time::timeout(self.deadline, run).await;
+        let deadline = filters.timeout.unwrap_or(self.deadline);
+        let outcome = tokio::time::timeout(deadline, run).await;
 
         match outcome {
             Ok(Ok(())) => {}
@@ -410,6 +431,16 @@ impl BackendClient for SourcegraphClient {
                 ));
             }
             Ok(Err(e)) => return Err(e),
+            // Every match is here, only the end of the stream is not.
+            Err(_) if state.searched => {}
+            Err(_) if filters.timeout.is_some() => {
+                let slow = finish(state, offset, limit, count, None, start);
+                return Ok(BackendResponse {
+                    partial: !slow.hits.is_empty(),
+                    status: Status::TooSlow { waited: deadline, own_pace: false },
+                    ..slow
+                });
+            }
             Err(_) => {
                 let reason = format!(
                     "Sourcegraph stream exceeded the {:?} deadline",
@@ -423,7 +454,11 @@ impl BackendClient for SourcegraphClient {
             .take()
             .map(|e| format!("Sourcegraph reported an error: {e}"))
             .or_else(|| {
-                let what = state.not_searched.take()?;
+                let parts = [state.ran_out_of_time.take(), state.not_searched.take()];
+                let what = parts.into_iter().flatten().collect::<Vec<_>>().join("; ");
+                if what.is_empty() {
+                    return None;
+                }
                 Some(format!("Sourcegraph searched only partly: {what}"))
             });
         Ok(finish(state, offset, limit, count, error, start))
@@ -563,7 +598,7 @@ mod tests {
             first.url.as_deref(),
             Some("https://github.com/sixstars/starctf2022/blob/64f067089fd97638cf5bcc5e679c0593d98aeffd/web-oh-my-grafana/docker/grafana-8.2.6/grafana-8.2.6/packages/grafana-ui/src/utils/storybook/UseState.tsx")
         );
-        assert_eq!(first.line_ranges[0], LineRange { start: 9, end: 9 });
+        assert_eq!(first.line_ranges[0], LineRange { start: 10, end: 10 });
         assert!(first.snippet.starts_with("export class UseState<T>"));
         assert_eq!(resp.hits[1].repo.as_deref(), Some("ChrisFeldmeier/OpenCodeRust"));
     }

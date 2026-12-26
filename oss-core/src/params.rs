@@ -63,6 +63,9 @@ pub struct SearchCodeParams {
     #[serde(default = "search_code_default_limit")]
     pub limit: u64,
     pub exclude_known: Option<String>,
+    /// How long to wait for one source; the engine's own limit when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
     pub cursor: Option<String>,
     pub response_format: Option<ResponseFormat>,
 }
@@ -241,6 +244,7 @@ impl ToolParams for SearchCodeParams {
             "snippets_per_repo",
             "limit",
             "exclude_known",
+            "wait_seconds",
             "cursor",
             "response_format",
         ]
@@ -272,6 +276,14 @@ impl ToolParams for SearchCodeParams {
                 "limit",
                 format!("limit {} exceeds maximum 40", self.limit),
                 "use limit <= 40, or page with cursor",
+                input,
+            ));
+        }
+        if let Some(wait) = self.wait_seconds.filter(|wait| !(1..=50).contains(wait)) {
+            return Err(invalid(
+                "wait_seconds",
+                format!("wait_seconds {wait} is not in 1 to 50"),
+                "use 1 to 50, e.g. 30 for a source that was too slow",
                 input,
             ));
         }

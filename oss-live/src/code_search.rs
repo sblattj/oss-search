@@ -16,6 +16,9 @@
 //! cursor names it (`without:g2@1`): the other rows keep their places, and
 //! every later page still says what is missing.
 //!
+//! A source gets `wait_seconds` per question. After that it is left out like
+//! one that failed, and its other probes are not asked either.
+//!
 //! Requests: the answers are remembered for the next page, so a call makes at
 //! most one request per probe and source. Without that memory (a new process)
 //! a later group needs the GitHub pages before it to know which rows were
@@ -33,8 +36,8 @@ use oss_facade::{BackendClient, BackendResponse, Filters, Status};
 use oss_query::{Backend as PlannedBackend, Query, QueryError};
 use serde_json::{json, Value};
 
+use crate::evidence::{self, Evidence, FileEvidence, Probe};
 use crate::status;
-use crate::util::strip_probe_delimiters;
 use crate::Inner;
 
 /// Matches asked for at once: the most GitHub and Sourcegraph give. Fixed, so
@@ -45,7 +48,9 @@ const GITHUB_GROUPS: u64 = 10;
 
 pub(crate) async fn run(inner: &Inner, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
     let cursor = Cursor::parse(params)?;
-    Ok(group(inner, params, &cursor).await?.page(&cursor, params.limit))
+    let mut out = group(inner, params, &cursor).await?.page(&cursor, params.limit);
+    evidence::look_up(&inner.raw_files, &mut out.results, params.mode).await;
+    Ok(out)
 }
 
 /// Groups this search has at most: all its GitHub pages fit in one minute.
@@ -244,11 +249,9 @@ pub(crate) async fn group(
 
     // 1. One typed Query per probe: from_json + plan so typed errors
     //    (unknown fields, invalid regex, non-indexable regex) propagate.
-    let mut probe_queries: Vec<(String, Query)> = Vec::new();
-    let mut any_regex = false;
+    let mut probe_queries: Vec<(Probe, Query)> = Vec::new();
     for probe in &params.probes {
-        let (pattern, is_regex) = strip_probe_delimiters(probe);
-        any_regex |= is_regex;
+        let (pattern, is_regex) = oss_core::probe_pattern(probe);
         let mut obj = json!({ "pattern": pattern });
         if is_regex {
             obj["kind"] = json!("regex");
@@ -265,7 +268,13 @@ pub(crate) async fn group(
             }
         let q = Query::from_json(&obj.to_string()).map_err(|e| query_error(e, &input))?;
         q.plan().map_err(|e| query_error(e, &input))?;
-        probe_queries.push((pattern.to_string(), q));
+        let probe = Probe::new(probe).map_err(|e| ToolError::InvalidValue {
+            field: "probes".to_string(),
+            message: format!("invalid probe `{pattern}`: {e}"),
+            input: input.clone(),
+            correction: "use RE2-style /regex/ syntax, or plain text; see oss_guide".to_string(),
+        })?;
+        probe_queries.push((probe, q));
     }
 
     // 2. Shared filters; only GitHub has pages.
@@ -276,7 +285,7 @@ pub(crate) async fn group(
             .clone()
             .filter(|f| f.contains('/') && !f.ends_with('/')),
         path: params.path.clone(),
-        regexp: any_regex,
+        timeout: Some(params.wait_seconds.map_or(inner.code_search_wait, Duration::from_secs)),
         limit: Some(GROUP_SIZE as u32),
         offset: Some(0),
         ..Filters::default()
@@ -352,7 +361,7 @@ pub(crate) async fn group(
             continue;
         }
         let into = if *page == cursor.group { &mut merged } else { &mut before };
-        absorb(into, *source, *probe, &params.probes, resp);
+        absorb(into, *source, *probe, &probe_queries[*probe].0, resp);
     }
     let matched = !merged.is_empty();
     match params.mode {
@@ -414,6 +423,12 @@ pub(crate) async fn group(
                     say.push("GitHub ran out of time and gave only part of its matches".to_string());
                 }
                 say.extend(github_left_out(params, github_total));
+                if probe_queries.iter().any(|(probe, _)| probe.is_regex) {
+                    say.push("GitHub has no regex search: a /regex/ probe was searched as its plain words".to_string());
+                }
+                if probe_queries.iter().any(|(probe, _)| probe.is_phrase()) {
+                    say.push("GitHub ignores punctuation inside a phrase; the other sources take it exactly".to_string());
+                }
             }
             Source::Sourcegraph if resps.iter().any(|r| r.has_more) => say.push(format!(
                 "stopped at its limit of {GROUP_SIZE} matches and has no pages; narrow with repo_filter, path or language to see others"
@@ -490,18 +505,33 @@ struct MergedHit {
     repo: String,
     path: String,
     url: Option<String>,
-    snippet: String,
+    evidence: Evidence,
     license: Option<String>,
     backends: BTreeSet<&'static str>,
     probes: BTreeSet<String>,
 }
 
+impl MergedHit {
+    fn file(&self) -> FileEvidence<'_> {
+        FileEvidence {
+            path: &self.path,
+            url: self.url.as_deref(),
+            evidence: &self.evidence,
+            probes: self.probes.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// What a source may take for all probes of one page, beyond its time for one.
+const EXTRA_WAIT: Duration = Duration::from_secs(5);
+
 /// Asks one after the other. After a failed page the pages behind it are of no
-/// use, so they are not asked for.
+/// use, so they are not asked for. A source that was too slow for one probe is
+/// not asked the others: each would cost the same wait.
 async fn ask_all<C: BackendClient>(
     client: &C,
     asks: Vec<Ask>,
-    probes: &[(String, Query)],
+    probes: &[(Probe, Query)],
     filters: &Filters,
 ) -> Vec<(Ask, BackendResponse)> {
     let mut out: Vec<(Ask, BackendResponse)> = Vec::with_capacity(asks.len());
@@ -510,8 +540,24 @@ async fn ask_all<C: BackendClient>(
         if out.iter().any(|((_, _, before), resp)| *before < page && failed(resp)) {
             break;
         }
-        let filters = Filters { offset: Some(((page - 1) * GROUP_SIZE) as u32), ..filters.clone() };
-        let resp = match client.search_code(&probes[probe].0, &filters).await {
+        let same_page = || out.iter().filter(|((_, _, other), _)| *other == page).map(|(_, r)| r);
+        let slow = same_page().find_map(|resp| match resp.status {
+            Status::TooSlow { waited, own_pace } => Some(BackendResponse::too_slow(waited, own_pace)),
+            _ => None,
+        });
+        if let Some(slow) = slow {
+            out.push((ask, slow));
+            continue;
+        }
+        let used: Duration = same_page().map(|resp| resp.elapsed).sum();
+        let probe = &probes[probe].0;
+        let filters = Filters {
+            offset: Some(((page - 1) * GROUP_SIZE) as u32),
+            regexp: probe.is_regex,
+            timeout: filters.timeout.map(|wait| wait.min((wait + EXTRA_WAIT).saturating_sub(used))),
+            ..filters.clone()
+        };
+        let resp = match client.search_code(&probe.pattern, &filters).await {
             Ok(resp) => resp,
             Err(e) => BackendResponse::unavailable(e.to_string(), Duration::ZERO),
         };
@@ -524,13 +570,9 @@ fn absorb(
     merged: &mut Merged,
     source: Source,
     probe_idx: usize,
-    probes: &[String],
+    probe: &Probe,
     resp: &BackendResponse,
 ) {
-    let probe = probes
-        .get(probe_idx)
-        .cloned()
-        .unwrap_or_else(|| probe_idx.to_string());
     let backend = source.name();
     for (rank, hit) in resp.hits.iter().enumerate() {
         let place = (rank, source, probe_idx);
@@ -543,21 +585,24 @@ fn absorb(
         if let Some(existing) = merged.get_mut(&key) {
             existing.place = existing.place.min(place);
             existing.backends.insert(backend);
-            existing.probes.insert(probe.clone());
-            if existing.url.is_none() {
-                existing.url = hit.url.clone();
-            }
+            existing.probes.insert(probe.text.clone());
             if existing.license.is_none() {
                 existing.license = hit.license.clone();
             }
-            if existing.snippet.is_empty() {
-                existing.snippet = hit.snippet.clone();
+            // A line and the link to its version of the file belong together.
+            let evidence = Evidence::new(probe, hit);
+            let better = evidence.rank() < existing.evidence.rank();
+            if existing.url.is_none() || (better && hit.url.is_some()) {
+                existing.url = hit.url.clone();
+            }
+            if better {
+                existing.evidence = evidence;
             }
         } else {
             let mut backends = BTreeSet::new();
             backends.insert(backend);
             let mut probe_set = BTreeSet::new();
-            probe_set.insert(probe.clone());
+            probe_set.insert(probe.text.clone());
             let (repo, path) = key;
             merged.insert(
                 (repo.clone(), path.clone()),
@@ -566,7 +611,7 @@ fn absorb(
                     repo,
                     path,
                     url: hit.url.clone(),
-                    snippet: hit.snippet.clone(),
+                    evidence: Evidence::new(probe, hit),
                     license: hit.license.clone(),
                     backends,
                     probes: probe_set,
@@ -590,24 +635,13 @@ fn repo_rows(merged: &[MergedHit], total_probes: usize) -> Vec<Value> {
                 .collect();
             let breadth = probes_hit.len();
             let license = hits.iter().find_map(|h| h.license.clone());
-            let sample = hits
-                .iter()
-                .find(|h| !h.snippet.is_empty())
-                .map(|h| {
-                    format!(
-                        "{}: {} <- probe '{}'",
-                        h.path,
-                        first_line(&h.snippet),
-                        h.probes.iter().next().cloned().unwrap_or_default()
-                    )
-                });
             let backends: Vec<&str> = hits
                 .iter()
                 .flat_map(|h| h.backends.iter().copied())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let row = json!({
+            let mut row = json!({
                 "repo": repo,
                 "probes_hit": probes_hit.into_iter().collect::<Vec<_>>(),
                 "probe_breadth": breadth,
@@ -615,8 +649,10 @@ fn repo_rows(merged: &[MergedHit], total_probes: usize) -> Vec<Value> {
                 "hit_files": hits.len(),
                 "license": license,
                 "backends": backends,
-                "sample_evidence": sample,
+                "sample_evidence": null,
             });
+            let files = hits.iter().map(|hit| hit.file()).collect();
+            evidence::write(&mut row, CodeSearchMode::Repos, files);
             (breadth, hits.len(), repo, row)
         })
         .collect();
@@ -628,22 +664,16 @@ fn snippet_rows(merged: &[MergedHit]) -> Vec<Value> {
     merged
         .iter()
         .map(|hit| {
-            json!({
+            let mut row = json!({
                 "repo": hit.repo,
                 "path": hit.path,
-                "locator": hit.path,
                 "url": hit.url,
-                "probe": hit.probes.iter().next().cloned().unwrap_or_default(),
-                "snippet": first_line(&hit.snippet),
                 "backends": hit.backends.iter().copied().collect::<Vec<_>>(),
-            })
+            });
+            evidence::write(&mut row, CodeSearchMode::Snippets, vec![hit.file()]);
+            row
         })
         .collect()
-}
-
-fn first_line(s: &str) -> String {
-    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    line.chars().take(200).collect()
 }
 
 pub(crate) fn query_error(e: QueryError, input: &Value) -> ToolError {

@@ -464,12 +464,7 @@ impl SearchEngine for StubEngine {
         let probes: Vec<String> = params
             .probes
             .iter()
-            .map(|p| {
-                p.strip_prefix('/')
-                    .and_then(|i| i.strip_suffix('/'))
-                    .unwrap_or(p)
-                    .to_string()
-            })
+            .map(|p| crate::probe_pattern(p).0.to_string())
             .collect();
         let corpus = corpus();
         let mut snippet_rows: Vec<Value> = Vec::new();

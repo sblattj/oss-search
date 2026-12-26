@@ -45,14 +45,15 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "probes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5, "description": "Distinctive code fingerprints: function names, error strings, config keys, endpoints. '/.../' = regex (grep.app + Sourcegraph only). Search for code, not concepts: 'special_closes' not 'market calendars'; uniqueness beats correctness." },
+                    "probes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5, "description": "Distinctive code fingerprints: function names, error strings, config keys, endpoints. Case is ignored. Several words are searched as one exact phrase, quotes around them are optional; GitHub ignores the punctuation in it. '/.../' = regex (grep.app + Sourcegraph; GitHub gets its plain words). Search for code, not concepts: 'special_closes' not 'market calendars'; uniqueness beats correctness." },
                     "language": { "type": "string" },
                     "path": { "type": "string", "description": "Path substring filter, e.g. 'src/'." },
                     "repo_filter": { "type": "string", "description": "Restrict to org ('vercel/') or one repo ('owner/name')." },
-                    "mode": { "type": "string", "enum": ["repos", "snippets"], "default": "repos", "description": "'repos' = per-repo aggregation with probe attribution; 'snippets' = match-centered snippets with path:Lx-Ly locators." },
+                    "mode": { "type": "string", "enum": ["repos", "snippets"], "default": "repos", "description": "'repos' = per-repo aggregation with probe attribution; 'snippets' = one row per file: snippet = the matching line, match_line = its number, locator = path:line; a note says when one is not known." },
                     "snippets_per_repo": { "type": "integer", "default": 2, "maximum": 5 },
                     "limit": { "type": "integer", "default": 15, "minimum": 1, "maximum": 40 },
                     "exclude_known": { "type": "string", "description": "Local corpus dir; marks repos already owned." },
+                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "How long to wait for a source. One that takes longer is left out and named in backend_status and incomplete; search again with e.g. 30 to get its rows too." },
                     "cursor": { "type": "string", "description": "The next_cursor of the previous response, unmodified, with the other arguments the same. Every row comes once. Paging reaches GitHub's first 1,000 matches for one probe, shared between several probes, plus what the other sources gave; backend_status says when there was more, and which probe or source failed and was left out. A row counts the matches read up to its page." },
                     "response_format": { "type": "string", "enum": ["concise", "detailed"], "default": "concise", "description": "concise = aggregation rows only; detailed adds sample evidence and snippet lines." }
                 },

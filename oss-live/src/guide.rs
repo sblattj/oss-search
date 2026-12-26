@@ -46,19 +46,21 @@ pub fn guide_document() -> Value {
             "regex_rules": [
                 "RE2-style syntax only: no backreferences, no look-around",
                 "a regex must contain a literal run of >= 3 characters to be plannable (trigram index requirement) — 'retry.*backoff' is fine, '[a-z]+' is rejected",
-                "in oss_search_code probes, wrap regexes in slashes: '/early[Cc]loses/'",
+                "in oss_search_code probes, wrap regexes in slashes: '/early[Cc]loses/'; for quotes that belong to the code use a regex too: '/\"text\"/'",
             ],
         },
         "probe_writing": {
             "good": ["spawn_worker", "special_closes", "x-ratelimit-remaining", "/early[Cc]loses/"],
             "bad": ["market calendars", "rust http library", "error handling"],
             "rule": "search for code, not concepts; uniqueness beats correctness; 2-5 orthogonal probes per call",
+            "phrases": "several words are searched as one exact phrase, quotes around them are optional; GitHub ignores the punctuation in it",
+            "slow_source": "a source without an answer after 5 s is left out and named in backend_status and incomplete; that is not 'nothing found'. wait_seconds: 30 gets its rows too",
         },
         "live_backend_matrix": {
             "github": "code search: legacy syntax only (no regex/symbol:/boolean), needs GITHUB_TOKEN, 10 req/min client-side, 1000 results/query cap",
             "grep.app": "regex-capable corpus of ~1M popular repos; the legacy JSON endpoint is undocumented and often bot-challenged (429/HTML), tolerated as Unavailable, never faked; one answer per search, no pages",
             "github-repos": "repository search (GET /search/repositories) feeds oss_search_repos with non-npm projects: language/min_stars/topic map to qualifiers; shares the 10 req/min client limiter; a rate limit shows as backend_status github error, never an empty result",
-            "sourcegraph": "regex-capable code search over the public streaming API (/.api/search/stream); anonymous by default (rate limited, 429 -> Unavailable), set SOURCEGRAPH_TOKEN for higher limits; at most 100 matches per search and no pages",
+            "sourcegraph": "regex-capable code search over the public streaming API (/.api/search/stream); anonymous by default (rate limited, 429 -> Unavailable), set SOURCEGRAPH_TOKEN for higher limits; at most 100 matches per search and no pages; often too slow for the default 5 s, see wait_seconds",
             "npms.io": "npm package search + quality/popularity/maintenance scores; scores can be months stale",
             "ecosyste.ms": "repo/package metadata incl. dependents, stars, last push; 5000 req/hour per IP per service",
             "deps.dev": "exact package/version/advisory lookup across 7 systems",

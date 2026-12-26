@@ -8,6 +8,7 @@ mod grep_app;
 mod http;
 mod npms;
 mod rate;
+mod raw_file;
 mod sourcegraph;
 mod token;
 mod types;
@@ -26,7 +27,8 @@ pub use ecosystems::{
 pub use error::{FacadeError, Result};
 pub use github::{
     build_repo_query, GitHubRepoHit, GitHubRepoSearchResponse, GitHubSearchClient, RepoSearchFilters,
-    RepoSort, GITHUB_API_BASE, GITHUB_CODE_SEARCH_RPM, GITHUB_RESULT_CAP,
+    RepoSort, GITHUB_API_BASE, GITHUB_CODE_SEARCH_RPM, GITHUB_CODE_SEARCH_WINDOW,
+    GITHUB_RESULT_CAP,
 };
 pub use github_content::{
     GithubContentClient, GhFileContent, GhTree, GhTreeEntry, GITHUB_CONTENT_RPH, GITHUB_CONTENT_RPM,
@@ -35,11 +37,12 @@ pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_
 pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
 pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
 pub use rate::RateLimiter;
+pub use raw_file::{RawFileClient, GITHUB_RAW_BASE};
 pub use sourcegraph::{SourcegraphClient, SOURCEGRAPH_BASE, SOURCEGRAPH_DEADLINE};
 pub use token::{
     GithubToken, GITHUB_TOKEN_COMMAND_ENV, REFRESH_NEGATIVE_TTL, TOKEN_COMMAND_TIMEOUT,
 };
-pub use types::{BackendResponse, Capabilities, Filters, Hit, LineRange, Status};
+pub use types::{BackendResponse, Capabilities, Filters, Hit, Line, LineRange, Status};
 
 #[async_trait::async_trait]
 pub trait BackendClient: Send + Sync {

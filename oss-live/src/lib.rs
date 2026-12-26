@@ -22,6 +22,7 @@
 mod code_search;
 mod content;
 mod docs;
+mod evidence;
 mod guide;
 pub mod hotset;
 mod profile;
@@ -42,7 +43,8 @@ use oss_core::{
 };
 use oss_facade::{
     DepsDevClient, EcosystemsClient, GitHubSearchClient, GithubContentClient, McpGrepAppClient,
-    NpmsClient, SourcegraphClient, DEPS_DEV_BASE, GITHUB_API_BASE, MCP_GREP_APP_BASE, NPMS_BASE,
+    NpmsClient, RawFileClient, SourcegraphClient, DEPS_DEV_BASE, GITHUB_API_BASE, GITHUB_RAW_BASE,
+    MCP_GREP_APP_BASE, NPMS_BASE,
     PACKAGES_BASE, REPOS_BASE, SOURCEGRAPH_BASE,
 };
 use oss_rank::Ranker;
@@ -52,6 +54,8 @@ use oss_rank::Ranker;
 #[derive(Debug, Clone)]
 pub struct LiveEngineConfig {
     pub github_api_base: String,
+    /// Where files are served as plain text, to find the lines of a match.
+    pub github_raw_base: String,
     /// Base of the supported grep.app MCP endpoint (`mcp.grep.app`), not the
     /// legacy bot-gated `grep.app/api/search`.
     pub grep_app_base: String,
@@ -72,7 +76,15 @@ pub struct LiveEngineConfig {
     /// Total time one `oss_search_repos` call may take, retries included.
     /// Sources still unanswered by then are reported as timed out.
     pub repo_search_deadline: std::time::Duration,
+    /// How long `oss_search_code` waits for a source, unless the caller says
+    /// `wait_seconds`. A slower one is left out and named.
+    pub code_search_wait: std::time::Duration,
 }
+
+/// Default for [`LiveEngineConfig::code_search_wait`]. GitHub takes 1.3 to 1.8
+/// seconds and grep.app half a second (December 2026), so this is about three
+/// times the normal answer.
+pub const CODE_SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Default for [`LiveEngineConfig::repo_search_deadline`]: room for one search
 /// and three shorter ones at GitHub's unauthenticated pace of 10 a minute.
@@ -82,6 +94,7 @@ impl Default for LiveEngineConfig {
     fn default() -> Self {
         Self {
             github_api_base: GITHUB_API_BASE.to_string(),
+            github_raw_base: GITHUB_RAW_BASE.to_string(),
             grep_app_base: MCP_GREP_APP_BASE.to_string(),
             sourcegraph_base: SOURCEGRAPH_BASE.to_string(),
             npms_base: NPMS_BASE.to_string(),
@@ -95,6 +108,7 @@ impl Default for LiveEngineConfig {
             sourcegraph_token: std::env::var("SOURCEGRAPH_TOKEN").ok().filter(|t| !t.is_empty()),
             uncapped_limiters: false,
             repo_search_deadline: REPO_SEARCH_DEADLINE,
+            code_search_wait: CODE_SEARCH_WAIT,
         }
     }
 }
@@ -105,6 +119,7 @@ impl LiveEngineConfig {
         let base = base.into();
         Self {
             github_api_base: base.clone(),
+            github_raw_base: base.clone(),
             grep_app_base: base.clone(),
             sourcegraph_base: base.clone(),
             npms_base: base.clone(),
@@ -116,6 +131,7 @@ impl LiveEngineConfig {
             sourcegraph_token: None,
             uncapped_limiters: true,
             repo_search_deadline: REPO_SEARCH_DEADLINE,
+            code_search_wait: CODE_SEARCH_WAIT,
         }
     }
 }
@@ -124,12 +140,14 @@ pub(crate) struct Inner {
     pub github: GitHubSearchClient,
     pub grep_app: McpGrepAppClient,
     pub sourcegraph: SourcegraphClient,
+    pub raw_files: RawFileClient,
     pub github_content: GithubContentClient,
     pub npms: NpmsClient,
     pub ecosystems: EcosystemsClient,
     pub deps_dev: DepsDevClient,
     pub ranker: Ranker,
     pub repo_search_deadline: std::time::Duration,
+    pub code_search_wait: std::time::Duration,
     pub github_token: oss_facade::GithubToken,
     pub last_status: Mutex<HashMap<String, Vec<BackendStatus>>>,
     pub code_answers: Mutex<code_search::Recent>,
@@ -196,9 +214,9 @@ impl LiveEngine {
                 GitHubSearchClient::with_token_source(
                     &config.github_api_base,
                     token.clone(),
-                    oss_facade::RateLimiter::new(
+                    oss_facade::RateLimiter::burst(
                         oss_facade::GITHUB_CODE_SEARCH_RPM,
-                        std::time::Duration::from_secs(60),
+                        oss_facade::GITHUB_CODE_SEARCH_WINDOW,
                     ),
                 )
             };
@@ -225,6 +243,10 @@ impl LiveEngine {
                     &config.sourcegraph_base,
                     config.sourcegraph_token.clone(),
                 ),
+                raw_files: RawFileClient::with_base(
+                    &config.github_raw_base,
+                    evidence::LOOKUP_TIME,
+                ),
                 github_content,
                 npms: NpmsClient::with_base(&config.npms_base),
                 ecosystems: EcosystemsClient::with_bases(
@@ -234,6 +256,7 @@ impl LiveEngine {
                 deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
                 ranker: Ranker::with_default_config(),
                 repo_search_deadline: config.repo_search_deadline,
+                code_search_wait: config.code_search_wait,
                 github_token: token,
                 last_status: Mutex::new(HashMap::new()),
                 code_answers: Mutex::default(),
@@ -264,6 +287,13 @@ impl LiveEngine {
         self.inner
             .rt()
             .block_on(code_search::group(&self.inner, params, cursor))
+    }
+
+    /// Finds the matching lines the sources did not send, for a page of rows.
+    pub(crate) fn look_up_lines(&self, rows: &mut [serde_json::Value], params: &SearchCodeParams) {
+        self.inner
+            .rt()
+            .block_on(evidence::look_up(&self.inner.raw_files, rows, params.mode))
     }
 }
 

@@ -319,6 +319,7 @@ impl BackendClient for NpmsClient {
                             .and_then(|l| l.repository.clone())
                     }),
                 line_ranges: Vec::new(),
+                lines: Vec::new(),
                 snippet: r.package.description.clone().unwrap_or_default(),
                 license: r.package.license,
                 score: r

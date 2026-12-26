@@ -1,5 +1,7 @@
 //! Status helpers shared by the tool modules.
 
+use std::time::Duration;
+
 use oss_core::{BackendState, BackendStatus};
 use oss_facade::{BackendResponse, Status};
 
@@ -40,6 +42,38 @@ fn brief(detail: String) -> String {
     oss_core::shorten(&detail, 380)
 }
 
+/// What is missing because we did not wait, and how to get it. The start must
+/// say it all: `incomplete` quotes 160 characters.
+fn too_slow(responses: &[&BackendResponse]) -> Option<String> {
+    let slow: Vec<(&Duration, &bool, usize)> = responses
+        .iter()
+        .filter_map(|r| match &r.status {
+            Status::TooSlow { waited, own_pace } => Some((waited, own_pace, r.hits.len())),
+            _ => None,
+        })
+        .collect();
+    let (waited, own_pace, _) = slow.first()?;
+    let rows: usize = slow.iter().map(|(_, _, rows)| rows).sum();
+    let seconds = waited.as_secs_f64().ceil();
+    let which = match (slow.len(), responses.len()) {
+        (slow, all) if slow == all => String::new(),
+        (slow, all) => format!(" for {slow} of {all} probes"),
+    };
+    let what = if **own_pace {
+        format!("not asked{which}: its 10 searches a minute are used up, so its rows are missing")
+    } else if rows > 0 {
+        format!("too slow: cut off after {seconds} s with {rows} rows, others are missing")
+    } else {
+        format!("too slow: no answer within {seconds} s{which}, so its rows are missing")
+    };
+    let how = match seconds {
+        s if s < 30.0 => "start over (no cursor) with wait_seconds: 30 to get them",
+        s if s < 50.0 => "start over (no cursor) with wait_seconds: 50, or narrow with repo_filter, path or language",
+        _ => "narrow with repo_filter, path or language, or try later",
+    };
+    Some(format!("{what}; {how}"))
+}
+
 /// Aggregate one backend's per-probe responses into a single status:
 /// all Ok -> Ok; all Unavailable -> Error; mixed -> Degraded.
 pub(crate) fn aggregate(backend: &str, responses: &[&BackendResponse]) -> BackendStatus {
@@ -58,7 +92,14 @@ pub(crate) fn aggregate(backend: &str, responses: &[&BackendResponse]) -> Backen
                 unavail_n += 1;
                 first_reason.get_or_insert_with(|| reason.clone());
             }
+            Status::TooSlow { .. } => {}
         }
+    }
+    if let Some(reason) = too_slow(responses) {
+        let has_rows = responses.iter().any(|r| r.status == Status::Ok || !r.hits.is_empty());
+        let other = first_reason.map(|other| format!("; {other}")).unwrap_or_default();
+        let say = if has_rows { degraded } else { unavailable };
+        return say(backend, format!("{reason}{other}"));
     }
     let total = ok_n + degraded_n + unavail_n;
     if total == 0 {

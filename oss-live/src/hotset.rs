@@ -195,6 +195,8 @@ struct FileHit {
     repo: String,
     path: String,
     matches: Vec<LineMatch>,
+    /// The probe the matches are for; `probes` has every one that hit.
+    matched: String,
     probes: BTreeSet<String>,
 }
 
@@ -244,7 +246,7 @@ fn repo_rollup_rows(
                         h.path,
                         m.line_no,
                         m.line_text,
-                        h.probes.iter().next().cloned().unwrap_or_default()
+                        h.matched
                     )
                 })
             });
@@ -273,7 +275,7 @@ fn snippet_rows(hits: &[FileHit]) -> Vec<Value> {
                 "start_line": 0,
                 "end_line": 0,
                 "match_line": first.line_no,
-                "probe": hit.probes.iter().next().cloned().unwrap_or_default(),
+                "probe": hit.matched,
                 "lines": [],
                 "backends": [LOCAL_INDEX_BACKEND],
                 "url": format!("https://github.com/{}/blob/main/{}", hit.repo, hit.path),
@@ -292,7 +294,7 @@ impl HotsetEngine {
         // pattern/kind/filters so typed errors match across engines.
         let mut probes: Vec<(String, bool)> = Vec::new();
         for probe in &params.probes {
-            let (pattern, is_regex) = strip_probe_delimiters(probe);
+            let (pattern, is_regex) = oss_core::probe_pattern(probe);
             let mut obj = json!({ "pattern": pattern });
             if is_regex {
                 obj["kind"] = json!("regex");
@@ -351,12 +353,16 @@ impl HotsetEngine {
                         repo: r.repo.clone(),
                         path: r.path.clone(),
                         matches: Vec::new(),
+                        matched: String::new(),
                         probes: BTreeSet::new(),
                     });
                 entry.place = entry.place.min(place);
-                entry.probes.insert(pattern.clone());
+                // As written, like the rows of the other sources.
+                let written = &params.probes[probe];
+                entry.probes.insert(written.clone());
                 if entry.matches.is_empty() {
                     entry.matches = r.matches.clone();
+                    entry.matched = written.clone();
                 }
             }
         }
@@ -389,6 +395,11 @@ impl HotsetEngine {
     /// Reads the matching lines into the local rows of a page.
     fn fill_snippets(&self, page: &mut [Value]) {
         for row in page {
+            // The local copy can be older than the file a source found.
+            let is_local = row["backends"].as_array().is_some_and(|b| b.contains(&json!(LOCAL_INDEX_BACKEND)));
+            if !is_local {
+                continue;
+            }
             let (Some(repo), Some(path), Some(line)) =
                 (row["repo"].as_str(), row["path"].as_str(), row["match_line"].as_u64())
             else {
@@ -841,6 +852,7 @@ impl SearchEngine for MergedEngine {
         group.statuses.insert(0, local_status);
         let mut out = group.page(&cursor, params.limit);
         self.hotset.fill_snippets(&mut out.results);
+        self.live.look_up_lines(&mut out.results, params);
         Ok(out)
     }
 
