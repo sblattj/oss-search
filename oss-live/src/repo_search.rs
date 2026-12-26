@@ -360,7 +360,7 @@ fn parse_cursor(
             ),
             input: input.clone(),
             correction:
-                "pass the next_cursor value unmodified, together with the same query it came from"
+                "pass the next_cursor value unmodified, together with the same query, wordings and filters it came from"
                     .into(),
         });
     };
@@ -427,21 +427,30 @@ fn fewer_words(sent: &[String], found: &Found, too_long: bool) -> FewerWords {
 
 pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
-    let asked = wordings(params);
+    let mut asked = wordings(params);
+    let mut steps = shorter_searches(&params.query);
+    // A wording that is searched anyway need not be searched again.
+    steps.retain(|s| !asked.iter().any(|w| same_words(s, w)));
+    // A query GitHub would reject is replaced by its first shorter form that
+    // fits: next to the other wordings, or alone as the first step.
+    let fitting = steps.iter().position(|s| fits_github(s)).filter(|_| !fits_github(&asked[0]));
+    let too_long = fitting.is_some();
+    let mut replaced: Option<String> = None;
+    if let Some(at) = fitting.filter(|_| asked.len() > 1) {
+        asked[0] = steps.remove(at);
+        steps.drain(..at);
+        replaced = Some(asked[0].clone());
+    }
     // Every wording and every shorter search is one GitHub search; together
     // they stay within what one call may cost.
-    let mut steps = shorter_searches(&params.query);
     steps.truncate((1 + MAX_SHORTER).saturating_sub(asked.len()));
     let (offset, first) = parse_cursor(params, &steps, &input)?;
     let deadline = Instant::now() + inner.repo_search_deadline;
 
     // Step 0 is the search as typed; a cursor stays on the step it came from.
-    // A text GitHub would reject starts at the first shorter search that fits.
-    let too_long = !asked.iter().any(|w| fits_github(w)) && steps.iter().any(|s| fits_github(s));
-    let first = if first == 0 && too_long {
-        1 + steps.iter().position(|s| fits_github(s)).unwrap_or(0)
-    } else {
-        first
+    let first = match fitting {
+        Some(at) if first == 0 && replaced.is_none() => 1 + at,
+        _ => first,
     };
     let mut step = first;
     let mut lookups = Lookups::default();
@@ -455,8 +464,21 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         step += 1;
     };
 
-    let fewer_words =
-        (step > 0).then(|| fewer_words(&steps[first.max(1) - 1..step], &found, too_long));
+    let fewer_words = match (&replaced, step) {
+        (None, 0) => None,
+        (Some(short), 0) => Some(FewerWords {
+            used: (!found.rows.is_empty()).then(|| short.clone()),
+            tried: vec![short.clone()],
+            note: format!(
+                "The query is longer than GitHub accepts, so `{short}` was searched in its place, next to the other wordings."
+            ),
+        }),
+        _ => {
+            let mut sent: Vec<String> = replaced.into_iter().collect();
+            sent.extend_from_slice(&steps[first.max(1) - 1..step]);
+            Some(fewer_words(&sent, &found, too_long))
+        }
+    };
 
     // Page over the final ordered list.
     let total = found.rows.len();
@@ -489,12 +511,15 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     })
 }
 
+fn same_words(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 /// The query and the other wordings, each once.
 fn wordings(params: &SearchReposParams) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for text in std::iter::once(&params.query).chain(&params.wordings) {
-        let same = |t: &String| t.trim().to_lowercase() == text.trim().to_lowercase();
-        if !all.iter().any(same) {
+        if !all.iter().any(|t| same_words(t, text)) {
             all.push(text.clone());
         }
     }
@@ -533,6 +558,8 @@ impl<H> Answer<H> {
     }
 }
 
+const TOO_LONG: &str = "not asked: the search is longer than it accepts, use fewer words";
+
 /// One status for a source over all wordings; it names the wordings that were
 /// not searched, so the caller knows whose agreement is missing.
 fn source_status<H>(
@@ -541,30 +568,51 @@ fn source_status<H>(
     answers: &[Answer<H>],
     fine: Option<String>,
 ) -> BackendStatus {
-    let troubled = |down: bool| -> Vec<String> {
-        let hit = |a: &Answer<H>| a.trouble.is_some() && a.down == down;
-        words.iter().zip(answers).filter(|(_, a)| hit(a)).map(|(w, _)| w.clone()).collect()
-    };
-    let (skipped, cut_short) = (troubled(true), troubled(false));
     let Some(why) = answers.iter().find_map(|a| a.trouble.clone()) else {
         return match fine {
             Some(detail) => status::ok_with(backend, detail),
             None => status::ok(backend),
         };
     };
-    if skipped.len() == answers.len() {
-        status::unavailable(backend, why)
+    if answers.iter().all(|a| a.down) {
+        return status::unavailable(backend, why);
     } else if answers.len() == 1 {
-        status::degraded(backend, why)
-    } else if skipped.is_empty() {
-        status::degraded(backend, format!("cut short for {}: {why}", quoted(&cut_short)))
-    } else {
-        status::degraded(backend, format!("not searched: {}: {why}", quoted(&skipped)))
+        return status::degraded(backend, why);
     }
+    // One part per kind of trouble. Names and reasons are cut one by one, so
+    // that every wording is named and every kind keeps its reason.
+    let mut parts: Vec<String> = Vec::new();
+    for (label, down, too_long) in [
+        ("not searched", true, false),
+        ("not searched", true, true),
+        ("cut short", false, false),
+    ] {
+        let mut names: Vec<String> = Vec::new();
+        let mut reason: Option<&str> = None;
+        for (word, answer) in words.iter().zip(answers) {
+            let Some(trouble) = &answer.trouble else { continue };
+            if answer.down == down && (trouble == TOO_LONG) == too_long {
+                names.push(head(word, 24));
+                reason.get_or_insert(trouble);
+            }
+        }
+        if let Some(reason) = reason {
+            parts.push(format!("{label}: {} ({})", quoted(&names), head(reason, 75)));
+        }
+    }
+    status::degraded(backend, parts.join("; "))
 }
 
-/// All hits of a source, each project once, with its places. Best place over
-/// all wordings first.
+/// The start of a text, at most `max` characters long.
+fn head(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max - 3).collect::<String>() + "..."
+}
+
+/// All hits of a source, each project once, with its places. The one with
+/// the best places over all wordings comes first.
 fn merge_answers<H: Clone>(
     answers: &[Answer<H>],
     key: impl Fn(&H) -> String,
@@ -635,9 +683,7 @@ async fn search_once(
             let mut answers: Vec<Answer<GitHubRepoHit>> = Vec::new();
             for text in words {
                 if !fits_github(text) {
-                    answers.push(Answer::down(
-                        "not asked: the search is longer than it accepts, use fewer words".to_string(),
-                    ));
+                    answers.push(Answer::down(TOO_LONG.to_string()));
                     continue;
                 }
                 let text = github_text(text);
@@ -667,6 +713,9 @@ async fn search_once(
     // bounded, however many wordings it has.
     let mut npms_merged = merge_answers(&npms_answers, |h| h.repo.clone().unwrap_or_default());
     let npms_has_more = npms_answers.iter().any(|a| a.has_more) || npms_merged.len() > MAX_NPM_ROWS;
+    // The package named like the search must survive the cut.
+    let wanted = wanted_name(params);
+    npms_merged.sort_by_key(|(h, _)| package_match(h.repo.as_deref().unwrap_or(""), &wanted));
     npms_merged.truncate(MAX_NPM_ROWS);
     let (mut npms_hits, mut npms_places): (Vec<Hit>, Vec<Vec<Place>>) = npms_merged.into_iter().unzip();
 
@@ -689,7 +738,6 @@ async fn search_once(
 
     let npms_status = note_more(npms_status, npms_has_more);
     let gh_status = note_more(gh_status, gh_has_more);
-    let wanted = wanted_name(params);
 
     // Lookups against ecosyste.ms: sequential, bounded, one per package and
     // one per repository. `failed` counts packages with a failed lookup.
@@ -844,7 +892,9 @@ async fn search_once(
         }
     }
     let why = first_error.unwrap_or_default();
-    let eco_status = if npms_failed && gh_failed && gh_hits.is_empty() && looked_up == 0 {
+    let nobody_answered = npms_answers.iter().all(|a| a.trouble.is_some())
+        && gh_answers.iter().all(|a| a.trouble.is_some());
+    let eco_status = if nobody_answered && gh_hits.is_empty() && looked_up == 0 {
         status::unavailable("ecosyste.ms", "skipped: no candidates to enrich")
     } else if failed == 0 && npms_hits.len() > order.len() {
         status::ok_with(
@@ -900,8 +950,9 @@ async fn search_once(
             github_places: places,
             rank: None,
             skipped: false,
-            // With npms.io down nobody knows whether it has a package.
-            package_unknown: npms_failed,
+            // Without an answer to the search itself nobody knows whether it
+            // has a package of that name; the other wordings don't matter.
+            package_unknown: npms_answers.first().is_some_and(|a| a.trouble.is_some()),
         });
     }
 

@@ -168,14 +168,16 @@ How to read an `oss_search_repos` answer:
   searched, a project that several of them find ranks higher, and
   `wordings_matched` says how many did. Only `query` counts for exact names.
   Each wording costs one GitHub search, a call never makes more than four, and
-  a wording that a source did not search is named in `incomplete`.
+  a wording that a source did not search is named in `incomplete`. Without a
+  GitHub token each wording adds about 6 s.
 - **One row per repository.** Further npm packages from the same repo are
   listed in `other_packages` (`response_format: "detailed"`).
 - **`fewer_words`** appears when nothing matched every word. Up to three
   shorter searches run in a fixed order (without filler words, the first half,
   the first two words); `used` says which words the results match. Those
   results are looser matches. Quoted searches, qualifiers, and `NOT`/`OR` are
-  never loosened. A search longer than GitHub accepts (256, counting two extra
+  never loosened. With `wordings` fewer of them run, to stay within four
+  GitHub searches. A search longer than GitHub accepts (256, counting two extra
   for every word) starts with the first shorter one that fits.
 - **`incomplete`** appears, with `partial: true`, when a source failed, hit a
   limit, or ran out of time, and names it. An empty answer with `incomplete`

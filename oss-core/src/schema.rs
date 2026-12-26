@@ -25,7 +25,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Topic or name search; 2-4 distinctive words work best. Exact names, owner/name and @scope/name all work. Alternative phrasings can be ';' separated: when nothing matches the whole text, the first three are tried one by one." },
+                    "query": { "type": "string", "description": "Topic or name search; 2-4 distinctive words work best. Exact names, owner/name and @scope/name all work. Alternative phrasings can be ';' separated: when nothing matches the whole text, the first three are tried one by one (fewer when wordings are given: one call makes at most four GitHub searches)." },
                     "wordings": { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 3, "description": "Up to 3 other short wordings (1-3 words each) of the same need, all searched in this call, e.g. query 'command line fuzzy finder' with ['fuzzy finder', 'interactive filter']. Use the words such a project would use about itself. Each costs one GitHub search; one that a source did not search is named in incomplete." },
                     "topic": { "type": "string", "description": "Exact topic tag (kebab-case), e.g. 'temporal-io'." },
                     "language": { "type": "string", "description": "Language constraint filter, e.g. 'TypeScript'." },
