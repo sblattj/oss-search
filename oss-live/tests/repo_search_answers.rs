@@ -186,7 +186,7 @@ async fn retries_are_bounded_and_a_true_nothing_lists_what_was_tried() {
 
     let out = search(
         &server,
-        json!({"query": "zorblat agent for quux web testing with natural blorp"}),
+        json!({"query": "zorblat agent for quux web testing with natural language"}),
     )
     .await;
 
@@ -195,8 +195,8 @@ async fn retries_are_bounded_and_a_true_nothing_lists_what_was_tried() {
     assert_eq!(
         out["fewer_words"]["tried"],
         json!([
-            "zorblat agent quux web testing natural blorp",
-            "zorblat quux natural blorp",
+            "zorblat agent quux web testing natural language",
+            "zorblat quux testing natural",
             "zorblat quux"
         ])
     );
@@ -223,6 +223,8 @@ async fn a_shorter_search_keeps_the_telling_words_and_uses_the_language() {
 
     assert_eq!(repos(&out), ["acme/docx-kit"], "{out}");
     assert_eq!(out["fewer_words"]["used"], json!("docx properties language:Rust"));
+    let asked = |name: &str| out["backend_status"].as_array().unwrap().iter().any(|s| s["backend"] == name);
+    assert!(asked("npms.io") && asked("github"), "npm was asked for the search as typed: {out}");
     assert_eq!(
         github_queries(&server).await,
         [
@@ -340,6 +342,20 @@ async fn a_package_of_a_big_repo_does_not_lead_by_its_words() {
         let row = out["results"].as_array().unwrap().iter().find(|r| r["repo"] == "acme/toolbox");
         assert!(row.unwrap().get("name_match").is_none(), "{name}: {out}");
     }
+}
+
+#[tokio::test]
+async fn an_unused_package_named_like_the_words_does_not_stand_for_its_repo() {
+    let server = MockServer::start().await;
+    let repo = "https://github.com/acme/toolbox";
+    npms(&server, &[("zorb-kit", repo), ("toolbox-core", repo)]).await;
+    package(&server, "zorb-kit", 20, repo).await;
+    package(&server, "toolbox-core", 50_000, repo).await;
+    repo_meta(&server, "acme/toolbox", 20_000).await;
+    github_otherwise_empty(&server).await;
+    let out = search(&server, json!({"query": "zorb kit"})).await;
+    assert_eq!(out["results"][0]["package"], json!("toolbox-core"), "{out}");
+    assert!(out["results"][0].get("name_match").is_none(), "{out}");
 }
 
 #[tokio::test]
@@ -863,14 +879,14 @@ async fn a_star_filter_checks_every_candidate() {
 async fn a_search_too_long_for_github_starts_with_one_that_fits() {
     let server = MockServer::start().await;
     npms(&server, &[]).await;
-    github(&server, "zorblat lexer", vec![gh_repo("acme/zorb", 90, false)]).await;
+    github(&server, "zorblat parser", vec![gh_repo("acme/zorb", 90, false)]).await;
     github_otherwise_empty(&server).await;
-    let query = format!("zorblat lexer {}", "reading very long descriptions ".repeat(20));
+    let query = format!("zorblat parser {}", "reading very long descriptions ".repeat(20));
 
     let out = search(&server, json!({"query": query})).await;
 
     assert_eq!(repos(&out), ["acme/zorb"]);
-    assert_eq!(out["fewer_words"]["used"], json!("zorblat lexer"));
+    assert_eq!(out["fewer_words"]["used"], json!("zorblat parser"));
     assert!(out["fewer_words"]["note"].as_str().unwrap().contains("longer than"));
     assert_eq!(out["partial"], json!(false));
     assert!(github_queries(&server).await.iter().all(|q| q.chars().count() <= 256));
@@ -1360,16 +1376,16 @@ async fn a_failed_other_wording_does_not_revive_a_dead_namesake() {
 async fn a_query_too_long_for_github_is_shortened_next_to_its_wordings() {
     let server = MockServer::start().await;
     npms(&server, &[]).await;
-    github(&server, "zorblat lexer", vec![gh_repo("acme/zorb", 50, false)]).await;
+    github(&server, "zorblat parser", vec![gh_repo("acme/zorb", 50, false)]).await;
     github_otherwise_empty(&server).await;
-    let query = format!("zorblat lexer {}", vec!["word"; 60].join(" "));
+    let query = format!("zorblat parser {}", vec!["word"; 60].join(" "));
 
     let out = search(&server, json!({"query": query, "wordings": ["other"]})).await;
 
     assert_eq!(repos(&out), ["acme/zorb"], "{out}");
     assert_eq!(out["partial"], json!(false));
     assert!(out["fewer_words"]["note"].as_str().unwrap().contains("longer than GitHub"), "{out}");
-    assert!(out["fewer_words"]["used"].as_str().unwrap().starts_with("zorblat lexer"), "{out}");
+    assert!(out["fewer_words"]["used"].as_str().unwrap().starts_with("zorblat parser"), "{out}");
     let sent = github_queries(&server).await;
     assert!(sent.len() <= 4 && sent.contains(&"other".to_string()), "{sent:?}");
 }
@@ -1445,10 +1461,10 @@ async fn a_short_form_that_is_also_a_wording_is_searched_once() {
     let server = MockServer::start().await;
     npms(&server, &[]).await;
     github_otherwise_empty(&server).await;
-    let query = format!("zorblat lexer {}", vec!["word"; 200].join(" "));
-    let out = search(&server, json!({"query": query, "wordings": ["Zorblat lexer"]})).await;
+    let query = format!("zorblat parser {}", vec!["word"; 200].join(" "));
+    let out = search(&server, json!({"query": query, "wordings": ["Zorblat parser"]})).await;
     assert_eq!(out["partial"], json!(false), "{out}");
-    assert_eq!(github_queries(&server).await, ["zorblat lexer"]);
+    assert_eq!(github_queries(&server).await, ["zorblat parser"]);
 }
 
 #[tokio::test]

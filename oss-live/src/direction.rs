@@ -25,8 +25,9 @@ pub(crate) struct Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Turn {
     /// "to", "into", "→": from the left to the right. `far`: what follows is
-    /// the result, even some words away.
-    Right { far: bool },
+    /// the result, even some words away. `spoken`: the word "to", which may
+    /// also tell a purpose ("generates types to check JSON").
+    Right { far: bool, spoken: bool },
     /// "from": the other way round.
     Left,
     /// "⇄": both.
@@ -62,6 +63,12 @@ const SAME: &[(&str, &str)] = &[
     ("ts", "typescript"),
 ];
 
+/// Verbs whose object is the result: "generate X to ..." does not start from X.
+const MAKING: &[&str] = &["creat", "generat"];
+
+/// A longer "word" is data, not text.
+const LONGEST_WORD: usize = 100;
+
 fn is_turning(word: &str) -> bool {
     TURNING.iter().any(|start| word.starts_with(start))
 }
@@ -76,6 +83,9 @@ fn plain(word: &str) -> String {
 
 /// "MarkdownToWord", "PDFtoDOCX" and "md2docx" as the words in them.
 fn parts(word: &str) -> Option<(&str, &str)> {
+    if word.len() > LONGEST_WORD {
+        return None;
+    }
     let letters = |s: &str| s.len() > 1 && s.chars().all(char::is_alphabetic);
     let ends_upper = |s: &str| s.ends_with(|c: char| c.is_uppercase());
     let starts_upper = |s: &str| s.starts_with(|c: char| c.is_uppercase());
@@ -95,25 +105,29 @@ fn parts(word: &str) -> Option<(&str, &str)> {
     at("2").or_else(|| at("To")).or_else(|| at("to"))
 }
 
+/// Signs that stand for a turn, as words of their own.
+fn arrows(text: &str) -> String {
+    let text = ["<->", "<=>", "⇄", "⇆", "↔", "⇔"].iter().fold(text.to_string(), |t, s| t.replace(s, " \u{21c4} "));
+    ["->", "=>", "→", "⇒", "➜"].iter().fold(text, |t, s| t.replace(s, " \u{2192} "))
+}
+
 fn tokens(text: &str) -> Vec<Token> {
     let mut out = Vec::new();
-    // Signs that stand for a turn become words of their own.
-    let text = ["<->", "<=>", "⇄", "⇆", "↔", "⇔"].iter().fold(text.to_string(), |t, s| t.replace(s, " \u{21c4} "));
-    let text = ["->", "=>", "→", "⇒", "➜"].iter().fold(text, |t, s| t.replace(s, " \u{2192} "));
+    let text = arrows(text);
     for piece in text.split_whitespace() {
         match piece {
             "\u{21c4}" => out.push(Token::Turn(Turn::Both)),
-            "\u{2192}" => out.push(Token::Turn(Turn::Right { far: true })),
+            "\u{2192}" => out.push(Token::Turn(Turn::Right { far: true, spoken: false })),
             _ => {
                 let is_part = |c: char| c.is_alphanumeric() || "#+".contains(c);
                 for word in piece.split(|c| !is_part(c)).filter(|w| !w.is_empty()) {
                     match (word.to_lowercase().as_str(), parts(word)) {
-                        ("to", _) => out.push(Token::Turn(Turn::Right { far: false })),
-                        ("into", _) => out.push(Token::Turn(Turn::Right { far: true })),
+                        ("to", _) => out.push(Token::Turn(Turn::Right { far: false, spoken: true })),
+                        ("into", _) => out.push(Token::Turn(Turn::Right { far: true, spoken: false })),
                         ("from", _) => out.push(Token::Turn(Turn::Left)),
                         (_, Some((a, b))) => out.extend([
                             Token::Word(plain(a)),
-                            Token::Turn(Turn::Right { far: false }),
+                            Token::Turn(Turn::Right { far: false, spoken: false }),
                             Token::Word(plain(b)),
                         ]),
                         (_, None) => out.push(Token::Word(plain(word))),
@@ -137,14 +151,14 @@ fn has(text: &[String], words: &[String]) -> bool {
 impl Direction {
     /// The direction in a search as typed; `None` for any other search.
     pub(crate) fn of(query: &str) -> Option<Self> {
-        if is_deliberate(query) || query.contains(';') || query.split_whitespace().count() < 3 {
+        if is_deliberate(&arrows(query)) || query.contains(';') || query.split_whitespace().count() < 3 {
             return None;
         }
         let says_nothing = |w: &&String| says_little(w) || is_turning(w);
         let tokens = tokens(query);
         let turn = tokens.iter().rposition(|t| matches!(t, Token::Turn(Turn::Right { .. })))?;
         // "how to convert docx": a verb after "to", not a result.
-        if matches!((&tokens[turn], tokens.get(turn + 1)), (Token::Turn(Turn::Right { far: false }), Some(Token::Word(w))) if is_turning(w))
+        if matches!((&tokens[turn], tokens.get(turn + 1)), (Token::Turn(Turn::Right { spoken: true, .. }), Some(Token::Word(w))) if is_turning(w))
         {
             return None;
         }
@@ -195,10 +209,14 @@ impl Direction {
         }
         let mut other = joined(&self.to, &self.from);
         let mut turning = false;
+        let mut only_making = true;
         let mut start = 0;
         for (at, token) in sentence.iter().enumerate() {
             let Token::Turn(turn) = token else {
-                turning |= matches!(token, Token::Word(w) if is_turning(w));
+                if let Token::Word(w) = token {
+                    turning |= is_turning(w);
+                    only_making &= !is_turning(w) || MAKING.iter().any(|start| w.starts_with(start));
+                }
                 continue;
             };
             let words = |side: &[Token]| -> Vec<String> {
@@ -213,7 +231,10 @@ impl Direction {
             if *turn == Turn::Left && matches!(next, Some(Token::Turn(Turn::Right { .. }))) {
                 continue;
             }
-            let far = turning || matches!(turn, Turn::Right { far: true });
+            if turning && only_making && matches!(turn, Turn::Right { spoken: true, .. }) {
+                continue;
+            }
+            let far = turning || matches!(turn, Turn::Right { far: true, .. });
             // Without a word like "convert" only the direct neighbours count:
             // "a tool to edit markdown" turns nothing into markdown.
             let left_has = |w: &[String]| if turning { has(&left, w) } else { left.ends_with(w) };
@@ -221,13 +242,15 @@ impl Direction {
                 if far { has(&right[..right.len().min(REACH)], w) } else { right.starts_with(w) }
             };
             let (first, last) = (&self.to[..1], &self.from[self.from.len() - 1..]);
+            // "PDF to X" alone may be about anything ("backup postgres to S3").
+            let from_it = |found: bool| found && turning;
             let (asked, reverse) = match turn {
                 Turn::Both => (left_has(last) || right_has(last), false),
                 Turn::Right { .. } => {
-                    (left_has(last) || right_has(first), left_has(&self.to) || right_has(&self.from))
+                    (left_has(last) || right_has(first), from_it(left_has(&self.to)) || right_has(&self.from))
                 }
                 Turn::Left => {
-                    (right_has(last) || left_has(first), right_has(&self.to) || left_has(&self.from))
+                    (right_has(last) || left_has(first), from_it(right_has(&self.to)) || left_has(&self.from))
                 }
             };
             if asked {
@@ -315,12 +338,36 @@ mod tests {
 
     #[test]
     fn everyday_uses_of_to_put_nobody_below() {
-        for q in ["how to retry requests", "guide to rust", "rust bindings to sqlite"] {
-            for text in ["Retry requests with backoff", "The Rust book", "Rust bindings to SQLite", "Connect to Rust services"] {
-                if let Some(d) = Direction::of(q) {
-                    assert_ne!(d.way([text]), Way::Other, "{q} / {text}");
-                }
+        for (q, text) in [
+            ("how to retry requests", "Retry requests with backoff"),
+            ("guide to rust", "Connect to Rust services"),
+            ("rust bindings to sqlite", "Rust bindings to SQLite"),
+            ("script to backup postgres", "Backup Postgres to S3"),
+            ("react hook to upload images", "Upload images to S3"),
+            ("github action to deploy docs", "Deploy docs to GitHub Pages"),
+            ("how to use docker", "Use Docker to run databases"),
+            ("introduction to machine learning", "Applying machine learning to finance"),
+        ] {
+            if let Some(d) = Direction::of(q) {
+                assert_ne!(d.way([text]), Way::Other, "{q} / {text}");
             }
         }
+    }
+
+    #[test]
+    fn to_can_tell_a_purpose() {
+        for (q, text) in [
+            ("openapi to typescript", "Generate TypeScript clients to call OpenAPI services"),
+            ("json schema to typescript", "Generates TypeScript types to validate JSON Schema documents"),
+            ("csv to sqlite", "Creates a SQLite database to query CSV files"),
+        ] {
+            assert_ne!(way(q, &[text]), Way::Other, "{q} / {text}");
+        }
+    }
+
+    #[test]
+    fn arrows_are_a_direction_and_endless_words_are_skipped() {
+        assert_eq!(way("markdown -> docx", &["docx -> markdown"]), Way::Other);
+        assert_eq!(way("markdown to docx", &["to".repeat(50_000).as_str()]), Way::Unknown);
     }
 }

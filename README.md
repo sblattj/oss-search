@@ -187,7 +187,7 @@ How to read an `oss_search_repos` answer:
   `react-diff-viewer`) come after those, as `"words"`, but only for a project
   people use: at least 100 packages depend on it, or the repo itself has the
   name and 500 stars; and it is not archived and had a push within two years or
-  has 1000 stars. Scoped packages do not count for this. Spell out the owner or
+  has 1000 stars, as far as known. Scoped packages do not count for this. Spell out the owner or
   scope and an exact name leads anyway. A project without a package counts as
   having no dependents, but data missing because a source failed never makes a
   project dead.
@@ -211,14 +211,17 @@ How to read an `oss_search_repos` answer:
   [ecosyste.ms](https://packages.ecosyste.ms): only words in a package's name,
   description or keywords count, and a new package shows up after a delay.
 - **"X to Y" searches** ("markdown to docx") have a direction, which the sources
-  do not look at. A project whose own name, description or topics only tell of
-  the other way goes below the others; it is not left out.
+  do not look at. Next to projects with an equal name match, one whose own name,
+  description or topics tell of another way ("docx to markdown") and never of
+  the asked one goes below; it is not left out. Only `query` is looked at, and
+  only with `sort: "fitness"`.
 - **`fewer_words`** appears when nothing matched every word. Up to three
   shorter searches run in a fixed order: without filler words, then the half of
   the words that says most, then the best two. Words that very many projects use
-  ("run", "fast", "server") go first. A programming language among the words is
-  sent as GitHub's `language:` instead (`docx properties language:Rust`), and
-  then one word is enough. `used` says what the results match. Those
+  ("run", "fast", "simple") go first. A programming language among the words is
+  sent as GitHub's `language:` instead (`docx properties language:Rust`); then
+  one word is enough, and npm is not asked again. JavaScript and TypeScript stay
+  words. `used` says what the results match. Those
   results are looser matches; rows from PyPI, crates.io and NuGet are searched
   their own way and match some or all of the words. Quoted searches, qualifiers,
   and `NOT`/`OR` are never loosened. With `wordings` fewer of them run, to stay

@@ -354,16 +354,25 @@ fn package_match_in(registry: Option<Registry>, package: &str, wanted: &str) -> 
     }
 }
 
-/// How the package shown on a row matches the search.
+/// How much the package's name speaks for showing it for its repo. One named
+/// like the words does not take the place of one that more people use.
 fn lead_match(row: &CandidateRow, wanted: &str) -> NameMatch {
-    package_match_in(row.registry, row.package.as_deref().unwrap_or(""), wanted)
+    match package_match_in(row.registry, row.package.as_deref().unwrap_or(""), wanted) {
+        NameMatch::Words => NameMatch::None,
+        other => other,
+    }
 }
 
 fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let mut best = NameMatch::None;
+    let lead_words = package_match_in(row.registry, row.package.as_deref().unwrap_or(""), wanted);
     let lead = row.package.iter().map(|name| (row.registry, name));
     for (registry, name) in lead.chain(row.other_packages.iter().map(|(r, name)| (*r, name))) {
         best = best.min(package_match_in(registry, name, wanted));
+    }
+    // The dependents are those of the package shown.
+    if best == NameMatch::Words && lead_words != NameMatch::Words {
+        best = NameMatch::None;
     }
     // On an unknown host the link may be any web page, not a repository.
     let is_repo = |host: &str| is_known_forge(host) || row.repo_meta.is_some();
@@ -578,7 +587,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         replaced = Some(short);
     }
     // A wording that is searched anyway need not be searched again.
-    steps.retain(|s| s.language.is_some() || !asked.iter().any(|w| same_words(&s.words, w)));
+    steps.retain(|s| !asked.iter().any(|w| same_words(&s.words, w)));
     // Every wording and every shorter search is one GitHub search; together
     // they stay within what one call may cost.
     steps.truncate((1 + MAX_SHORTER).saturating_sub(asked.len()));
@@ -593,17 +602,22 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     let mut step = first;
     let mut lookups = Lookups::default();
     let repositories = async {
+        let mut earlier: Vec<BackendStatus> = Vec::new();
         loop {
-            let found = if step == 0 {
+            let mut found = if step == 0 {
                 search_once(inner, params, &asked, None, deadline, &mut lookups).await
             } else {
                 let Step { words, language } = &steps[step - 1];
                 search_once(inner, params, std::slice::from_ref(words), *language, deadline, &mut lookups).await
             };
             let answered_nothing = found.rows.is_empty() && !found.partial;
+            // A step limited to a language does not ask npm; one before did.
+            earlier.retain(|e| !found.statuses.iter().any(|s| s.backend == e.backend));
+            found.statuses.append(&mut earlier);
             if !answered_nothing || params.cursor.is_some() || step == steps.len() {
                 break found;
             }
+            earlier = found.statuses;
             step += 1;
         }
     };
@@ -620,7 +634,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         ),
     );
     let from = Repositories {
-        who: if asks_npm(inner, params) { "GitHub and npm" } else { "GitHub" },
+        who: if asks_npm(inner, params) && steps.iter().all(|s| s.language.is_none()) { "GitHub and npm" } else { "GitHub" },
         found: !found.rows.is_empty(),
         partial: found.partial,
     };
@@ -925,7 +939,12 @@ fn shorter_steps(params: &SearchReposParams, with_language: bool) -> Vec<Step> {
     let steps = shorter_searches(&params.query, with_language);
     let given = params.language.as_deref().map(github_language);
     let conflicts = |step: &Step| given.as_deref().zip(step.language).is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b));
-    if steps.iter().any(conflicts) { shorter_searches(&params.query, false) } else { steps }
+    if steps.iter().any(conflicts) {
+        return shorter_searches(&params.query, false);
+    }
+    // The same language given twice is sent once, as the given one.
+    let given = given.is_some();
+    steps.into_iter().map(|s| Step { language: s.language.filter(|_| !given), ..s }).collect()
 }
 
 /// Does the project's own text say that it goes the other way than the search?
@@ -973,8 +992,8 @@ async fn search_once(
         limit: Some(pool),
         permit_by: Some(deadline - inner.repo_search_deadline + PERMIT_WAIT),
     };
-    // Limited to another language, there is nothing to find on npm.
-    let ask_npm = asks_npm(inner, params) && language.is_none_or(is_npm_language);
+    // npm has no search by language, and none of these are its own.
+    let ask_npm = asks_npm(inner, params) && language.is_none();
     // Each source answers one wording after the other; the query goes first,
     // so a limit hits the other wordings before it.
     let (npms_answers, gh_answers) = tokio::join!(

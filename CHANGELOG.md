@@ -15,7 +15,7 @@ Three faults in oss_search_repos: long searches lost the words that mattered, "X
 
 - oss_search_repos: when nothing matches every word, the shorter searches keep the words that say most and drop common ones first. "docx run properties rust" used to become "docx run".
 - oss_search_repos: a programming language in such a search is sent as GitHub's `language:` instead of as a word. `fewer_words.used` says so: `docx properties language:Rust`.
-- oss_search_repos: for "X to Y" ("markdown to docx converter"), a project whose own text only tells of the other way goes below the others. None is left out.
+- oss_search_repos: for "X to Y" ("markdown to docx converter"), a project whose own text tells of another way ("docx to markdown") and never of the asked one goes below. None is left out.
 
 ### Added
 

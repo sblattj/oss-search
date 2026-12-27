@@ -35,27 +35,27 @@ pub(crate) const FILLER: &[&str] = &[
 /// Words that say little about which project is meant. Counted in the names and
 /// descriptions of 33,000 projects from GitHub, npm, crates.io and NuGet: each
 /// stands in at least one of a hundred. Words from that count that name a
-/// subject (a format like JSON, a protocol, a database, a language) are left
-/// out, as are those in [`FILLER`].
+/// subject (a format like JSON, a protocol, a database, a language) or the kind
+/// of thing ("manager", "server", "parser": "password manager" is one thing)
+/// are left out, as are those in [`FILLER`]. The words of a question ("how do
+/// i") are added.
 const COMMON: &[&str] = &[
-    "add", "agent", "agents", "ai", "all", "any", "api", "applications", "async", "based", "build",
-    "building", "built", "cli", "client", "code", "command", "compatible", "configuration",
+    "add", "agent", "agents", "ai", "all", "any", "api", "applications", "async", "based", "best",
+    "build", "building", "built", "can", "cli", "code", "command", "compatible", "configuration",
     "content", "control", "convert", "core", "create", "cross", "custom", "data", "dependency",
-    "easy", "extension", "extensions", "fast", "features", "first", "free", "full", "generate",
-    "generator", "high", "implementation", "integration", "interface", "into", "language",
-    "lightweight", "line", "local", "management", "manager", "model", "models", "modern", "multi",
-    "native", "object", "objects", "one", "only", "open", "output", "parser", "parsing",
-    "performance", "platform", "plugin", "project", "projects", "protocol", "provides", "pure",
-    "real", "run", "runtime", "safe", "search", "server", "service", "set", "shared", "simple",
-    "single", "source", "standard", "storage", "string", "style", "support", "supports", "test",
-    "testing", "time", "type", "typed", "types", "use", "used", "user", "utility", "version",
-    "web", "without", "written", "zero",
+    "do", "does", "easy", "extension", "extensions", "fast", "features", "first", "free", "full",
+    "generate", "good", "guide", "high", "how", "i", "implementation", "integration", "interface",
+    "into", "introduction", "language", "lightweight", "line", "local", "model", "models", "modern",
+    "multi", "my", "native", "object", "objects", "one", "only", "open", "output", "performance",
+    "platform", "plugin", "project", "projects", "protocol", "provides", "pure", "real", "run",
+    "runtime", "safe", "service", "set", "shared", "simple", "single", "source", "standard",
+    "string", "style", "support", "supports", "type", "typed", "types", "use", "used", "user",
+    "utility", "version", "way", "web", "what", "which", "without", "written", "zero",
 ];
 
 /// Language names that mean the language when they stand in a search, with
 /// GitHub's name for it. Left out are names that are everyday words too ("c",
-/// "r", "dart", "crystal") and, as a language there is most often not the only
-/// one that would do, "javascript" and "node".
+/// "r", "dart", "crystal") and those in [`WEB_LANGUAGES`].
 const LANGUAGES: &[(&str, &str)] = &[
     ("python", "Python"),
     ("python3", "Python"),
@@ -77,8 +77,11 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("scala", "Scala"),
     ("elixir", "Elixir"),
     ("haskell", "Haskell"),
-    ("typescript", "TypeScript"),
 ];
+
+/// Languages that are not made a limit: a search for one is mostly served by a
+/// project in the other as well.
+const WEB_LANGUAGES: &[&str] = &["javascript", "js", "node", "nodejs", "typescript", "ts"];
 
 /// GitHub's name for a language word.
 pub(crate) fn language_word(word: &str) -> Option<&'static str> {
@@ -120,14 +123,18 @@ pub(crate) fn is_deliberate(query: &str) -> bool {
 }
 
 /// Where the search names the language of the project: after "in",
-/// else the only language in it. With several, or next to "to" ("rust to
-/// wasm"), languages are what the search is about.
+/// else the only language in it. With several, or next to "to" or "into" ("rust
+/// to wasm"), languages are what the search is about.
 fn language_at(words: &[&str]) -> Option<(usize, &'static str)> {
     let is = |at: usize, word: &str| words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(word));
     let mut found = words.iter().enumerate().filter_map(|(at, w)| Some((at, language_word(w)?)));
-    let pointed = found.clone().filter(|(at, _)| *at > 0 && is(at - 1, "in")).last();
-    let (at, language) = pointed.or_else(|| found.next().filter(|_| found.next().is_none()))?;
-    let end_of_a_way = is(at + 1, "to") || (at > 0 && is(at - 1, "to"));
+    let pointed = found.clone().rfind(|(at, _)| *at > 0 && is(at - 1, "in"));
+    let only = |place: &(usize, &str)| {
+        words.iter().enumerate().all(|(at, w)| at == place.0 || !WEB_LANGUAGES.contains(&w.to_lowercase().as_str()))
+    };
+    let (at, language) = pointed.or_else(|| found.next().filter(|_| found.next().is_none()).filter(only))?;
+    let is_turn = |at: usize| is(at, "to") || is(at, "into");
+    let end_of_a_way = is_turn(at + 1) || (at > 0 && is_turn(at - 1));
     // "go" is mostly a language when it closes the search.
     let only_go = is(at, "go") && at + 1 < words.len();
     (words.len() > 1 && !end_of_a_way && !only_go).then_some((at, language))
@@ -194,13 +201,15 @@ mod tests {
             steps("zorblat agent for quux web testing with natural blorp"),
             [
                 "zorblat agent quux web testing natural blorp",
-                "zorblat quux natural blorp",
+                "zorblat quux testing natural",
                 "zorblat quux"
             ]
         );
         assert_eq!(steps("zorblat file format parser"), ["zorblat parser", "zorblat"]);
         assert_eq!(steps("fast simple zorblat"), ["fast zorblat"]);
         assert_eq!(steps("zorblat parser"), ["zorblat"]);
+        assert_eq!(steps("password manager teams shared vault").last().unwrap(), "password manager");
+        assert_eq!(steps("how do i parse zorblat tables").last().unwrap(), "parse zorblat");
     }
 
     #[test]
@@ -237,8 +246,7 @@ mod tests {
 
     #[test]
     fn a_search_of_only_common_words_keeps_the_first() {
-        assert_eq!(steps("file format tools"), ["file format"]);
-        assert_eq!(steps("web server client data"), ["web server"]);
+        assert_eq!(steps("fast simple api"), ["fast simple"]);
     }
 
     #[test]
