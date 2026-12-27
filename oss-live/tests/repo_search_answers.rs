@@ -186,7 +186,7 @@ async fn retries_are_bounded_and_a_true_nothing_lists_what_was_tried() {
 
     let out = search(
         &server,
-        json!({"query": "zorblat agent for quux web testing with natural language"}),
+        json!({"query": "zorblat agent for quux web testing with natural blorp"}),
     )
     .await;
 
@@ -195,12 +195,166 @@ async fn retries_are_bounded_and_a_true_nothing_lists_what_was_tried() {
     assert_eq!(
         out["fewer_words"]["tried"],
         json!([
-            "zorblat agent quux web testing natural language",
-            "zorblat agent quux web",
-            "zorblat agent"
+            "zorblat agent quux web testing natural blorp",
+            "zorblat quux natural blorp",
+            "zorblat quux"
         ])
     );
     assert_eq!(github_queries(&server).await.len(), 4, "one search plus three retries");
+}
+
+/// A repository hit with its own words.
+fn told_repo(full_name: &str, stars: u64, description: &str, topics: &[&str]) -> Value {
+    let mut hit = gh_repo(full_name, stars, false);
+    hit["description"] = json!(description);
+    hit["topics"] = json!(topics);
+    hit
+}
+
+#[tokio::test]
+async fn a_shorter_search_keeps_the_telling_words_and_uses_the_language() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github(&server, "docx run", vec![gh_repo("acme/file-manager", 3000, false)]).await;
+    github(&server, "docx properties language:Rust", vec![gh_repo("acme/docx-kit", 90, false)]).await;
+    github_otherwise_empty(&server).await;
+
+    let out = search(&server, json!({"query": "docx run properties rust"})).await;
+
+    assert_eq!(repos(&out), ["acme/docx-kit"], "{out}");
+    assert_eq!(out["fewer_words"]["used"], json!("docx properties language:Rust"));
+    assert_eq!(
+        github_queries(&server).await,
+        [
+            "docx run properties rust",
+            "docx run properties language:Rust",
+            "docx properties language:Rust"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_language_that_was_given_wins_over_one_in_the_words() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    github_otherwise_empty(&server).await;
+    search(&server, json!({"query": "zorblat quux rust", "language": "python"})).await;
+    let sent = github_queries(&server).await;
+    assert!(sent.iter().all(|q| q.ends_with("language:python")), "{sent:?}");
+}
+
+#[tokio::test]
+async fn the_next_page_keeps_the_language_of_the_shorter_search() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let hits = vec![gh_repo("acme/one", 90, false), gh_repo("acme/two", 10, false)];
+    github(&server, "zorblat quux language:Rust", hits).await;
+    github_otherwise_empty(&server).await;
+    let query = "zorblat quux rust";
+    let first = search(&server, json!({"query": query, "limit": 1})).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let before = github_queries(&server).await.len();
+    let second = search(&server, json!({"query": query, "limit": 1, "cursor": cursor})).await;
+    assert_eq!(repos(&second), ["acme/two"]);
+    assert_eq!(github_queries(&server).await[before..], ["zorblat quux language:Rust"]);
+}
+
+#[tokio::test]
+async fn tools_for_the_other_way_go_below() {
+    let server = MockServer::start().await;
+    npms(&server, &[]).await;
+    let hits = vec![
+        told_repo("acme/word-to-markdown", 9000, "Convert Word documents to Markdown", &[]),
+        told_repo("acme/anydoc", 8000, "Turns PDF, DOCX and HTML into clean Markdown", &[]),
+        told_repo("acme/reader", 7000, "Reads documents", &["docx-to-markdown"]),
+        told_repo("acme/universal", 50, "DOCX to Markdown and Markdown to DOCX", &[]),
+        told_repo("acme/md2docx", 40, "Writes office files", &[]),
+        told_repo("acme/office-kit", 30, "Everything for office files", &[]),
+    ];
+    github(&server, "markdown to docx converter", hits).await;
+
+    let out = search(&server, json!({"query": "markdown to docx converter"})).await;
+
+    let order = repos(&out);
+    let mut first = order[..3].to_vec();
+    first.sort();
+    assert_eq!(first, ["acme/md2docx", "acme/office-kit", "acme/universal"], "{order:?}");
+    assert_eq!(order.len(), 6, "nothing is dropped");
+}
+
+#[tokio::test]
+async fn a_used_project_named_like_the_words_leads() {
+    let server = MockServer::start().await;
+    npms(&server, &[("react-diff-viewer", "https://github.com/acme/react-diff-viewer")]).await;
+    package(&server, "react-diff-viewer", 150, "https://github.com/acme/react-diff-viewer").await;
+    repo_meta(&server, "acme/react-diff-viewer", 1500).await;
+    let mut hits: Vec<Value> =
+        (0..6).map(|n| gh_repo(&format!("acme/big-diff-{n}"), 40_000, false)).collect();
+    hits.push(gh_repo("copycat/react-diff-viewer", 8, false));
+    hits.push(gh_repo("acme/react-diff-viewer", 1500, false));
+    github(&server, "react diff viewer", hits).await;
+
+    let out = search(&server, json!({"query": "react diff viewer"})).await;
+
+    assert_eq!(repos(&out)[0], "acme/react-diff-viewer", "{out}");
+    assert_eq!(out["results"][0]["name_match"], json!("words"));
+    let copy = out["results"].as_array().unwrap().iter().find(|r| r["repo"] == "copycat/react-diff-viewer");
+    assert!(copy.unwrap().get("name_match").is_none(), "{out}");
+}
+
+#[tokio::test]
+async fn a_small_or_dead_project_named_like_the_words_does_not_lead() {
+    let old = |mut hit: Value| {
+        hit["pushed_at"] = json!("2019-01-01T00:00:00Z");
+        hit
+    };
+    let namesakes = [
+        gh_repo("acme/zorb-kit", 90, false),
+        gh_repo("acme/zorb-kit", 5000, true),
+        old(gh_repo("acme/zorb_kit", 700, false)),
+    ];
+    for namesake in namesakes {
+        let server = MockServer::start().await;
+        npms(&server, &[]).await;
+        github(&server, "zorb kit", vec![gh_repo("acme/real", 9000, false), namesake]).await;
+        let out = search(&server, json!({"query": "zorb kit"})).await;
+        assert_eq!(repos(&out)[0], "acme/real", "{out}");
+    }
+}
+
+#[tokio::test]
+async fn a_package_of_a_big_repo_does_not_lead_by_its_words() {
+    // The stars belong to the repo, not to the one package named like the words.
+    for name in ["@acme/zorb-kit", "zorb-kit"] {
+        let server = MockServer::start().await;
+        npms(&server, &[(name, "https://github.com/acme/toolbox")]).await;
+        package(&server, name, 20, "https://github.com/acme/toolbox").await;
+        repo_meta(&server, "acme/toolbox", 20_000).await;
+        github(
+            &server,
+            "zorb kit",
+            vec![gh_repo("acme/real", 9000, false), gh_repo("acme/toolbox", 20_000, false)],
+        )
+        .await;
+        let out = search(&server, json!({"query": "zorb kit"})).await;
+        let row = out["results"].as_array().unwrap().iter().find(|r| r["repo"] == "acme/toolbox");
+        assert!(row.unwrap().get("name_match").is_none(), "{name}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_without_a_direction_keeps_its_order() {
+    for query in ["markdown docx converter", "how to convert docx"] {
+        let server = MockServer::start().await;
+        npms(&server, &[]).await;
+        let hits = vec![
+            told_repo("acme/word-to-markdown", 9000, "Convert Word documents to Markdown", &[]),
+            told_repo("acme/md2docx", 40, "Markdown to DOCX", &[]),
+        ];
+        github(&server, query, hits).await;
+        let out = search(&server, json!({"query": query})).await;
+        assert_eq!(repos(&out), ["acme/word-to-markdown", "acme/md2docx"], "{query}");
+    }
 }
 
 #[tokio::test]
@@ -709,14 +863,14 @@ async fn a_star_filter_checks_every_candidate() {
 async fn a_search_too_long_for_github_starts_with_one_that_fits() {
     let server = MockServer::start().await;
     npms(&server, &[]).await;
-    github(&server, "zorblat parser", vec![gh_repo("acme/zorb", 90, false)]).await;
+    github(&server, "zorblat lexer", vec![gh_repo("acme/zorb", 90, false)]).await;
     github_otherwise_empty(&server).await;
-    let query = format!("zorblat parser {}", "reading very long descriptions ".repeat(20));
+    let query = format!("zorblat lexer {}", "reading very long descriptions ".repeat(20));
 
     let out = search(&server, json!({"query": query})).await;
 
     assert_eq!(repos(&out), ["acme/zorb"]);
-    assert_eq!(out["fewer_words"]["used"], json!("zorblat parser"));
+    assert_eq!(out["fewer_words"]["used"], json!("zorblat lexer"));
     assert!(out["fewer_words"]["note"].as_str().unwrap().contains("longer than"));
     assert_eq!(out["partial"], json!(false));
     assert!(github_queries(&server).await.iter().all(|q| q.chars().count() <= 256));
@@ -1206,16 +1360,16 @@ async fn a_failed_other_wording_does_not_revive_a_dead_namesake() {
 async fn a_query_too_long_for_github_is_shortened_next_to_its_wordings() {
     let server = MockServer::start().await;
     npms(&server, &[]).await;
-    github(&server, "zorblat parser", vec![gh_repo("acme/zorb", 50, false)]).await;
+    github(&server, "zorblat lexer", vec![gh_repo("acme/zorb", 50, false)]).await;
     github_otherwise_empty(&server).await;
-    let query = format!("zorblat parser {}", vec!["word"; 60].join(" "));
+    let query = format!("zorblat lexer {}", vec!["word"; 60].join(" "));
 
     let out = search(&server, json!({"query": query, "wordings": ["other"]})).await;
 
     assert_eq!(repos(&out), ["acme/zorb"], "{out}");
     assert_eq!(out["partial"], json!(false));
     assert!(out["fewer_words"]["note"].as_str().unwrap().contains("longer than GitHub"), "{out}");
-    assert!(out["fewer_words"]["used"].as_str().unwrap().starts_with("zorblat parser"), "{out}");
+    assert!(out["fewer_words"]["used"].as_str().unwrap().starts_with("zorblat lexer"), "{out}");
     let sent = github_queries(&server).await;
     assert!(sent.len() <= 4 && sent.contains(&"other".to_string()), "{sent:?}");
 }
@@ -1291,10 +1445,10 @@ async fn a_short_form_that_is_also_a_wording_is_searched_once() {
     let server = MockServer::start().await;
     npms(&server, &[]).await;
     github_otherwise_empty(&server).await;
-    let query = format!("zorblat parser {}", vec!["word"; 200].join(" "));
-    let out = search(&server, json!({"query": query, "wordings": ["Zorblat parser"]})).await;
+    let query = format!("zorblat lexer {}", vec!["word"; 200].join(" "));
+    let out = search(&server, json!({"query": query, "wordings": ["Zorblat lexer"]})).await;
     assert_eq!(out["partial"], json!(false), "{out}");
-    assert_eq!(github_queries(&server).await, ["zorblat parser"]);
+    assert_eq!(github_queries(&server).await, ["zorblat lexer"]);
 }
 
 #[tokio::test]

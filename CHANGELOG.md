@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.7.0] - 2026-12-27
+
+Three faults in oss_search_repos: long searches lost the words that mattered, "X to Y" searches led with tools for Y to X, and a well-known project named like the search's words stood too low.
+
+### Changed
+
+- oss_search_repos: when nothing matches every word, the shorter searches keep the words that say most and drop common ones first. "docx run properties rust" used to become "docx run".
+- oss_search_repos: a programming language in such a search is sent as GitHub's `language:` instead of as a word. `fewer_words.used` says so: `docx properties language:Rust`.
+- oss_search_repos: for "X to Y" ("markdown to docx converter"), a project whose own text only tells of the other way goes below the others. None is left out.
+
+### Added
+
+- oss_search_repos: `name_match: "words"`, for a project whose name is the words of the search written as one ("react diff viewer" and `react-diff-viewer`). It comes after exact and scoped names, and only when the project is used and alive.
+
 ## [0.6.0] - 2026-12-26
 
 Real search is the default, project search covers Python, Rust and .NET, code search shows the line that matches, and docs lookup reads the docs and not only the README.

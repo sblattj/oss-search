@@ -7,9 +7,18 @@
 //! one GitHub search out of 10 a minute without a login:
 //!
 //! 1. the search without filler words ("for", "library", "file format", ...);
-//! 2. the first half (rounded up) of what is left: people name the thing
-//!    first and qualify it later;
-//! 3. the first two words of it.
+//! 2. the half (rounded up) of what is left that says most;
+//! 3. the two words that say most.
+//!
+//! Which words say most is looked up in [`COMMON`]: words that stand in the
+//! texts of very many projects go first, and among equals the earlier word
+//! stays, since people name the thing first and qualify it later.
+//!
+//! A programming language in the search is sent as GitHub's `language:`
+//! instead of as a word: few Rust projects say "rust" in their description, but
+//! GitHub knows what they are written in. With it even one word is a search.
+
+use std::fmt;
 
 /// Upper bound on extra searches per call.
 pub(crate) const MAX_SHORTER: usize = 3;
@@ -23,6 +32,82 @@ pub(crate) const FILLER: &[&str] = &[
     "application", "file", "files", "format", "formats",
 ];
 
+/// Words that say little about which project is meant. Counted in the names and
+/// descriptions of 33,000 projects from GitHub, npm, crates.io and NuGet: each
+/// stands in at least one of a hundred. Words from that count that name a
+/// subject (a format like JSON, a protocol, a database, a language) are left
+/// out, as are those in [`FILLER`].
+const COMMON: &[&str] = &[
+    "add", "agent", "agents", "ai", "all", "any", "api", "applications", "async", "based", "build",
+    "building", "built", "cli", "client", "code", "command", "compatible", "configuration",
+    "content", "control", "convert", "core", "create", "cross", "custom", "data", "dependency",
+    "easy", "extension", "extensions", "fast", "features", "first", "free", "full", "generate",
+    "generator", "high", "implementation", "integration", "interface", "into", "language",
+    "lightweight", "line", "local", "management", "manager", "model", "models", "modern", "multi",
+    "native", "object", "objects", "one", "only", "open", "output", "parser", "parsing",
+    "performance", "platform", "plugin", "project", "projects", "protocol", "provides", "pure",
+    "real", "run", "runtime", "safe", "search", "server", "service", "set", "shared", "simple",
+    "single", "source", "standard", "storage", "string", "style", "support", "supports", "test",
+    "testing", "time", "type", "typed", "types", "use", "used", "user", "utility", "version",
+    "web", "without", "written", "zero",
+];
+
+/// Language names that mean the language when they stand in a search, with
+/// GitHub's name for it. Left out are names that are everyday words too ("c",
+/// "r", "dart", "crystal") and, as a language there is most often not the only
+/// one that would do, "javascript" and "node".
+const LANGUAGES: &[(&str, &str)] = &[
+    ("python", "Python"),
+    ("python3", "Python"),
+    ("rust", "Rust"),
+    ("golang", "Go"),
+    ("go", "Go"),
+    ("java", "Java"),
+    ("kotlin", "Kotlin"),
+    ("ruby", "Ruby"),
+    ("php", "PHP"),
+    ("c#", "C#"),
+    ("csharp", "C#"),
+    ("dotnet", "C#"),
+    (".net", "C#"),
+    ("f#", "F#"),
+    ("c++", "C++"),
+    ("cpp", "C++"),
+    ("swift", "Swift"),
+    ("scala", "Scala"),
+    ("elixir", "Elixir"),
+    ("haskell", "Haskell"),
+    ("typescript", "TypeScript"),
+];
+
+/// GitHub's name for a language word.
+pub(crate) fn language_word(word: &str) -> Option<&'static str> {
+    let word = word.trim_matches([',', '(', ')']).to_lowercase();
+    LANGUAGES.iter().find(|(name, _)| *name == word).map(|(_, language)| *language)
+}
+
+/// Does the word say little about which project is meant?
+pub(crate) fn says_little(word: &str) -> bool {
+    let word = word.to_lowercase();
+    FILLER.contains(&word.as_str()) || COMMON.contains(&word.as_str())
+}
+
+/// One shorter search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub words: String,
+    /// GitHub's name of the language the search is limited to.
+    pub language: Option<&'static str>,
+}
+
+/// As GitHub would take it.
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.words)?;
+        self.language.map_or(Ok(()), |language| write!(f, " language:{language}"))
+    }
+}
+
 /// Quotes, qualifiers and boolean operators mean the caller chose the match
 /// rules; loosening them would answer a different question.
 pub(crate) fn is_deliberate(query: &str) -> bool {
@@ -34,38 +119,61 @@ pub(crate) fn is_deliberate(query: &str) -> bool {
         })
 }
 
+/// Where the search names the language of the project: after "in",
+/// else the only language in it. With several, or next to "to" ("rust to
+/// wasm"), languages are what the search is about.
+fn language_at(words: &[&str]) -> Option<(usize, &'static str)> {
+    let is = |at: usize, word: &str| words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let mut found = words.iter().enumerate().filter_map(|(at, w)| Some((at, language_word(w)?)));
+    let pointed = found.clone().filter(|(at, _)| *at > 0 && is(at - 1, "in")).last();
+    let (at, language) = pointed.or_else(|| found.next().filter(|_| found.next().is_none()))?;
+    let end_of_a_way = is(at + 1, "to") || (at > 0 && is(at - 1, "to"));
+    // "go" is mostly a language when it closes the search.
+    let only_go = is(at, "go") && at + 1 < words.len();
+    (words.len() > 1 && !end_of_a_way && !only_go).then_some((at, language))
+}
+
 /// The shorter searches for `query`, in the order to try them. Empty when the
-/// search cannot or must not be loosened.
-pub(crate) fn shorter_searches(query: &str) -> Vec<String> {
+/// search cannot or must not be loosened. `with_language`: may a language in
+/// the search become a limit?
+pub(crate) fn shorter_searches(query: &str, with_language: bool) -> Vec<Step> {
     if is_deliberate(query) {
         return Vec::new();
     }
     // `;` separates phrasings of the same question: each one is a shorter
     // search the caller already wrote.
     if query.contains(';') {
-        let mut phrasings: Vec<String> = Vec::new();
+        let mut phrasings: Vec<Step> = Vec::new();
         for phrasing in query.split(';').map(str::trim) {
-            if !phrasing.is_empty() && !phrasings.iter().any(|p| p == phrasing) {
-                phrasings.push(phrasing.to_string());
+            if !phrasing.is_empty() && !phrasings.iter().any(|p| p.words == phrasing) {
+                phrasings.push(Step { words: phrasing.to_string(), language: None });
             }
         }
         phrasings.truncate(MAX_SHORTER);
         return phrasings;
     }
     let all: Vec<&str> = query.split_whitespace().collect();
-    let mut core: Vec<&str> = all
-        .iter()
-        .copied()
-        .filter(|w| !FILLER.contains(&w.to_lowercase().as_str()))
-        .collect();
+    let place = language_at(&all).filter(|_| with_language);
+    let language = place.map(|(_, language)| language);
+    let rest: Vec<&str> =
+        all.iter().enumerate().filter(|(at, _)| place.is_none_or(|(p, _)| p != *at)).map(|(_, w)| *w).collect();
+    let mut core: Vec<&str> =
+        rest.iter().copied().filter(|w| !FILLER.contains(&w.to_lowercase().as_str())).collect();
     if core.is_empty() {
-        core = all.clone();
+        core = rest;
     }
+    // Places of the words, those that say most first. Stable: earlier words win.
+    let mut telling: Vec<usize> = (0..core.len()).collect();
+    telling.sort_by_key(|&at| says_little(core[at]));
+    let few = if language.is_some() { 1 } else { 2.min(core.len() - usize::from(!core.is_empty())) };
     let mut steps = Vec::new();
     let mut previous = all.len();
-    for keep in [core.len(), core.len().div_ceil(2), 2.min(core.len() - usize::from(!core.is_empty()))] {
+    for keep in [core.len(), core.len().div_ceil(2), few] {
         if keep > 0 && keep < previous {
-            steps.push(core[..keep].join(" "));
+            let mut kept = telling[..keep].to_vec();
+            kept.sort_unstable();
+            let words = kept.iter().map(|&at| core[at]).collect::<Vec<_>>().join(" ");
+            steps.push(Step { words, language });
             previous = keep;
         }
     }
@@ -76,54 +184,86 @@ pub(crate) fn shorter_searches(query: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn steps(query: &str) -> Vec<String> {
+        shorter_searches(query, true).iter().map(Step::to_string).collect()
+    }
+
     #[test]
-    fn drops_filler_then_halves_then_two_words() {
+    fn drops_filler_then_keeps_the_words_that_say_most() {
         assert_eq!(
-            shorter_searches("zorblat agent for quux web testing with natural language"),
+            steps("zorblat agent for quux web testing with natural blorp"),
             [
-                "zorblat agent quux web testing natural language",
-                "zorblat agent quux web",
-                "zorblat agent"
+                "zorblat agent quux web testing natural blorp",
+                "zorblat quux natural blorp",
+                "zorblat quux"
             ]
         );
-        assert_eq!(shorter_searches("zorblat file format parser"), ["zorblat parser", "zorblat"]);
-        assert_eq!(shorter_searches("zorblat parser"), ["zorblat"]);
+        assert_eq!(steps("zorblat file format parser"), ["zorblat parser", "zorblat"]);
+        assert_eq!(steps("fast simple zorblat"), ["fast zorblat"]);
+        assert_eq!(steps("zorblat parser"), ["zorblat"]);
+    }
+
+    #[test]
+    fn a_language_is_searched_as_a_language() {
+        assert_eq!(
+            steps("docx run properties rust"),
+            [
+                "docx run properties language:Rust",
+                "docx properties language:Rust",
+                "docx language:Rust"
+            ]
+        );
+        assert_eq!(steps("zorblat in python"), ["zorblat language:Python"]);
+        assert_eq!(steps("zorblat quux c#")[0], "zorblat quux language:C#");
+        // The one after "in" says where to look, the other what for.
+        assert_eq!(steps("python zorblat in rust")[0], "python zorblat language:Rust");
+    }
+
+    #[test]
+    fn a_language_the_search_is_about_stays_a_word() {
+        for q in ["zorblat rust python bridge", "rust to zorblat quux", "zorblat quux to python", "rust", "go to zorblat quux"] {
+            assert!(!steps(q).iter().any(|s| s.contains("language:")), "{q:?}: {:?}", steps(q));
+        }
+        // The caller asks without languages when it cannot use one.
+        assert!(shorter_searches("zorblat quux rust", false).iter().all(|s| s.language.is_none()));
     }
 
     #[test]
     fn nothing_to_drop_means_no_steps() {
         for q in ["", "   ", "zorblat", "library", "@acme/zorblat"] {
-            assert!(shorter_searches(q).is_empty(), "{q:?}");
+            assert!(steps(q).is_empty(), "{q:?}");
         }
     }
 
     #[test]
-    fn a_search_of_only_filler_keeps_its_words() {
-        assert_eq!(shorter_searches("file format tools"), ["file format"]);
+    fn a_search_of_only_common_words_keeps_the_first() {
+        assert_eq!(steps("file format tools"), ["file format"]);
+        assert_eq!(steps("web server client data"), ["web server"]);
     }
 
     #[test]
     fn repeated_phrasings_are_tried_once() {
-        assert_eq!(shorter_searches("zorb a; zorb a;; quux b"), ["zorb a", "quux b"]);
+        assert_eq!(steps("zorb a; zorb a;; quux b"), ["zorb a", "quux b"]);
     }
 
     #[test]
     fn deliberate_searches_are_left_alone() {
         for q in ["\"a b c\" d", "zorb user:acme parser", "zorb NOT parser x", "zorb parser -demo"] {
-            assert!(shorter_searches(q).is_empty(), "{q:?}");
+            assert!(steps(q).is_empty(), "{q:?}");
         }
     }
 
     #[test]
     fn phrasings_are_tried_one_by_one_and_bounded() {
-        assert_eq!(shorter_searches("zorb a; zorb b"), ["zorb a", "zorb b"]);
-        assert_eq!(shorter_searches("a b;c d;e f;g h").len(), MAX_SHORTER);
-        assert!(shorter_searches("zorb;").len() <= 1);
+        assert_eq!(steps("zorb a; zorb b"), ["zorb a", "zorb b"]);
+        assert_eq!(steps("a b;c d;e f;g h").len(), MAX_SHORTER);
+        assert!(steps("zorb;").len() <= 1);
     }
 
     #[test]
     fn never_more_than_the_bound() {
         let long = vec!["zorb"; 60].join(" ");
-        assert!(shorter_searches(&long).len() <= MAX_SHORTER);
+        assert!(steps(&long).len() <= MAX_SHORTER);
+        assert!(steps(&format!("{long} rust")).len() <= MAX_SHORTER);
     }
 }

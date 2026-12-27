@@ -38,7 +38,8 @@ use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
 use crate::package_search::{self, registry_of_language, same_name, Package};
-use crate::shorter_search::{is_deliberate, shorter_searches, MAX_SHORTER};
+use crate::direction::{Direction, Way};
+use crate::shorter_search::{is_deliberate, shorter_searches, Step, MAX_SHORTER};
 use crate::status;
 use crate::util::{
     activity, days_since, is_forge_page, is_known_forge, license_class, repo_from_link, star_tier,
@@ -62,6 +63,10 @@ enum NameMatch {
     Exact,
     /// The search is a scoped package's name without its scope.
     Scoped,
+    /// The words of the search, written as one name: "react diff viewer" and
+    /// `react-diff-viewer`. Counts only for a project people use, see
+    /// [`is_used`].
+    Words,
     None,
 }
 
@@ -262,8 +267,35 @@ fn package_match(package: &str, wanted: &str) -> NameMatch {
     }
     match package.strip_prefix('@').and_then(|p| p.split_once('/')) {
         Some((scope, base)) if base == wanted && scope != "types" => NameMatch::Scoped,
+        None if is_words_as_name(&package, wanted) => NameMatch::Words,
         _ => NameMatch::None,
     }
+}
+
+/// Is `name` the words of the search put together, with or without signs
+/// between them? A single word is compared as it is, never like this.
+fn is_words_as_name(name: &str, wanted: &str) -> bool {
+    let joined = |text: &str| -> String {
+        text.chars().filter(|c| !c.is_whitespace() && !"-_.".contains(*c)).flat_map(char::to_lowercase).collect()
+    };
+    wanted.split_whitespace().nth(1).is_some() && !name.is_empty() && joined(name) == joined(wanted)
+}
+
+/// Used and alive: at least 100 packages depend on it, or the repo has the
+/// name and 500 stars (a big repo's stars say nothing about one package in
+/// it). It is not archived, and it had a push within two years or has 1000 stars.
+/// Several words are more often a need than a name, so a small project that
+/// took them as its name does not lead.
+fn is_used(row: &CandidateRow, wanted: &str) -> bool {
+    let dependents = row.package_meta.as_ref().and_then(|p| p.dependent_packages_count).unwrap_or(0);
+    let repo = row.repo_meta.as_ref();
+    let stars = repo.and_then(|m| m.stargazers_count).unwrap_or(0);
+    let days = repo.and_then(|m| m.pushed_at.as_deref()).and_then(days_since);
+    let repo_has_the_name =
+        row.repo.as_ref().is_some_and(|(_, full)| is_words_as_name(full.rsplit('/').next().unwrap_or(""), wanted));
+    (dependents >= 100 || (repo_has_the_name && stars >= 500))
+        && repo.and_then(|m| m.archived) != Some(true)
+        && (stars >= 1000 || days.is_none_or(|d| d <= 730))
 }
 
 /// A namesake nobody uses any more must not win on its name alone. Plainly
@@ -294,7 +326,7 @@ fn is_dead_namesake(row: &CandidateRow) -> bool {
 /// Named like the search, but not allowed to win on that name. A source that
 /// puts it high does so for the same name, so its place says nothing either.
 fn is_refused_namesake(row: &CandidateRow, wanted: &str) -> bool {
-    name_match(row, wanted) == NameMatch::None && bare_name_match(row, wanted) != NameMatch::None
+    name_match(row, wanted) == NameMatch::None && bare_name_match(row, wanted) < NameMatch::Words
 }
 
 /// What to look up first: packages named like the search, then one package of
@@ -304,7 +336,8 @@ fn lookup_keys<'a>(hits: impl Iterator<Item = &'a Hit>, wanted: &str) -> Vec<(Na
     hits.map(|hit| {
         let named = repo_of(None, None, Some(hit)).is_some_and(|repo| {
             let full = repo.1.to_lowercase();
-            (full == wanted || full.rsplit('/').next() == Some(wanted)) && seen.insert(repo_key(&repo))
+            let name = full.rsplit('/').next().unwrap_or("");
+            (full == wanted || name == wanted || is_words_as_name(name, wanted)) && seen.insert(repo_key(&repo))
         });
         (package_match(hit.repo.as_deref().unwrap_or(""), wanted), !named)
     })
@@ -315,6 +348,7 @@ fn lookup_keys<'a>(hits: impl Iterator<Item = &'a Hit>, wanted: &str) -> Vec<(Na
 fn package_match_in(registry: Option<Registry>, package: &str, wanted: &str) -> NameMatch {
     match registry {
         Some(registry) if same_name(registry, package, wanted) => NameMatch::Exact,
+        Some(_) if is_words_as_name(package, wanted) => NameMatch::Words,
         Some(_) => NameMatch::None,
         None => package_match(package, wanted),
     }
@@ -335,8 +369,11 @@ fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let is_repo = |host: &str| is_known_forge(host) || row.repo_meta.is_some();
     if let Some((_, full)) = row.repo.as_ref().filter(|(host, _)| is_repo(host)) {
         let full = full.to_lowercase();
-        if full == wanted || full.rsplit('/').next() == Some(wanted) {
+        let name = full.rsplit('/').next().unwrap_or("");
+        if full == wanted || name == wanted {
             best = NameMatch::Exact;
+        } else if is_words_as_name(name, wanted) {
+            best = best.min(NameMatch::Words);
         }
     }
     best
@@ -344,6 +381,9 @@ fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
 
 fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
     let best = bare_name_match(row, wanted);
+    if best == NameMatch::Words {
+        return if is_used(row, wanted) { best } else { NameMatch::None };
+    }
     // Owner or scope spelled out: there is only one such project, dead or not.
     let spelled_out = best == NameMatch::Exact && (wanted.contains('/') || row.asked_by_name);
     let unchecked = row.skipped && row.package_meta.is_none() && row.repo_meta.is_none();
@@ -410,7 +450,7 @@ fn fingerprint(params: &SearchReposParams) -> String {
 /// for the same words.
 fn parse_cursor(
     params: &SearchReposParams,
-    steps: &[String],
+    steps: &[Step],
     input: &Value,
 ) -> Result<(usize, usize), ToolError> {
     let (plain, step) = match params.cursor.as_deref().and_then(|c| c.split_once(":words:")) {
@@ -520,14 +560,14 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     let input = serde_json::to_value(params).unwrap_or(Value::Null);
     let as_typed = wordings(params);
     let mut asked = as_typed.clone();
-    let mut steps = shorter_searches(&params.query);
+    let mut steps = shorter_steps(params, asked.len() == 1 || fits_github(&asked[0]));
     // A query GitHub would reject is replaced by its first shorter form that
     // fits: next to the other wordings, or alone as the first step.
-    let fitting = steps.iter().position(|s| fits_github(s)).filter(|_| !fits_github(&asked[0]));
+    let fitting = steps.iter().position(|s| fits_github(&s.words)).filter(|_| !fits_github(&asked[0]));
     let too_long = fitting.is_some();
     let mut replaced: Option<String> = None;
     if let Some(at) = fitting.filter(|_| asked.len() > 1) {
-        asked[0] = steps.remove(at);
+        asked[0] = steps.remove(at).words;
         steps.drain(..at);
         let short = asked[0].clone();
         let mut at = 0;
@@ -538,7 +578,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         replaced = Some(short);
     }
     // A wording that is searched anyway need not be searched again.
-    steps.retain(|s| !asked.iter().any(|w| same_words(s, w)));
+    steps.retain(|s| s.language.is_some() || !asked.iter().any(|w| same_words(&s.words, w)));
     // Every wording and every shorter search is one GitHub search; together
     // they stay within what one call may cost.
     steps.truncate((1 + MAX_SHORTER).saturating_sub(asked.len()));
@@ -554,8 +594,12 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     let mut lookups = Lookups::default();
     let repositories = async {
         loop {
-            let words = if step == 0 { &asked } else { &steps[step - 1..step] };
-            let found = search_once(inner, params, words, deadline, &mut lookups).await;
+            let found = if step == 0 {
+                search_once(inner, params, &asked, None, deadline, &mut lookups).await
+            } else {
+                let Step { words, language } = &steps[step - 1];
+                search_once(inner, params, std::slice::from_ref(words), *language, deadline, &mut lookups).await
+            };
             let answered_nothing = found.rows.is_empty() && !found.partial;
             if !answered_nothing || params.cursor.is_some() || step == steps.len() {
                 break found;
@@ -595,7 +639,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         _ => {
             // A later page sends only the search it belongs to.
             let mut sent: Vec<String> = replaced.into_iter().filter(|_| first == 0).collect();
-            sent.extend_from_slice(&steps[first.max(1) - 1..step]);
+            sent.extend(steps[first.max(1) - 1..step].iter().map(Step::to_string));
             Some(fewer_words(&sent, &from, too_long, with_packages))
         }
     };
@@ -875,10 +919,34 @@ fn merge_answers<H: Clone>(
     merged
 }
 
+/// The shorter searches of a call. A language in the query limits them, unless
+/// the caller asked for another one.
+fn shorter_steps(params: &SearchReposParams, with_language: bool) -> Vec<Step> {
+    let steps = shorter_searches(&params.query, with_language);
+    let given = params.language.as_deref().map(github_language);
+    let conflicts = |step: &Step| given.as_deref().zip(step.language).is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b));
+    if steps.iter().any(conflicts) { shorter_searches(&params.query, false) } else { steps }
+}
+
+/// Does the project's own text say that it goes the other way than the search?
+fn goes_the_other_way(row: &CandidateRow, direction: Option<&Direction>) -> bool {
+    let Some(direction) = direction else { return false };
+    let meta = row.repo_meta.as_ref();
+    let mut texts: Vec<&str> = Vec::new();
+    texts.extend(row.package.as_deref());
+    texts.extend(row.other_packages.iter().map(|(_, name)| name.as_str()));
+    texts.extend(row.description.as_deref());
+    texts.extend(row.repo.as_ref().and_then(|(_, path)| path.rsplit('/').next()));
+    texts.extend(meta.and_then(|m| m.description.as_deref()));
+    texts.extend(meta.iter().flat_map(|m| m.topics.iter().map(String::as_str)));
+    direction.way(texts) == Way::Other
+}
+
 async fn search_once(
     inner: &Inner,
     params: &SearchReposParams,
     words: &[String],
+    language: Option<&str>,
     deadline: Instant,
     lookups: &mut Lookups,
 ) -> Found {
@@ -894,7 +962,7 @@ async fn search_once(
         ..Filters::default()
     };
     let gh_filters = RepoSearchFilters {
-        language: params.language.as_deref().map(github_language),
+        language: language.map(str::to_string).or_else(|| params.language.as_deref().map(github_language)),
         min_stars: params.min_stars,
         topic: params.topic.clone(),
         sort: match params.sort {
@@ -905,7 +973,8 @@ async fn search_once(
         limit: Some(pool),
         permit_by: Some(deadline - inner.repo_search_deadline + PERMIT_WAIT),
     };
-    let ask_npm = asks_npm(inner, params);
+    // Limited to another language, there is nothing to find on npm.
+    let ask_npm = asks_npm(inner, params) && language.is_none_or(is_npm_language);
     // Each source answers one wording after the other; the query goes first,
     // so a limit hits the other wordings before it.
     let (npms_answers, gh_answers) = tokio::join!(
@@ -1433,7 +1502,13 @@ fn rank_and_filter(
         // Stable: within exact, scoped and other names the score decides.
         // A package of that name in the language asked for goes before others
         // that only share the name.
-        SortMode::Fitness => rows.sort_by_key(|r| (name_match(r, wanted), !r.asked_by_name)),
+        // For "X to Y", projects that say "Y to X" go below all others.
+        SortMode::Fitness => {
+            let direction = Direction::of(&params.query);
+            rows.sort_by_cached_key(|r| {
+                (name_match(r, wanted), goes_the_other_way(r, direction.as_ref()), !r.asked_by_name)
+            });
+        }
         SortMode::Stars => rows.sort_by_key(|r| {
             std::cmp::Reverse(
                 r.repo_meta
@@ -1519,6 +1594,7 @@ fn row_json(row: &CandidateRow, name_match: NameMatch, asked: usize) -> Value {
     match name_match {
         NameMatch::Exact => out["name_match"] = json!("exact"),
         NameMatch::Scoped => out["name_match"] = json!("scoped"),
+        NameMatch::Words => out["name_match"] = json!("words"),
         NameMatch::None => {}
     }
     if asked > 1 {

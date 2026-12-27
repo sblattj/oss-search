@@ -183,9 +183,14 @@ How to read an `oss_search_repos` answer:
   scope matches comes next, as `"scoped"`. A dead namesake does not lead:
   under 100 packages depend on it, and it is archived, or had no push for two
   years and has under 1000 stars, or has under ten stars and no dependents.
-  Spell out the owner or scope and it leads anyway. A project without a
-  package counts as having no dependents, but data missing because a source
-  failed never makes a project dead.
+  Several words that a project carries as one name ("react diff viewer" and
+  `react-diff-viewer`) come after those, as `"words"`, but only for a project
+  people use: at least 100 packages depend on it, or the repo itself has the
+  name and 500 stars; and it is not archived and had a push within two years or
+  has 1000 stars. Scoped packages do not count for this. Spell out the owner or
+  scope and an exact name leads anyway. A project without a package counts as
+  having no dependents, but data missing because a source failed never makes a
+  project dead.
 - **Several wordings in one call.** Pass `wordings` (up to 3, next to `query`;
   `--wording` in the CLI) with other short ways to say the same need. All are
   searched, a project that several of them find ranks higher, and
@@ -205,9 +210,15 @@ How to read an `oss_search_repos` answer:
   the others. PyPI has no search for programs, so its packages are found through
   [ecosyste.ms](https://packages.ecosyste.ms): only words in a package's name,
   description or keywords count, and a new package shows up after a delay.
+- **"X to Y" searches** ("markdown to docx") have a direction, which the sources
+  do not look at. A project whose own name, description or topics only tell of
+  the other way goes below the others; it is not left out.
 - **`fewer_words`** appears when nothing matched every word. Up to three
-  shorter searches run in a fixed order (without filler words, the first half,
-  the first two words); `used` says which words the results match. Those
+  shorter searches run in a fixed order: without filler words, then the half of
+  the words that says most, then the best two. Words that very many projects use
+  ("run", "fast", "server") go first. A programming language among the words is
+  sent as GitHub's `language:` instead (`docx properties language:Rust`), and
+  then one word is enough. `used` says what the results match. Those
   results are looser matches; rows from PyPI, crates.io and NuGet are searched
   their own way and match some or all of the words. Quoted searches, qualifiers,
   and `NOT`/`OR` are never loosened. With `wordings` fewer of them run, to stay

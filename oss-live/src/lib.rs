@@ -21,6 +21,7 @@
 
 mod code_search;
 mod content;
+mod direction;
 mod docs;
 mod evidence;
 mod guide;
