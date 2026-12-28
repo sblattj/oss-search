@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The newest heading's version must match the `[workspace.package]` version and
 `oss-mcp`'s `VERSION` constant (enforced by `oss-mcp/tests/version.rs`).
 
+## [0.8.0] - 2026-12-28
+
+Two kinds of oss_search_repos search missed a well-known project: its name with what it is ("Blood programming language"), and its owner with its name ("anomalyco blood").
+
+### Added
+
+- oss_search_repos: two words that could be an owner and a name are also looked up as `owner/name`, at ecosyste.ms. If that repository exists it comes first as `name_match: "exact"`, unless it is dead, has under ten stars, or a project named like both words together is better known. This costs one request to ecosyste.ms and none to GitHub.
+- oss_search_repos: a search of three or more words is also sent once for READMEs. Of the first three results a project counts only when its name is a telling word of the search, its own description, topics or language have all the other words, it has 500 stars or more, and it is alive. Stars alone lift nothing.
+
+### Changed
+
+- oss_search_repos: a call makes at most five GitHub searches. It was four. The fifth is the README search. It is sent only while at least half of the minute's searches stay free for others, never waits and is never repeated.
+- oss_search_repos: when the extra look-up fails, the other results stay, and `backend_status` and `incomplete` name it.
+- Library API: `oss_facade::RepoSearchFilters` has a new field, `leave`, for a search that can be left out, and `EcosystemsClient` has `repository_lookup_once`, which never repeats a request.
+
 ## [0.7.0] - 2026-12-27
 
 Three faults in oss_search_repos: long searches lost the words that mattered, "X to Y" searches led with tools for Y to X, and a well-known project named like the search's words stood too low.
