@@ -26,6 +26,7 @@ mod docs;
 mod evidence;
 mod guide;
 pub mod hotset;
+mod known_project;
 mod package_search;
 mod profile;
 mod repo_search;

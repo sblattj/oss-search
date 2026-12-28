@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[derive(Clone)]
 pub struct RateLimiter {
@@ -46,14 +46,30 @@ impl RateLimiter {
 
     pub async fn acquire(&self) {
         if let Ok(permit) = self.permits.acquire().await {
-            permit.forget();
-            if let Some(interval) = self.back_after {
-                let permits = Arc::clone(&self.permits);
-                tokio::spawn(async move {
-                    tokio::time::sleep(interval).await;
-                    permits.add_permits(1);
-                });
-            }
+            self.take(permit);
+        }
+    }
+
+    /// For a request that can be left out: go only when at least `leave`
+    /// permits stay for others, and never wait.
+    pub fn try_acquire_leaving(&self, leave: usize) -> bool {
+        let Ok(all) = u32::try_from(leave + 1) else { return false };
+        let Ok(mut permits) = self.permits.try_acquire_many(all) else { return false };
+        // The others go back when `permits` is dropped.
+        permits.split(1).is_some_and(|one| {
+            self.take(one);
+            true
+        })
+    }
+
+    fn take(&self, permit: SemaphorePermit<'_>) {
+        permit.forget();
+        if let Some(interval) = self.back_after {
+            let permits = Arc::clone(&self.permits);
+            tokio::spawn(async move {
+                tokio::time::sleep(interval).await;
+                permits.add_permits(1);
+            });
         }
     }
 }
@@ -90,6 +106,20 @@ mod tests {
         for ten_later in grants.windows(11) {
             assert!(ten_later[10] - ten_later[0] >= Duration::from_secs(60), "{grants:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_can_be_left_out_leaves_permits_for_others() {
+        let limiter = RateLimiter::burst(6, Duration::from_secs(60));
+        assert!(limiter.try_acquire_leaving(4));
+        assert!(limiter.try_acquire_leaving(4));
+        assert!(!limiter.try_acquire_leaving(4), "four are left, all for others");
+        for _ in 0..4 {
+            limiter.acquire().await;
+        }
+        assert!(!limiter.try_acquire_leaving(0));
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(limiter.try_acquire_leaving(4), "used permits come back");
     }
 
     #[tokio::test(start_paused = true)]

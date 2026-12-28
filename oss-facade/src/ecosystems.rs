@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 use crate::error::{FacadeError, Result};
-use crate::http::{build_url, encode_segment, Http};
+use crate::http::{build_url, encode_segment, rate_limit_wait, Http};
 use crate::types::{BackendResponse, Capabilities, Filters, Hit, Status};
 use crate::{skipped_reason, BackendClient, Cooldown};
 
@@ -77,6 +77,16 @@ impl EcosystemsClient {
     /// Current live route for repository metadata: `lookup?url=` (the older
     /// path-style route is gone from the service). Returns `Ok(None)` on 404.
     pub async fn repository_lookup(&self, repo_url: &str) -> Result<Option<EcosystemsRepoMeta>> {
+        self.look_up_repository(repo_url, false).await
+    }
+
+    /// The same as one request and no more, whatever the answer. It has no time
+    /// limit of its own.
+    pub async fn repository_lookup_once(&self, repo_url: &str) -> Result<Option<EcosystemsRepoMeta>> {
+        self.look_up_repository(repo_url, true).await
+    }
+
+    async fn look_up_repository(&self, repo_url: &str, once: bool) -> Result<Option<EcosystemsRepoMeta>> {
         let url = build_url(
             &self.repos_base,
             "/api/v1/repositories/lookup",
@@ -85,7 +95,12 @@ impl EcosystemsClient {
         if let Some(rem) = self.repos_cooldown.remaining() {
             return Err(FacadeError::Ecosystems(skipped_reason(REPOS_LABEL, rem)));
         }
-        let resp = match self.http.get(&url, &[]).await {
+        let answer = if once { self.http.get_unrepeated(&url, &[]).await } else { self.http.get(&url, &[]).await };
+        let answer = answer.and_then(|resp| match resp.status().as_u16() {
+            429 => Err(FacadeError::RateLimited { retry_after: rate_limit_wait(resp.headers()) }),
+            _ => Ok(resp),
+        });
+        let resp = match answer {
             Ok(resp) => resp,
             Err(FacadeError::RateLimited { retry_after }) => {
                 self.repos_cooldown.trip(retry_after);

@@ -14,6 +14,9 @@
 //! project that several of them find gets a share from each. A wording a
 //! source did not answer is named in the answer.
 //!
+//! Beside all this goes at most one extra look-up, for a project the search
+//! means but does not bring up (see [`crate::known_project`]).
+//!
 //! Exact names (fitness order only) come before that score, see [`NameMatch`].
 //!
 //! When every source answered and nothing matched, up to three shorter
@@ -24,19 +27,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oss_core::shorten;
-use oss_core::BackendStatus;
+use oss_core::{BackendState, BackendStatus};
 use oss_core::EngineOutput;
 use oss_core::FewerWords;
 use oss_core::ToolError;
 use oss_core::{SearchReposParams, SortMode};
 use oss_facade::{
     BackendClient, EcosystemsPackageMeta, EcosystemsRepoMeta, Filters, GitHubRepoHit, Registry, Hit,
-    RepoSearchFilters, RepoSort,
+    RepoSearchFilters, RepoSort, LEFT_OUT,
 };
 use oss_rank::{Candidate, CandidateSource, RankResult, RankerConfig, RepoSignals};
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
+use crate::known_project::{self, LookUp};
 use crate::package_search::{self, registry_of_language, same_name, Package};
 use crate::direction::{Direction, Way};
 use crate::shorter_search::{is_deliberate, shorter_searches, Step, MAX_SHORTER};
@@ -59,7 +63,8 @@ const GITHUB_MAX_CHARS: usize = 256;
 /// How a row's name relates to the search as typed (never to a shortened one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NameMatch {
-    /// The search is the repo name, `owner/name`, or the full package name.
+    /// The search is the repo name, `owner/name` (or `owner name`), or the full
+    /// package name.
     Exact,
     /// The search is a scoped package's name without its scope.
     Scoped,
@@ -117,7 +122,8 @@ fn order_score(places: &[Place], asked: usize) -> f64 {
     }
     // Folded from 0.0: an empty `sum` is -0.0, and that would show.
     let sum = best.values().fold(0.0, |sum, &at| sum + HALF_WAY / (HALF_WAY + at as f64));
-    sum / asked.max(1) as f64
+    // The README search may add a wording that the source did not answer.
+    (sum / asked.max(1) as f64).min(1.0)
 }
 
 struct CandidateRow {
@@ -137,6 +143,8 @@ struct CandidateRow {
     package_wordings: Vec<usize>,
     /// Named exactly like the search, in the language that was asked for.
     asked_by_name: bool,
+    /// The search is its owner and its name, see [`known_project`].
+    at_the_address: bool,
     description: Option<String>,
     /// The package's page on its registry.
     package_url: Option<String>,
@@ -389,6 +397,9 @@ fn bare_name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
 }
 
 fn name_match(row: &CandidateRow, wanted: &str) -> NameMatch {
+    if row.at_the_address {
+        return NameMatch::Exact;
+    }
     let best = bare_name_match(row, wanted);
     if best == NameMatch::Words {
         return if is_used(row, wanted) { best } else { NameMatch::None };
@@ -623,7 +634,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
     };
     // The registries shorten the search their own way, so they are asked once,
     // beside the loop: neither waits for the other or changes what it does.
-    let (mut found, packages) = tokio::join!(
+    let (mut found, packages, looked_up) = tokio::join!(
         repositories,
         package_search::search(
             inner.registries.as_ref(),
@@ -632,6 +643,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
             params.language.as_deref(),
             deadline,
         ),
+        look_up(inner, params, deadline),
     );
     let from = Repositories {
         who: if asks_npm(inner, params) && steps.iter().all(|s| s.language.is_none()) { "GitHub and npm" } else { "GitHub" },
@@ -639,6 +651,7 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
         partial: found.partial,
     };
     add_packages(inner, params, &mut found, packages);
+    let extra = add_looked_up(inner, params, &mut found, looked_up);
     let with_packages = found.rows.iter().any(|r| r.registry.is_some());
 
     let fewer_words = match (&replaced, step) {
@@ -654,7 +667,11 @@ pub(crate) async fn run(inner: &Inner, params: &SearchReposParams) -> Result<Eng
             // A later page sends only the search it belongs to.
             let mut sent: Vec<String> = replaced.into_iter().filter(|_| first == 0).collect();
             sent.extend(steps[first.max(1) - 1..step].iter().map(Step::to_string));
-            Some(fewer_words(&sent, &from, too_long, with_packages))
+            let mut fewer = fewer_words(&sent, &from, too_long, with_packages);
+            for name in extra {
+                fewer.note += &format!(" `{name}` is not one of those: the search as typed names it.");
+            }
+            Some(fewer)
         }
     };
 
@@ -752,6 +769,192 @@ fn add_packages(
     rank_and_filter(inner, params, &wanted, found.asked, &mut found.rows);
 }
 
+/// How long the extra look-up may take: the call does not wait longer for it.
+const LOOK_UP_TIME: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// What the extra look-up gave. It is asked beside the searches, so its rows
+/// never stop the shorter searches and its failure never costs a row.
+#[derive(Default)]
+struct LookedUp {
+    /// The project at the address the search names.
+    address: Option<EcosystemsRepoMeta>,
+    /// Projects the search calls by their name, see [`known_project::is_meant`].
+    meant: Vec<GitHubRepoHit>,
+    /// The source and what went wrong there.
+    trouble: Option<(&'static str, String)>,
+    /// Not asked, to keep GitHub searches for the calls that need them.
+    left_out: bool,
+}
+
+async fn look_up(inner: &Inner, params: &SearchReposParams, deadline: Instant) -> LookedUp {
+    let mut found = LookedUp::default();
+    let until = deadline.min(Instant::now() + LOOK_UP_TIME);
+    let too_slow = || format!("no answer within {} s", LOOK_UP_TIME.as_secs());
+    match known_project::look_up_for(&params.query) {
+        // ecosyste.ms does not know its topics the way GitHub filters them.
+        Some(LookUp::Address(name)) if params.topic.is_none() => {
+            let url = format!("https://github.com/{name}");
+            let failed = match timeout_at(until, inner.ecosystems.repository_lookup_once(&url)).await {
+                Ok(Ok(meta)) => {
+                    found.address = meta.filter(|m| m.full_name.is_some());
+                    return found;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => too_slow(),
+            };
+            found.trouble = Some(("ecosyste.ms", format!("look-up of {name} failed: {failed}")));
+        }
+        Some(LookUp::Readme(text)) if params.sort == SortMode::Fitness && fits_github(&params.query) => {
+            let filters = RepoSearchFilters {
+                language: params.language.as_deref().map(github_language),
+                min_stars: params.min_stars,
+                topic: params.topic.clone(),
+                sort: RepoSort::BestMatch,
+                limit: Some(LOOK_UP_ROWS as u32),
+                permit_by: None,
+                leave: Some(1 + MAX_SHORTER),
+            };
+            let failed = match timeout_at(until, inner.github.search_repos(&github_text(&text), &filters)).await {
+                Ok(Ok(r)) => match r.status {
+                    oss_facade::Status::Unavailable { reason } if reason == LEFT_OUT => {
+                        found.left_out = true;
+                        return found;
+                    }
+                    oss_facade::Status::Unavailable { reason } => reason,
+                    status => {
+                        found.meant = r.hits;
+                        found.meant.truncate(LOOK_UP_ROWS);
+                        found.meant.retain(|hit| known_project::is_meant(hit, &params.query));
+                        match status {
+                            oss_facade::Status::Degraded { reason } => reason,
+                            _ => return found,
+                        }
+                    }
+                },
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => too_slow(),
+            };
+            found.trouble = Some(("github", format!("search of the READMEs gave no full answer: {failed}")));
+        }
+        _ => {}
+    }
+    found
+}
+
+/// Rows of the README search that are looked at. A project its README is about
+/// comes first or second there; those further down only have the words.
+const LOOK_UP_ROWS: usize = 3;
+
+/// Is it written in the language that was asked for? The look-up was not told
+/// of it. npm packages are written in either of two.
+fn is_written_in(meta: &EcosystemsRepoMeta, asked: &str) -> bool {
+    let written_in = meta.language.as_deref().unwrap_or("");
+    if is_npm_language(asked) {
+        return is_npm_language(written_in);
+    }
+    written_in.eq_ignore_ascii_case(&github_language(asked))
+}
+
+/// Add what the look-up found to the rows of the searches. Returns the names
+/// of the projects it found.
+fn add_looked_up(inner: &Inner, params: &SearchReposParams, found: &mut Found, looked_up: LookedUp) -> Vec<String> {
+    if let Some((backend, why)) = looked_up.trouble {
+        found.partial = true;
+        match found.statuses.iter_mut().find(|s| s.backend == backend) {
+            Some(status) => {
+                if status.status == BackendState::Ok {
+                    status.status = BackendState::Degraded;
+                }
+                add_note(status, &why);
+            }
+            None => found.statuses.push(status::degraded(backend, why)),
+        }
+    }
+    if let Some(status) = found.statuses.iter_mut().find(|s| looked_up.left_out && s.backend == "github") {
+        add_note(status, "READMEs were not searched, to keep GitHub searches for later calls");
+        // The page before may have had a row from there, and all moved up by one.
+        found.partial |= params.cursor.is_some();
+    }
+    if looked_up.address.is_none() && looked_up.meant.is_empty() {
+        return Vec::new();
+    }
+    let wanted = wanted_name(params);
+    let mut names = Vec::new();
+    // The README search puts a project it is about first, wherever the search
+    // itself had it.
+    for hit in looked_up.meant {
+        let first = Place { wording: 0, at: 0 };
+        let row = row_for(&mut found.rows, ("github.com".to_string(), hit.full_name.clone()), "github");
+        row.repo_meta = Some(merge_github(row.repo_meta.take(), &hit));
+        row.description = row.description.take().or(hit.description);
+        row.github_places.push(first);
+        names.push(hit.full_name);
+    }
+    if let Some(meta) = looked_up.address {
+        let repo = repo_of(None, Some(&meta), None).unwrap_or_default();
+        let key = repo_key(&repo);
+        let is_it = |r: &CandidateRow| r.repo.as_ref().map(repo_key).as_ref() == Some(&key);
+        // A registry may have it under this language, whatever it is written in.
+        let fits = params.language.as_deref().is_none_or(|l| is_written_in(&meta, l)) || found.rows.iter().any(is_it);
+        if fits {
+            let namesakes = found.rows.iter().filter(|r| !is_it(r) && bare_name_match(r, &wanted) != NameMatch::None);
+            let known = |r: &CandidateRow| {
+                let dependents = r.package_meta.as_ref().and_then(|p| p.dependent_packages_count);
+                (r.repo_meta.as_ref().and_then(|m| m.stargazers_count), dependents.unwrap_or(0))
+            };
+            let leads = known_project::address_leads(&meta, namesakes.map(known));
+            names.extend(meta.full_name.clone());
+            let row = row_for(&mut found.rows, repo, "ecosyste.ms");
+            row.description = row.description.take().or_else(|| meta.description.clone());
+            row.repo_meta.get_or_insert(meta);
+            // Two plain words do not spell out an owner the way `owner/name` does.
+            row.at_the_address = leads && !is_dead_namesake(row);
+        }
+    }
+    rank_and_filter(inner, params, &wanted, found.asked, &mut found.rows);
+    // A filter may have taken one out again.
+    names.retain(|n| found.rows.iter().any(|r| r.repo.as_ref().is_some_and(|(_, full)| full.eq_ignore_ascii_case(n))));
+    names
+}
+
+/// The row of this repository, a new one if there is none.
+fn row_for<'a>(rows: &'a mut Vec<CandidateRow>, repo: (String, String), source: &'static str) -> &'a mut CandidateRow {
+    let key = repo_key(&repo);
+    let at = rows.iter().position(|r| r.repo.as_ref().is_some_and(|r| repo_key(r) == key)).unwrap_or_else(|| {
+        rows.push(CandidateRow {
+            package: None,
+            registry: None,
+            other_packages: Vec::new(),
+            package_fit: 0.0,
+            package_fit_to_all: 0.0,
+            package_words: 0.0,
+            package_wordings: Vec::new(),
+            asked_by_name: false,
+            at_the_address: false,
+            description: None,
+            package_url: None,
+            project_page: None,
+            npm_license: None,
+            npms_score: None,
+            package_meta: None,
+            repo_meta: None,
+            repo: Some(repo),
+            sources: Vec::new(),
+            npms_places: Vec::new(),
+            github_places: Vec::new(),
+            rank: None,
+            skipped: false,
+            package_unknown: false,
+        });
+        rows.len() - 1
+    });
+    let row = &mut rows[at];
+    if !row.sources.contains(&source) {
+        row.sources.push(source);
+    }
+    row
+}
+
 fn package_row(package: Package) -> CandidateRow {
     let Package { hit, meta, unknown, fit, fit_to_all, words, wordings, .. } = package;
     let mut sources = vec![hit.registry.label()];
@@ -796,6 +999,7 @@ fn package_row(package: Package) -> CandidateRow {
         package_words: words,
         package_wordings: wordings,
         asked_by_name: false,
+        at_the_address: false,
         description: hit.description,
         package_url: Some(hit.url),
         project_page,
@@ -991,6 +1195,7 @@ async fn search_once(
         },
         limit: Some(pool),
         permit_by: Some(deadline - inner.repo_search_deadline + PERMIT_WAIT),
+        leave: None,
     };
     // npm has no search by language, and none of these are its own.
     let ask_npm = asks_npm(inner, params) && language.is_none();
@@ -1141,6 +1346,7 @@ async fn search_once(
             package_words: 0.0,
             package_wordings: Vec::new(),
             asked_by_name: false,
+            at_the_address: false,
             other_packages: Vec::new(),
             description: Some(hit.snippet.clone()).filter(|d| !d.is_empty()),
             package_url: hit.url.clone(),
@@ -1293,6 +1499,7 @@ async fn search_once(
             package_words: 0.0,
             package_wordings: Vec::new(),
             asked_by_name: false,
+            at_the_address: false,
             other_packages: Vec::new(),
             description: gh.description.clone(),
             package_url: None,

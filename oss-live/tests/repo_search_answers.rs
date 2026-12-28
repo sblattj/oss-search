@@ -127,8 +127,15 @@ async fn github_otherwise_empty(server: &MockServer) {
         .await;
 }
 
-/// The `q` of every GitHub repository search the engine sent, in order.
+/// The `q` of every GitHub repository search the engine sent, in order,
+/// without the one extra look-up (see `known_projects.rs`).
 async fn github_queries(server: &MockServer) -> Vec<String> {
+    let mut sent = all_github_queries(server).await;
+    sent.retain(|q| !q.contains(" in:readme"));
+    sent
+}
+
+async fn all_github_queries(server: &MockServer) -> Vec<String> {
     server
         .received_requests()
         .await
@@ -548,7 +555,7 @@ async fn packages_of_one_repo_share_one_row() {
         .await
         .unwrap()
         .iter()
-        .filter(|r| r.url.path() == "/api/v1/repositories/lookup")
+        .filter(|r| r.url.path() == "/api/v1/repositories/lookup" && !r.url.as_str().contains("zorb"))
         .count();
     assert_eq!(lookups, 1, "one repo is looked up once");
 }
@@ -1212,7 +1219,7 @@ async fn a_wording_github_did_not_answer_is_named() {
 }
 
 #[tokio::test]
-async fn one_call_never_costs_more_than_four_github_searches() {
+async fn one_call_never_costs_more_than_four_github_searches_and_a_look_up() {
     for (wordings, sent) in [
         (json!(["quux b", "quux c", "quux d"]), 4),
         (json!(["quux b"]), 4),
@@ -1225,6 +1232,7 @@ async fn one_call_never_costs_more_than_four_github_searches() {
         let out = search(&server, args).await;
         assert_eq!(repos(&out).len(), 0);
         assert_eq!(github_queries(&server).await.len(), sent, "{wordings}");
+        assert_eq!(all_github_queries(&server).await.len(), sent + 1, "{wordings}");
     }
 }
 

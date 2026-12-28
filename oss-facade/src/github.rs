@@ -205,7 +205,15 @@ pub struct RepoSearchFilters {
     /// Do not wait longer than this for the client's own limit of searches a
     /// minute: the answer is `Unavailable` then, and GitHub was not asked.
     pub permit_by: Option<Instant>,
+    /// This search can be left out: it goes only when that many of the
+    /// client's own searches a minute stay for others, and at least half of
+    /// them, and it never waits. The answer is `Unavailable` with [`LEFT_OUT`]
+    /// then. It is one request, not repeated when GitHub has trouble.
+    pub leave: Option<usize>,
 }
+
+/// The reason of a search that was left out, see [`RepoSearchFilters::leave`].
+pub const LEFT_OUT: &str = "left out: few GitHub searches are left for this minute";
 
 /// One repository from GitHub repository search.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -349,7 +357,15 @@ impl GitHubSearchClient {
                     start.elapsed(),
                 ));
             }
-            let permit = self.repo_limiter.acquire();
+            let half = self.repo_rpm() as usize / 2;
+            if filters.leave.is_some_and(|leave| !self.repo_limiter.try_acquire_leaving(leave.max(half))) {
+                return Ok(GitHubRepoSearchResponse::unavailable(LEFT_OUT, start.elapsed()));
+            }
+            let permit = async {
+                if filters.leave.is_none() {
+                    self.repo_limiter.acquire().await;
+                }
+            };
             let in_time = match filters.permit_by {
                 None => {
                     permit.await;
@@ -372,7 +388,12 @@ impl GitHubSearchClient {
                     start.elapsed(),
                 ));
             }
-            let resp = match self.http.get_once(&url, &headers).await {
+            let answer = if filters.leave.is_some() {
+                self.http.get_unrepeated(&url, &headers).await
+            } else {
+                self.http.get_once(&url, &headers).await
+            };
+            let resp = match answer {
                 Ok(resp) => resp,
                 Err(FacadeError::RateLimited { retry_after }) => {
                     self.repo_cooldown.trip(retry_after);
@@ -482,7 +503,9 @@ impl GitHubSearchClient {
                     body.chars().take(200).collect::<String>()
                 )));
             }
-            if status.is_server_error() && attempt < MAX_ATTEMPTS {
+            // One that can be left out is not worth a second request.
+            let max_attempts = if filters.leave.is_some() { 1 } else { MAX_ATTEMPTS };
+            if status.is_server_error() && attempt < max_attempts {
                 failed_with = Some(status);
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
@@ -490,7 +513,7 @@ impl GitHubSearchClient {
             }
             if status.is_server_error() {
                 return Ok(GitHubRepoSearchResponse::unavailable(
-                    format!("GitHub returned {status} after {MAX_ATTEMPTS} attempts"),
+                    format!("GitHub returned {status} after {max_attempts} attempt(s)"),
                     start.elapsed(),
                 ));
             }

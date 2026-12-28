@@ -81,7 +81,7 @@ const LANGUAGES: &[(&str, &str)] = &[
 
 /// Languages that are not made a limit: a search for one is mostly served by a
 /// project in the other as well.
-const WEB_LANGUAGES: &[&str] = &["javascript", "js", "node", "nodejs", "typescript", "ts"];
+pub(crate) const WEB_LANGUAGES: &[&str] = &["javascript", "js", "node", "nodejs", "typescript", "ts"];
 
 /// GitHub's name for a language word.
 pub(crate) fn language_word(word: &str) -> Option<&'static str> {

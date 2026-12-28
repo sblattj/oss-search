@@ -48,7 +48,7 @@ Binaries land in `~/.cargo/bin/`.
 `x86_64-unknown-linux-gnu`:
 
 ```sh
-curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.7.0-aarch64-apple-darwin.tar.gz | tar xz
+curl -fsSL https://github.com/sblattj/oss-search/releases/latest/download/oss-search-0.8.0-aarch64-apple-darwin.tar.gz | tar xz
 ```
 
 From a checkout instead:
@@ -191,11 +191,27 @@ How to read an `oss_search_repos` answer:
   scope and an exact name leads anyway. A project without a package counts as
   having no dependents, but data missing because a source failed never makes a
   project dead.
+- **Projects the search itself does not bring up.** One extra look-up per call
+  finds a project by its owner and name, or by its name and what it is:
+  - Two words that could be an owner and a name ("sharkdp bat") are also looked
+    up as `sharkdp/bat`, at [ecosyste.ms](https://repos.ecosyste.ms). If it exists it
+    comes first as `"exact"`, unless a project named like both words together is
+    better known, or it is dead or has under ten stars. Not with `topic`.
+  - Three or more words ("ghostty terminal emulator") are also searched in READMEs,
+    one more GitHub search. Of its first three results a project counts only when
+    its name is a telling word of the query, its own description, topics or
+    language have all the other words, and it is alive with 500 stars or more.
+    Stars alone lift nothing. Only in the default order, not with `sort`.
+
+  If the look-up fails, the other results stay and `incomplete` names it. It is
+  left out for quoted searches and qualifiers. The README search leaves half of
+  each minute's GitHub searches to the others.
 - **Several wordings in one call.** Pass `wordings` (up to 3, next to `query`;
   `--wording` in the CLI) with other short ways to say the same need. All are
   searched, a project that several of them find ranks higher, and
   `wordings_matched` says how many did. Only `query` counts for exact names.
-  Each wording costs one GitHub search, a call never makes more than four, and
+  Each wording costs one GitHub search, a call never makes more than four (five
+  with the README search above), and
   a wording that a source did not search is named in `incomplete`. GitHub takes
   10 searches a minute, 30 with a GitHub token.
 - **One row per repository.** Further packages from the same repo are
