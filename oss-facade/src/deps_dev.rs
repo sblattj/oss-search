@@ -21,6 +21,12 @@ impl Default for DepsDevClient {
 }
 
 impl DepsDevClient {
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &crate::WebClient) -> Self {
+        self.http = self.http.sharing(client);
+        self
+    }
+
     pub fn new() -> Self {
         Self::with_base(DEPS_DEV_BASE)
     }

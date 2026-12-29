@@ -99,11 +99,11 @@ pub(crate) struct Registries {
 }
 
 impl Registries {
-    pub fn new(config: &LiveEngineConfig, ecosystems: &EcosystemsClient) -> Self {
+    pub fn new(config: &LiveEngineConfig, ecosystems: &EcosystemsClient, web: &oss_facade::WebClient) -> Self {
         let spacing = if config.uncapped_limiters { Duration::ZERO } else { CRATES_IO_SPACING };
         Self {
             crates_io: CratesIoClient::with_base(&config.crates_io_base, spacing),
-            nuget: NugetClient::with_base(&config.nuget_base),
+            nuget: NugetClient::with_base(&config.nuget_base).sharing(web),
             pypi: ecosystems.pypi_search(),
             limit: config.package_search_limit,
         }

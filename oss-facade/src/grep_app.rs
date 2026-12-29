@@ -235,9 +235,18 @@ impl McpGrepAppClient {
     }
 
     pub fn with_base(base: impl Into<String>) -> Self {
+        Self::on(base, Http::new())
+    }
+
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(base: impl Into<String>, client: &crate::WebClient) -> Self {
+        Self::on(base, Http::new().sharing(client))
+    }
+
+    fn on(base: impl Into<String>, http: Http) -> Self {
         Self {
             inner: std::sync::Arc::new(McpGrepAppInner {
-                http: Http::new(),
+                http,
                 base: base.into(),
                 session: tokio::sync::Mutex::new(None),
                 next_id: std::sync::atomic::AtomicU64::new(1),

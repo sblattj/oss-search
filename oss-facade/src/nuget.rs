@@ -50,6 +50,12 @@ struct Row {
 }
 
 impl NugetClient {
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &crate::WebClient) -> Self {
+        self.http = self.http.sharing(client);
+        self
+    }
+
     pub fn with_base(base: impl Into<String>) -> Self {
         Self {
             http: Http::with_timeout(PACKAGE_TIMEOUT),

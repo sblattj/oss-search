@@ -1,6 +1,9 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderMap;
+use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Response, StatusCode};
 
 use crate::cooldown::{MAX_COOLDOWN, SHORT_RETRY_MAX};
@@ -10,9 +13,39 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 3;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 
+/// How many web clients this process has made so far.
+#[doc(hidden)]
+pub static CLIENTS_MADE: AtomicUsize = AtomicUsize::new(0);
+
+/// Makes `made` into a client. Reading the system's certificates makes this
+/// slow (about 0.1 s on macOS), so it is done once, when first needed.
+pub(crate) fn make_client(made: reqwest::ClientBuilder) -> Client {
+    CLIENTS_MADE.fetch_add(1, Ordering::Relaxed);
+    made.user_agent(concat!("oss-facade/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("reqwest client construction cannot fail for valid config")
+}
+
+/// The web client that the services share, made at the first request. It
+/// belongs to the async runtime of that request: do not share it between two.
+#[derive(Clone, Default)]
+pub struct WebClient {
+    made: Arc<OnceLock<Client>>,
+    no_redirects: bool,
+}
+
+impl WebClient {
+    pub(crate) fn get(&self) -> &Client {
+        self.made.get_or_init(|| {
+            let redirects = if self.no_redirects { Policy::none() } else { Policy::default() };
+            make_client(Client::builder().redirect(redirects))
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Http {
-    client: Client,
+    client: WebClient,
     timeout: Duration,
 }
 
@@ -28,23 +61,18 @@ impl Http {
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self::build(timeout, reqwest::redirect::Policy::default())
+        Self { client: WebClient::default(), timeout }
     }
 
     /// For services that count every request: following a redirect would send
     /// a second one at once. It is an answer like any other here.
     pub fn without_redirects(timeout: Duration) -> Self {
-        Self::build(timeout, reqwest::redirect::Policy::none())
+        Self { client: WebClient { no_redirects: true, ..Default::default() }, timeout }
     }
 
-    fn build(timeout: Duration, redirects: reqwest::redirect::Policy) -> Self {
-        let client = Client::builder()
-            .timeout(timeout)
-            .redirect(redirects)
-            .user_agent(concat!("oss-facade/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("reqwest client construction cannot fail for valid config");
-        Self { client, timeout }
+    /// The same time limit on a client that others use too.
+    pub fn sharing(&self, client: &WebClient) -> Self {
+        Self { client: client.clone(), timeout: self.timeout }
     }
 
     /// The same client with another time limit per request.
@@ -76,7 +104,7 @@ impl Http {
         url: &str,
         headers: &[(&'static str, String)],
     ) -> Result<Response> {
-        let mut req = self.client.get(url);
+        let mut req = self.client.get().get(url).timeout(self.timeout);
         for (key, value) in headers {
             req = req.header(*key, value.as_str());
         }
@@ -117,7 +145,7 @@ impl Http {
         let mut short_retry_used = false;
         loop {
             attempt += 1;
-            let mut req = self.client.request(method.clone(), url).timeout(self.timeout);
+            let mut req = self.client.get().request(method.clone(), url).timeout(self.timeout);
             for (key, value) in headers {
                 req = req.header(*key, value.as_str());
             }

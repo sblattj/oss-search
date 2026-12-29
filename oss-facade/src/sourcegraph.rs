@@ -7,13 +7,12 @@
 
 use std::time::Duration;
 
-use reqwest::Client;
 use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::error::{FacadeError, Result};
 use crate::cooldown::{skipped_reason, Cooldown, SHORT_RETRY_MAX};
-use crate::http::{build_url, error_chain, is_rate_limited, rate_limit_wait};
+use crate::http::{build_url, error_chain, is_rate_limited, rate_limit_wait, WebClient};
 use crate::types::{BackendResponse, Capabilities, Filters, Hit, Line, LineRange, Status};
 use crate::BackendClient;
 
@@ -27,7 +26,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct SourcegraphClient {
-    client: Client,
+    client: WebClient,
     base: String,
     token: Option<String>,
     deadline: Duration,
@@ -52,20 +51,21 @@ impl SourcegraphClient {
         token: Option<String>,
         deadline: Duration,
     ) -> Self {
-        let client = Client::builder()
-            // No client-level timeout: the total deadline is enforced by
-            // `tokio::time::timeout` around the whole request + stream read.
-            .connect_timeout(deadline)
-            .user_agent(concat!("oss-facade/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("reqwest client construction cannot fail for valid config");
         Self {
-            client,
+            // No time limit on the request: `tokio::time::timeout` puts the
+            // deadline around all of it, connecting and reading included.
+            client: WebClient::default(),
             base: base.into().trim_end_matches('/').to_string(),
             token,
             deadline,
             cooldown: Cooldown::new(),
         }
+    }
+
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &WebClient) -> Self {
+        self.client = client.clone();
+        self
     }
 }
 
@@ -358,6 +358,7 @@ impl BackendClient for SourcegraphClient {
         )?;
         let mut req = self
             .client
+            .get()
             .get(&url)
             .header("Accept", "text/event-stream");
         if let Some(token) = &self.token {

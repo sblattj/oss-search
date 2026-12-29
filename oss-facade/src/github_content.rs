@@ -77,6 +77,13 @@ impl GithubContentClient {
         }
     }
 
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &crate::WebClient) -> Self {
+        self.http = self.http.sharing(client);
+        self.texts_http = self.texts_http.sharing(client);
+        self
+    }
+
     /// Whether requests carry a token.
     pub async fn has_token(&self) -> bool {
         self.token.get().await.is_some()

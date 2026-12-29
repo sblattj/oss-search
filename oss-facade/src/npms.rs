@@ -25,6 +25,12 @@ impl Default for NpmsClient {
 }
 
 impl NpmsClient {
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &crate::WebClient) -> Self {
+        self.http = self.http.sharing(client);
+        self
+    }
+
     pub fn new() -> Self {
         Self::with_base(NPMS_BASE)
     }

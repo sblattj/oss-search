@@ -27,6 +27,12 @@ impl Default for EcosystemsClient {
 }
 
 impl EcosystemsClient {
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &crate::WebClient) -> Self {
+        self.http = self.http.sharing(client);
+        self
+    }
+
     pub fn new() -> Self {
         Self::with_bases(REPOS_BASE, PACKAGES_BASE)
     }
@@ -45,7 +51,7 @@ impl EcosystemsClient {
     /// pauses it too, not the other way round: the lookups serve every
     /// registry, and find out for themselves.
     pub fn pypi_search(&self) -> crate::PypiClient {
-        crate::PypiClient::after(&self.packages_base, self.packages_cooldown.clone())
+        crate::PypiClient::after(&self.packages_base, self.packages_cooldown.clone(), &self.http)
     }
 
     pub async fn repository(&self, owner: &str, repo: &str) -> Result<EcosystemsRepo> {

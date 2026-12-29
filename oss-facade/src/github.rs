@@ -75,6 +75,12 @@ impl GitHubSearchClient {
         }
     }
 
+    /// Sends its requests through a client that others use too.
+    pub fn sharing(mut self, client: &crate::WebClient) -> Self {
+        self.http = self.http.sharing(client);
+        self
+    }
+
     /// Repository search counts by itself, as it does at GitHub. Without this
     /// it takes its permits from the code search limiter.
     pub fn with_own_repo_limit(mut self) -> Self {

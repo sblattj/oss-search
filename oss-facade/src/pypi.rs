@@ -41,13 +41,14 @@ struct Row {
 impl PypiClient {
     /// `base` is the address of ecosyste.ms packages, [`crate::PACKAGES_BASE`].
     pub fn with_base(base: impl Into<String>) -> Self {
-        Self::after(base, Cooldown::new())
+        Self::after(base, Cooldown::new(), &Http::new())
     }
 
-    /// Also waits while `lookups`, another client of the service, has to.
-    pub(crate) fn after(base: impl Into<String>, lookups: Cooldown) -> Self {
+    /// Also waits while `lookups`, another client of the service, has to, and
+    /// shares its web client.
+    pub(crate) fn after(base: impl Into<String>, lookups: Cooldown, http: &Http) -> Self {
         Self {
-            http: Http::with_timeout(PACKAGE_TIMEOUT),
+            http: http.with_limit(PACKAGE_TIMEOUT),
             base: base.into(),
             cooldown: Cooldown::new(),
             lookups,

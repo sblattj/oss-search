@@ -273,27 +273,33 @@ impl LiveEngine {
                     ),
                 )
             };
+            let web = oss_facade::WebClient::default();
+            let github = github.sharing(&web);
+            let github_content = github_content.sharing(&web);
             let ecosystems = EcosystemsClient::with_bases(
                 &config.ecosystems_repos_base,
                 &config.ecosystems_packages_base,
-            );
+            )
+            .sharing(&web);
             Inner {
                 github,
-                grep_app: McpGrepAppClient::with_base(&config.grep_app_base),
+                grep_app: McpGrepAppClient::sharing(&config.grep_app_base, &web),
                 sourcegraph: SourcegraphClient::with_base(
                     &config.sourcegraph_base,
                     config.sourcegraph_token.clone(),
-                ),
+                )
+                .sharing(&web),
                 raw_files: RawFileClient::with_base(
                     &config.github_raw_base,
                     evidence::LOOKUP_TIME,
-                ),
+                )
+                .sharing(&web),
                 github_content,
-                npms: NpmsClient::with_base(&config.npms_base),
-                deps_dev: DepsDevClient::with_base(&config.deps_dev_base),
+                npms: NpmsClient::with_base(&config.npms_base).sharing(&web),
+                deps_dev: DepsDevClient::with_base(&config.deps_dev_base).sharing(&web),
                 registries: config
                     .package_search
-                    .then(|| package_search::Registries::new(&config, &ecosystems)),
+                    .then(|| package_search::Registries::new(&config, &ecosystems, &web)),
                 ecosystems,
                 ranker: Ranker::new(repo_search::signal_weights()),
                 repo_search_deadline: config.repo_search_deadline,

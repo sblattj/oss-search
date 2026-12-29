@@ -42,7 +42,9 @@ pub use github_content::{
     TEXTS_PER_REQUEST,
 };
 pub use grep_app::{GrepAppClient, McpGrepAppClient, GREP_APP_BASE, MCP_GREP_APP_BASE};
-pub use http::{is_rate_limited, rate_limit_wait, DEFAULT_TIMEOUT};
+#[doc(hidden)]
+pub use http::CLIENTS_MADE;
+pub use http::{is_rate_limited, rate_limit_wait, WebClient, DEFAULT_TIMEOUT};
 pub use npms::{NpmsClient, NpmsPackageScore, NPMS_BASE};
 pub use nuget::{NugetClient, NUGET_BASE};
 pub use packages::{PackageHit, PackageOrder, PackagePage, Registry, PACKAGE_USER_AGENT};
