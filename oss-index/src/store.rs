@@ -115,7 +115,8 @@ fn build_of(name: &str) -> Option<&str> {
     let between = |start, end| name.strip_prefix(start)?.strip_suffix(end);
     let build: &str = between("docs-", ".json")
         .or_else(|| between("texts-", ".bin"))
-        .or_else(|| between("postings-", ".bin"))?;
+        .or_else(|| between("postings-", ".bin"))
+        .or_else(|| between("manifest-", ".json.new"))?;
     let (time, process) = build.split_once('-')?;
     let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
     (hex(time) && hex(process)).then_some(build)
@@ -203,8 +204,8 @@ impl TrigramIndex {
     /// build that another program is writing now stays.
     fn clean(&self, dir: &Path, current: &Manifest, before: Option<Manifest>, now: u128) -> Result<(), IndexError> {
         // A program that has version 1 open reads its files at each search, so
-        // they stay until the save after the one that replaced them.
-        let version_1 = before.as_ref().is_some_and(|m| m.version == INDEX_VERSION)
+        // they stay a day longer than the index.
+        let version_1 = before.as_ref().is_some_and(|m| is_abandoned(&m.build, now))
             && !matches!(&self.texts, Texts::Folder(from) if same_folder(from, dir));
         for entry in std::fs::read_dir(dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -282,6 +283,18 @@ impl TrigramIndex {
         self.key_to_id.insert((meta.repo.clone(), meta.path.clone()), meta.id);
         self.docs.insert(meta.id, StoredDoc { meta, text });
     }
+}
+
+/// Gives the saved index another build name, such as one of long ago.
+#[cfg(test)]
+pub(crate) fn set_build(dir: &Path, build: &str) {
+    let mut named = manifest(dir).unwrap();
+    let (from, to) = (files(&named.build), files(build));
+    for (a, b) in [(from.docs, to.docs), (from.texts, to.texts), (from.postings, to.postings)] {
+        std::fs::rename(dir.join(a), dir.join(b)).unwrap();
+    }
+    named.build = build.to_string();
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&named).unwrap()).unwrap();
 }
 
 /// Writes `index` the way versions before 0.9.0 did.

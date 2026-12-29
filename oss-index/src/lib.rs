@@ -1015,10 +1015,14 @@ mod tests {
             assert_eq!(ask(&old), ask(&built), "{p}");
         }
         // A new build takes its place. A program that has the old one open can
-        // still search; the build after that removes the old files.
+        // still search: the old files go when the index has been new for a day.
         built.save(tmp.path()).unwrap();
         assert_eq!(saved_version(tmp.path()), Some(INDEX_VERSION));
         assert!(!old.search_regex("url_for", &Filters::default(), 100).unwrap().results.is_empty());
+        built.save(tmp.path()).unwrap();
+        assert!(!old.search_regex("url_for", &Filters::default(), 100).unwrap().results.is_empty());
+        store::set_build(tmp.path(), "1-1");
+        assert!(is_current(tmp.path()));
         built.save(tmp.path()).unwrap();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 4);
     }
@@ -1063,13 +1067,13 @@ mod tests {
         index.save(tmp.path()).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let (writing, crashed) = (format!("texts-{now:x}-1.bin"), "texts-1-1.bin".to_string());
-        for name in [&writing, &crashed, &"docs-2024.json".to_string()] {
+        for name in [&writing, &crashed, &"manifest-1-1.json.new".to_string(), &"docs-2024.json".to_string()] {
             std::fs::write(tmp.path().join(name), "x").unwrap();
         }
         index.save(tmp.path()).unwrap();
         assert!(tmp.path().join(&writing).exists());
         assert!(tmp.path().join("docs-2024.json").exists(), "not a file of an index");
-        assert!(!tmp.path().join(&crashed).exists());
+        assert!(!tmp.path().join(&crashed).exists() && !tmp.path().join("manifest-1-1.json.new").exists());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 6);
     }
 
