@@ -271,6 +271,9 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
                     entry.clone_done = true;
                     entry.clone_error = None;
                     eprintln!("[clone] {}: ok", report.repo);
+                    if let Some(first) = report.errors.first() {
+                        eprintln!("[clone] {}: {} files left out, the first: {first}", report.repo, report.errors.len());
+                    }
                 }
                 Some(e) => {
                     entry.clone_done = false;

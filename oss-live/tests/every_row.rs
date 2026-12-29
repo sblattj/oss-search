@@ -585,6 +585,29 @@ async fn merged(server: &MockServer, dir: &tempfile::TempDir, local: &[(String, 
     tokio::task::spawn_blocking(move || Arc::new(MergedEngine::new(hotset, LiveEngine::with_config(config)))).await.unwrap()
 }
 
+/// A probe with no text for the index to look up: the sources that can take it
+/// still answer, and the local index says why it did not.
+#[tokio::test]
+async fn a_probe_the_index_cannot_look_up_still_asks_the_others() {
+    let server = MockServer::start().await;
+    github(&server, files(0..3, 10)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = merged(&server, &dir, &files(5..8, 10)).await;
+    let ask = |engine: Engine, probe: &str| {
+        let args = json!({"probes": [probe], "mode": "snippets", "limit": 40});
+        tokio::task::spawn_blocking(move || oss_core::call_tool(&*engine, "oss_search_code", Some(args)))
+    };
+    let out = ask(engine.clone(), r"/[a-z]{100,200}|\p{Greek}+/").await.unwrap().unwrap();
+    let local = out["backend_status"].as_array().unwrap().iter().find(|b| b["backend"] == "local_index").unwrap();
+    assert_eq!(local["status"], json!("degraded"));
+    assert!(local["detail"].as_str().unwrap().contains("no 3 characters in a row"), "{local}");
+    assert!(out["backend_status"].as_array().unwrap().len() > 1, "{out}");
+    let error = ask(engine, "/(((/").await.unwrap().unwrap_err();
+    assert_eq!(error.code(), "invalid_value");
+    let alone: Engine = Arc::new(HotsetEngine::open(&dir.path().join("index")).unwrap());
+    assert_eq!(ask(alone, r"/[a-z]{100,200}/").await.unwrap().unwrap_err().code(), "invalid_value");
+}
+
 #[tokio::test]
 async fn best_matches_of_a_source_come_first() {
     // GitHub's best 5 matches are z0..z4, followed by 95 weaker a-files.

@@ -24,12 +24,12 @@ use oss_core::{
     FetchDocsParams, FetchFileParams, GuideParams, RepoProfileParams, RepoTreeParams,
     SearchCodeParams, SearchReposParams, format_snippet,
 };
-use oss_index::{DocMeta, Filters, LineMatch, TrigramIndex};
+use oss_index::{DocMeta, Filters, IndexError, LineMatch, TrigramIndex};
 use oss_query::Query;
 use serde_json::{json, Value};
 
 use crate::LiveEngine;
-use crate::code_search::{query_error, Cursor};
+use crate::code_search::{probe_error, query_error, Cursor};
 use crate::evidence::{Probe, LOOKUP_KEY, MAY_HAVE_MOVED};
 use crate::status;
 
@@ -321,8 +321,9 @@ impl HotsetEngine {
             } else {
                 self.index.search_literal(&pattern.to_lowercase(), &filters, MAX_PROBE_RESULTS)
             }
-            .map_err(|e| ToolError::Engine {
-                message: format!("local index search failed: {e}"),
+            .map_err(|e| match e {
+                IndexError::NotIndexable(_) => probe_error(e.to_string(), &input),
+                e => ToolError::Engine { message: format!("local index search failed: {e}") },
             })?;
             left_out |= outcome.truncated;
             for (rank, r) in outcome.results.into_iter().enumerate() {
@@ -849,7 +850,14 @@ impl SearchEngine for MergedEngine {
         // Local rows come first, in the first group; the remote rows of every
         // group leave out what the local index already showed.
         let cursor = Cursor::parse(params)?;
-        let (mut local, local_status) = self.hotset.code_rows(params)?;
+        let (mut local, local_status) = match self.hotset.code_rows(params) {
+            // The other sources can take a probe that only the index cannot
+            // look up. One that is wrong for all is an error there too.
+            Err(ToolError::InvalidValue { message, .. }) => {
+                (Vec::new(), status::degraded(LOCAL_INDEX_BACKEND, message))
+            }
+            found => found?,
+        };
         let mut group = self.live.code_group(params, &cursor)?;
         if cursor.group > 1 {
             let shown: HashSet<String> = local.iter().map(|r| row_key(r, params.mode)).collect();

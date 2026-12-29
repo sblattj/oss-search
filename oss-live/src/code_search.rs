@@ -788,9 +788,13 @@ fn snippet_rows(merged: &[MergedHit]) -> Vec<Value> {
 }
 
 pub(crate) fn query_error(e: QueryError, input: &Value) -> ToolError {
+    probe_error(e.to_string(), input)
+}
+
+pub(crate) fn probe_error(message: String, input: &Value) -> ToolError {
     ToolError::InvalidValue {
         field: "probes".to_string(),
-        message: e.to_string(),
+        message,
         input: input.clone(),
         correction: "see oss_guide for the query dialect; regex probes need a literal run of 3+ characters"
             .to_string(),
