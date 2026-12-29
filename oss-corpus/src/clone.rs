@@ -46,7 +46,8 @@ pub struct CloneCoordinator {
 impl CloneCoordinator {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
-            root: root.into(),
+            // git runs in other folders, where a relative path means something else.
+            root: absolute(root.into()),
             gate: AdmissionGate::default(),
             concurrency: DEFAULT_CONCURRENCY,
         }
@@ -106,6 +107,10 @@ impl CloneCoordinator {
     }
 }
 
+fn absolute(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 fn repo_name_from_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -120,10 +125,15 @@ fn safe_rel_path(path: &str) -> bool {
             .all(|component| component != ".." && !component.is_empty())
 }
 
+/// Keeps git from taking a repository further up for a broken clone.
+fn ceiling(dir: &Path) -> &Path {
+    dir.parent().unwrap_or(dir)
+}
+
 async fn run_git(dir: Option<&Path>, context: &str, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
     if let Some(d) = dir {
-        cmd.current_dir(d);
+        cmd.current_dir(d).env("GIT_CEILING_DIRECTORIES", ceiling(d));
     }
     let out = cmd
         .args(args)
@@ -163,57 +173,76 @@ async fn sync_repo_inner(
     gate: &AdmissionGate,
     report: &mut RepoCloneReport,
 ) -> Result<()> {
+    tidy(repo_dir).await?;
     if repo_dir.join(".git").exists() {
         update_existing(repo_dir, work_dir, url, gate, report).await
     } else {
         if let Some(parent) = repo_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        clone(url, repo_dir).await?;
+        clone(url, repo_dir, &[]).await?;
         report.action = Some(SyncAction::Cloned);
         materialize(repo_dir, work_dir, gate, report).await
     }
 }
 
+/// Beside a clone, while a new one takes its place.
+const NEW: &str = ".new-clone";
+const OLD: &str = ".old-clone";
+
 /// Fetches the newest commit with all its files. A clone without them
 /// (`--filter=blob:none`) goes back to the server for every single file.
-async fn clone(url: &str, repo_dir: &Path) -> Result<()> {
-    run_git(
-        parent_of(repo_dir),
-        "clone",
-        &[
-            "clone",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--no-checkout",
-            url,
-            repo_dir.to_str().unwrap_or("repo"),
-        ],
-    )
-    .await?;
+async fn clone(url: &str, repo_dir: &Path, more: &[&str]) -> Result<()> {
+    let mut args = vec!["clone", "--depth", "1", "--single-branch", "--no-checkout"];
+    args.extend(more);
+    args.extend([url, repo_dir.to_str().unwrap_or("repo")]);
+    run_git(parent_of(repo_dir), "clone", &args).await?;
     Ok(())
 }
 
 /// Versions before 0.9.0 cloned without the files. A fetch into such a clone
-/// leaves them out again.
+/// leaves them out again. Which setting names the filter depends on git's version.
 async fn has_all_files(repo_dir: &Path) -> bool {
-    run_git(Some(repo_dir), "config", &["config", "--get", "remote.origin.partialclonefilter"])
-        .await
-        .is_err()
+    run_git(Some(repo_dir), "config", &["config", "--local", "--get-regexp", "partialclone"]).await.is_err()
 }
 
-/// Puts a new clone in the place of the one that is there, once it is complete.
-async fn clone_again(url: &str, repo_dir: &Path) -> Result<()> {
+fn beside(repo_dir: &Path, end: &str) -> PathBuf {
     let mut name = repo_dir.file_name().unwrap_or_default().to_os_string();
-    name.push(".new-clone");
-    let new = repo_dir.with_file_name(name);
-    if new.exists() {
+    name.push(end);
+    repo_dir.with_file_name(name)
+}
+
+/// Clones again from where the clone that is there came from. The old one is
+/// moved away whole, so that a stop at any point leaves one that works.
+async fn clone_again(repo_dir: &Path, branch: &str, tip: &str) -> Result<()> {
+    let (new, old) = (beside(repo_dir, NEW), beside(repo_dir, OLD));
+    let url = run_git(Some(repo_dir), "config", &["config", "--get", "remote.origin.url"]).await?;
+    clone(url.trim(), &new, &["--branch", branch]).await?;
+    let got = run_git(Some(&new), "rev-parse", &["rev-parse", "HEAD"]).await?;
+    if got.trim() != tip {
         tokio::fs::remove_dir_all(&new).await?;
+        return Err(crate::Error::Git {
+            context: format!("{} is at another commit than expected, {tip}", url.trim()),
+            stderr: String::new(),
+        });
     }
-    clone(url, &new).await?;
-    tokio::fs::remove_dir_all(repo_dir).await?;
+    tokio::fs::rename(repo_dir, &old).await?;
     tokio::fs::rename(&new, repo_dir).await?;
+    tokio::fs::remove_dir_all(&old).await?;
+    Ok(())
+}
+
+/// Ends what a stop in the middle of `clone_again` left.
+async fn tidy(repo_dir: &Path) -> Result<()> {
+    let (new, old) = (beside(repo_dir, NEW), beside(repo_dir, OLD));
+    if old.exists() && !repo_dir.exists() {
+        tokio::fs::rename(&old, repo_dir).await?;
+    }
+    for left in [new, old] {
+        if left.exists() {
+            tokio::fs::remove_dir_all(&left).await?;
+        }
+    }
     Ok(())
 }
 
@@ -264,6 +293,9 @@ async fn update_existing(
     if remote_tip == local_tip {
         report.action = Some(SyncAction::Unchanged { tip: local_tip });
         if !work_dir.exists() || tokio::fs::read_dir(work_dir).await?.next_entry().await?.is_none() {
+            if !has_all_files(repo_dir).await {
+                clone_again(repo_dir, &branch, &remote_tip).await?;
+            }
             materialize(repo_dir, work_dir, gate, report).await?;
         }
         return Ok(());
@@ -282,7 +314,7 @@ async fn update_existing(
         )
         .await?;
     } else {
-        clone_again(url, repo_dir).await?;
+        clone_again(repo_dir, &branch, &remote_tip).await?;
     }
     report.action = Some(SyncAction::Updated {
         old_tip: local_tip,
@@ -354,6 +386,7 @@ async fn materialize(
         .arg("cat-file")
         .arg("--batch")
         .current_dir(repo_dir)
+        .env("GIT_CEILING_DIRECTORIES", ceiling(repo_dir))
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

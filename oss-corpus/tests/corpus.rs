@@ -1,5 +1,6 @@
 mod common;
 
+use std::path::Path;
 use common::*;
 use oss_corpus::clone::SyncAction;
 use oss_corpus::{AdmissionGate, Blake3Hash, CloneCoordinator, CorpusIngestor, Rejection};
@@ -283,6 +284,76 @@ async fn files_come_with_the_clone_and_not_one_by_one() {
     assert_eq!(downloads(), 1);
     assert_eq!(std::fs::read_dir(root.join("repos")).unwrap().count(), 1);
     assert_eq!(std::fs::read_to_string(root.join("work/origin/src/f1.rs")).unwrap(), "pub fn changed() {}\n");
+}
+
+/// A clone as versions before 0.9.0 made it: files come one by one.
+fn old_clone(url: &str, to: &Path) {
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    git(to.parent().unwrap(), &["clone", "-q", "--depth", "1", "--no-checkout", "--filter=blob:none", url, to.to_str().unwrap()]);
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn an_old_clone_that_has_to_be_read_again_is_made_anew_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    fixture_repo(&origin, &[("a.rs", "a\n"), ("b.rs", "b\n")]);
+    let (url, root) = (file_url(&origin), tmp.path().join("corpus"));
+    old_clone(&url, &root.join("repos/origin"));
+    let report = CloneCoordinator::new(&root).sync_repo(&url).await;
+    assert_eq!((report.error, report.accepted.len()), (None, 2));
+    assert!(matches!(report.action, Some(SyncAction::Unchanged { .. })), "{:?}", report.action);
+    let packs = names_in(&root.join("repos/origin/.git/objects/pack"));
+    assert_eq!(packs.iter().filter(|n| n.ends_with(".pack")).count(), 1, "{packs:?}");
+}
+
+#[tokio::test]
+async fn a_replacement_that_was_stopped_is_put_right() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    fixture_repo(&origin, &[("a.rs", "a\n")]);
+    let (url, root) = (file_url(&origin), tmp.path().join("corpus"));
+    let repos = root.join("repos");
+    let sync = || async { CloneCoordinator::new(&root).sync_repo(&url).await };
+
+    // Stopped between the two renames.
+    old_clone(&url, &repos.join("origin.old-clone"));
+    std::fs::create_dir_all(repos.join("origin.new-clone/.git")).unwrap();
+    let report = sync().await;
+    assert_eq!((report.error, report.accepted.len()), (None, 1));
+    assert!(matches!(report.action, Some(SyncAction::Unchanged { .. })), "{:?}", report.action);
+    assert_eq!(names_in(&repos), ["origin"]);
+
+    // Stopped while the old one was deleted.
+    std::fs::create_dir_all(repos.join("origin.old-clone/.git")).unwrap();
+    assert_eq!(sync().await.error, None);
+    assert_eq!(names_in(&repos), ["origin"]);
+}
+
+#[tokio::test]
+async fn an_old_clone_is_not_replaced_by_another_project_of_that_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (one, two) = (tmp.path().join("one/tool"), tmp.path().join("two/tool"));
+    fixture_repo(&one, &[("one.rs", "1\n")]);
+    fixture_repo(&two, &[("two.rs", "2\n")]);
+    let root = tmp.path().join("corpus");
+    let clone = root.join("repos/tool");
+    old_clone(&file_url(&one), &clone);
+    let report = CloneCoordinator::new(&root).sync_repo(&file_url(&two)).await;
+    assert!(report.error.is_some_and(|e| e.contains("another commit")));
+    let from = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.url"])
+        .current_dir(&clone)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(from.stdout).unwrap().trim(), file_url(&one));
+    assert_eq!(names_in(&root.join("repos")), ["tool"]);
 }
 
 #[tokio::test]
