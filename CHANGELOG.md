@@ -16,6 +16,7 @@ The newest heading's version must match the `[workspace.package]` version and
 - The local index left out files that match, without a warning, for patterns with `|`, `(?i)`, optional parts (`colou?r`, `(foo)?bar`), counted repeats (`abc{2,3}`), `(?s)` and `(?x)`. It also did so for some letters in any-case searches, such as `ß`. It now works out from the parsed pattern what a file must contain, and reads every file that could match.
 - The local index left out files that are not all UTF-8. They are now searched as they are shown, with `U+FFFD` for the bytes that cannot be read.
 - `hotset build`: when a sync was stopped while it wrote the files of a repository, the next one could take the files that were there for all of them. They now come into place together. A full disk fails the sync, and the number of files left out is printed.
+- `hotset build` leaves a checkout alone that it did not make (a home with your own `repos/<name>`), and refuses an address that ends in `.` or `..`.
 - With `--live`, a probe that only the local index cannot look up (`/[a-f0-9]{128}/`) is still sent to the other sources, and `backend_status` says why the index did not answer.
 - An invalid pattern gives the regex error. For some, the local index said "not indexable".
 

@@ -445,10 +445,58 @@ async fn an_address_without_a_name_touches_nothing() {
     let root = tmp.path().join("corpus");
     let coordinator = CloneCoordinator::new(&root);
     assert_eq!(coordinator.sync_repo(&file_url(&origin)).await.error, None);
-    for end in ["..", ".", ".git", "...git", "../"] {
+    for end in ["..", ".", ".git", "...git", "../", "x.new-files", "x.New-Clone", "x.old-clone.git"] {
         let report = coordinator.sync_repo(&format!("file:///{end}")).await;
         assert!(report.error.is_some_and(|e| e.contains("name of a repository")), "{end:?}");
         assert!(root.join("work/origin/a.rs").is_file(), "{end:?}");
         assert!(root.join("repos/origin/.git").is_dir(), "{end:?}");
     }
+}
+
+#[tokio::test]
+async fn a_checkout_of_someone_else_is_left_alone() {
+    for more in [&["--filter=blob:none"][..], &[]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        fixture_repo(&origin, &[("a.rs", "one\n")]);
+        let (url, root) = (file_url(&origin), tmp.path().join("home"));
+        let theirs = root.join("repos/origin");
+        std::fs::create_dir_all(root.join("repos")).unwrap();
+        std::fs::create_dir_all(root.join("work/origin")).unwrap();
+        std::fs::write(root.join("work/origin/note"), "mine").unwrap();
+        let mut args = vec!["clone", "-q"];
+        args.extend(more);
+        args.extend([url.as_str(), theirs.to_str().unwrap()]);
+        git(&root, &args);
+        std::fs::write(theirs.join("new.rs"), "mine").unwrap();
+        std::fs::write(origin.join("a.rs"), "two\n").unwrap();
+        git(&origin, &["commit", "-qam", "two"]);
+
+        let report = CloneCoordinator::new(&root).sync_repo(&url).await;
+        assert!(report.error.is_some_and(|e| e.contains("left alone")));
+        assert!(theirs.join("new.rs").is_file() && theirs.join("a.rs").is_file());
+        assert!(root.join("work/origin/note").is_file());
+    }
+}
+
+#[tokio::test]
+async fn a_sync_that_gets_nothing_deletes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (one, two) = (tmp.path().join("one/tool"), tmp.path().join("two/tool"));
+    fixture_repo(&one, &[("one.rs", "1\n")]);
+    fixture_repo(&two, &[("two.rs", "2\n")]);
+    let root = tmp.path().join("corpus");
+    let sync = |url: String| {
+        let root = root.clone();
+        async move { CloneCoordinator::new(&root).sync_repo(&url).await.error }
+    };
+    assert_eq!(sync(file_url(&one)).await, None);
+    // Another project of that name.
+    assert!(sync(file_url(&two)).await.is_some_and(|e| e.contains("another commit")));
+    assert!(root.join("work/tool/one.rs").is_file());
+    // No clone yet, and none to be had.
+    std::fs::remove_dir_all(root.join("repos/tool")).unwrap();
+    assert!(sync(format!("{}/none/tool", file_url(tmp.path()))).await.is_some());
+    assert!(root.join("work/tool/one.rs").is_file());
+    assert_eq!(names_in(&root.join("repos")), Vec::<String>::new());
 }

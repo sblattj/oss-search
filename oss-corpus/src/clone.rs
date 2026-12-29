@@ -150,9 +150,13 @@ async fn run_git(dir: Option<&Path>, context: &str, args: &[&str]) -> Result<Str
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `..`, `.` and nothing would name the folder with everything in it, and what
-/// is there is deleted before a clone.
+/// `..`, `.` and nothing would name the folder with everything in it, and the
+/// endings are those of folders that a sync deletes.
 fn names_one_folder(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if [NEW, OLD, NEW_FILES].iter().any(|end| lower.ends_with(end)) {
+        return false;
+    }
     let mut parts = Path::new(name).components();
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None))
 }
@@ -165,7 +169,7 @@ async fn sync_repo(root: PathBuf, gate: AdmissionGate, url: String) -> RepoClone
         ..Default::default()
     };
     if !names_one_folder(&repo) {
-        report.error = Some(format!("the address does not end in the name of a repository: {repo:?}"));
+        report.error = Some(format!("the address does not end in the name of a repository, or in one that cannot be used here: {repo:?}"));
         return report;
     }
     let repo_dir = root.join("repos").join(&repo);
@@ -184,6 +188,13 @@ async fn sync_repo_inner(
     gate: &AdmissionGate,
     report: &mut RepoCloneReport,
 ) -> Result<()> {
+    // No version of this program has checked out files in its clones.
+    if repo_dir.join(".git/index").exists() {
+        return Err(crate::Error::Git {
+            context: format!("{} has a checkout that was not made here, it is left alone", repo_dir.display()),
+            stderr: String::new(),
+        });
+    }
     tidy(repo_dir).await?;
     if repo_dir.join(".git").exists() {
         update_existing(repo_dir, work_dir, url, gate, report).await
@@ -191,9 +202,15 @@ async fn sync_repo_inner(
         if let Some(parent) = repo_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        if repo_dir.exists() {
+            // Only when it is empty.
+            tokio::fs::remove_dir(repo_dir).await?;
+        }
+        let new = beside(repo_dir, NEW);
+        clone(url, &new, &[]).await?;
         // Files of an earlier clone that is gone.
         drop_files(work_dir).await?;
-        clone(url, repo_dir, &[]).await?;
+        tokio::fs::rename(&new, repo_dir).await?;
         report.action = Some(SyncAction::Cloned);
         materialize(repo_dir, work_dir, gate, report).await
     }
@@ -202,6 +219,8 @@ async fn sync_repo_inner(
 /// Beside a clone, while a new one takes its place.
 const NEW: &str = ".new-clone";
 const OLD: &str = ".old-clone";
+/// Beside the files of a repository, while they are written.
+const NEW_FILES: &str = ".new-files";
 
 /// Fetches the newest commit with all its files. A clone without them
 /// (`--filter=blob:none`) goes back to the server for every single file.
@@ -225,6 +244,15 @@ fn beside(repo_dir: &Path, end: &str) -> PathBuf {
     repo_dir.with_file_name(name)
 }
 
+/// Another project of the same name, or a commit that came in between.
+fn another_commit(tip: &str) -> crate::Error {
+    crate::Error::Git {
+        // Without the address: it can hold a password.
+        context: format!("the address of the clone is at another commit than expected, {tip}"),
+        stderr: String::new(),
+    }
+}
+
 /// Clones again from where the clone that is there came from. The old one is
 /// moved away whole, so that a stop at any point leaves one that works.
 async fn clone_again(repo_dir: &Path, work_dir: &Path, branch: &str, tip: &str) -> Result<()> {
@@ -234,11 +262,7 @@ async fn clone_again(repo_dir: &Path, work_dir: &Path, branch: &str, tip: &str) 
     let got = run_git(Some(&new), "rev-parse", &["rev-parse", "HEAD"]).await?;
     if got.trim() != tip {
         tokio::fs::remove_dir_all(&new).await?;
-        return Err(crate::Error::Git {
-            // Without the address: it can hold a password.
-            context: format!("the address of the clone is at another commit than expected, {tip}"),
-            stderr: String::new(),
-        });
+        return Err(another_commit(tip));
     }
     drop_files(work_dir).await?;
     tokio::fs::rename(repo_dir, &old).await?;
@@ -332,6 +356,10 @@ async fn update_existing(
             &["fetch", "--depth", "1", "origin", &remote_ref],
         )
         .await?;
+        let got = run_git(Some(repo_dir), "rev-parse", &["rev-parse", "FETCH_HEAD"]).await?;
+        if got.trim() != remote_tip {
+            return Err(another_commit(&remote_tip));
+        }
         drop_files(work_dir).await?;
         run_git(
             Some(repo_dir),
@@ -404,7 +432,7 @@ async fn materialize(
     }
     // Written beside it and moved there at the end, so that a stop leaves no
     // folder with only some of the files.
-    let part = beside(work_dir, ".new-files");
+    let part = beside(work_dir, NEW_FILES);
     drop_files(&part).await?;
     if pending.is_empty() {
         return drop_files(work_dir).await;
