@@ -391,7 +391,7 @@ async fn main() {
 
     write_fixtures(&root);
 
-    // Phase 1: clone (8-way, unauthenticated https, blobless depth-1).
+    // Phase 1: clone (8-way, unauthenticated https, depth-1).
     let urls: Vec<&str> = REPOS.iter().map(|(_, _, u)| *u).collect();
     let coordinator = CloneCoordinator::new(root.clone()).with_concurrency(CONCURRENCY);
     println!("cloning {} repos at {CONCURRENCY}-way parallelism...", urls.len());
@@ -553,8 +553,7 @@ async fn main() {
         "# Hot-set corpus build report\n\n\
          Generated {gen} by `oss-corpus/examples/build_hotset.rs` \
          (CloneCoordinator -> CorpusIngestor -> CasStore).\n\
-         Clone policy: unauthenticated `git clone --depth 1 --single-branch --no-checkout \
-         --filter=blob:none` over https, {CONCURRENCY}-way parallel.\n\n\
+         Clone policy: unauthenticated `git clone --depth 1 --single-branch --no-checkout` over https, {CONCURRENCY}-way parallel.\n\n\
          - Corpus root: `{root}`\n\
          - Repos attempted: {attempted}\n\
          - Repos succeeded: {ok}\n\

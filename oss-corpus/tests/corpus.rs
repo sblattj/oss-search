@@ -249,6 +249,42 @@ async fn clone_materializes_and_update_path_logs_decisions() {
     assert!(work.join("main.rs").exists());
 }
 
+/// One download each: a clone or a fetch that leaves files out goes back to the
+/// server for every one of them, and each of those answers is a pack.
+#[tokio::test]
+async fn files_come_with_the_clone_and_not_one_by_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let texts: Vec<(String, String)> =
+        (0..12).map(|i| (format!("src/f{i}.rs"), format!("pub fn f{i}() {{}}\n"))).collect();
+    let files: Vec<(&str, &str)> = texts.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    fixture_repo(&origin, &files);
+    let root = tmp.path().join("corpus");
+    let coordinator = CloneCoordinator::new(&root);
+    let url = file_url(&origin);
+    let clone = root.join("repos/origin");
+    let downloads = || {
+        let pack = std::fs::read_dir(clone.join(".git/objects/pack")).unwrap().flatten();
+        pack.filter(|e| e.path().extension().is_some_and(|x| x == "pack")).count()
+    };
+
+    let report = coordinator.sync_repo(&url).await;
+    assert_eq!((report.error, report.accepted.len()), (None, 12));
+    assert_eq!(downloads(), 1);
+
+    // As versions before 0.9.0 left it.
+    std::fs::remove_dir_all(&clone).unwrap();
+    let to = clone.display().to_string();
+    git(tmp.path(), &["clone", "-q", "--depth", "1", "--no-checkout", "--filter=blob:none", &url, &to]);
+    commit_files(&origin, &[("src/new.rs", "pub fn new() {}\n"), ("src/f1.rs", "pub fn changed() {}\n")], "c2");
+    let report = coordinator.sync_repo(&url).await;
+    assert_eq!((report.error, report.accepted.len()), (None, 13));
+    assert!(matches!(report.action, Some(SyncAction::Updated { .. })), "{:?}", report.action);
+    assert_eq!(downloads(), 1);
+    assert_eq!(std::fs::read_dir(root.join("repos")).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(root.join("work/origin/src/f1.rs")).unwrap(), "pub fn changed() {}\n");
+}
+
 #[tokio::test]
 async fn parallel_clone_eight_way() {
     let tmp = tempfile::tempdir().unwrap();

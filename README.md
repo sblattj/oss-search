@@ -11,10 +11,10 @@ Not recreating the wheel is a superpower. `oss-search` answers two questions for
 
 - **7 MCP tools** (`oss_search_repos`, `oss_search_code`, `oss_repo_profile`, `oss_repo_tree`, `oss_fetch_file`, `oss_fetch_docs`, `oss_guide`) over stdio, plus a byte-identical CLI.
 - **Project docs by question**: `oss_fetch_docs` reads a project's README, its docs files and the pages its site lists in `llms.txt`, and returns the passages that fit the words of a question, each with its heading, link and original text. It says what it did not read, and a weak or empty answer names up to 15 more pages to open. In three tests with questions it had not been built on, the right passage was among the first five for 12, 11 and 16 of 32 searches (the old exact-phrase search: none in all three); in the first two, most misses were docs that exist only as web pages or in another repository, or a right passage ranked too low. Site addresses come from strangers' projects, so only public https servers are contacted, with limits on size, time and number of requests.
-- **Local trigram index**: pure-Rust positional-trigram engine. Measured p50 ≈ 34ms over a 13,408-file / 100-repo hot-set; incremental reindex touches only changed blobs.
+- **Local trigram index**: pure-Rust trigram engine. Measured p50 ≈ 34ms over a 13,408-file / 100-repo hot-set; incremental reindex touches only changed blobs.
 - **Hybrid semantic layer**: tree-sitter function-level chunking (Rust/Python/JS/TS/Go/C), local embeddings (fastembed, BGE-small), RRF fusion with lexical-first routing — identifier queries never pay model latency.
 - **Repo discovery ranking**: dependents count, dependency-graph PageRank (CSR power iteration), OpenSSF-style maintenance/security signals, awesome-list membership, archived/stale gates — with per-signal contributions inspectable in every result.
-- **Corpus pipeline**: blobless depth-1 clones → BLAKE3 content-addressed zstd store → 3-tier dedup (content / token / MinHash-LSH with exact Jaccard verification) → SPDX license detection.
+- **Corpus pipeline**: depth-1 clones → BLAKE3 content-addressed zstd store → 3-tier dedup (content / token / MinHash-LSH with exact Jaccard verification) → SPDX license detection.
 - **Strict agent-facing contract**: structured filters, typed pre-execution errors (`unknown_field` / `regex_error` / `not_indexable`) that echo the input and name the correction, declared `total`/`hasMore`/`partial`, ~25KB response cap, never silent degradation.
 - **Security posture**: RE2-class regex only (linear time, ReDoS-immune), file admission gates, output escaping (ANSI/control chars, bidi overrides) — all verified by test.
 
@@ -305,7 +305,7 @@ cargo test --workspace   # the whole suite
 | `oss-query` | query schema, strict text⇄structured grammar, typed errors, backend planning |
 | `oss-facade` | remote clients: GitHub, grep.app, Sourcegraph, deps.dev, ecosyste.ms, npms.io, crates.io, NuGet, PyPI (rate-limited) |
 | `oss-corpus` | cloning, CAS blob store, dedup, license detection |
-| `oss-index` | positional-trigram index, regex planning, ranking, incremental updates |
+| `oss-index` | trigram index, regex planning, ranking, incremental updates |
 | `oss-semantic` | tree-sitter chunking, embeddings, vector store, RRF fusion, query routing |
 | `oss-rank` | repo signals, PageRank over dependency graph, multi-signal ranker |
 | `oss-eval` | golden-set evaluation (nDCG/MRR/Recall), latency harness |

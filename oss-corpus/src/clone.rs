@@ -169,24 +169,52 @@ async fn sync_repo_inner(
         if let Some(parent) = repo_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        run_git(
-            parent_of(repo_dir),
-            "clone",
-            &[
-                "clone",
-                "--depth",
-                "1",
-                "--single-branch",
-                "--no-checkout",
-                "--filter=blob:none",
-                url,
-                repo_dir.to_str().unwrap_or("repo"),
-            ],
-        )
-        .await?;
+        clone(url, repo_dir).await?;
         report.action = Some(SyncAction::Cloned);
         materialize(repo_dir, work_dir, gate, report).await
     }
+}
+
+/// Fetches the newest commit with all its files. A clone without them
+/// (`--filter=blob:none`) goes back to the server for every single file.
+async fn clone(url: &str, repo_dir: &Path) -> Result<()> {
+    run_git(
+        parent_of(repo_dir),
+        "clone",
+        &[
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+            "--no-checkout",
+            url,
+            repo_dir.to_str().unwrap_or("repo"),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Versions before 0.9.0 cloned without the files. A fetch into such a clone
+/// leaves them out again.
+async fn has_all_files(repo_dir: &Path) -> bool {
+    run_git(Some(repo_dir), "config", &["config", "--get", "remote.origin.partialclonefilter"])
+        .await
+        .is_err()
+}
+
+/// Puts a new clone in the place of the one that is there, once it is complete.
+async fn clone_again(url: &str, repo_dir: &Path) -> Result<()> {
+    let mut name = repo_dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".new-clone");
+    let new = repo_dir.with_file_name(name);
+    if new.exists() {
+        tokio::fs::remove_dir_all(&new).await?;
+    }
+    clone(url, &new).await?;
+    tokio::fs::remove_dir_all(repo_dir).await?;
+    tokio::fs::rename(&new, repo_dir).await?;
+    Ok(())
 }
 
 fn parent_of(path: &Path) -> Option<&Path> {
@@ -240,18 +268,22 @@ async fn update_existing(
         }
         return Ok(());
     }
-    run_git(
-        Some(repo_dir),
-        "fetch",
-        &["fetch", "--depth", "1", "origin", &remote_ref],
-    )
-    .await?;
-    run_git(
-        Some(repo_dir),
-        "update-ref",
-        &["update-ref", &remote_ref, &remote_tip],
-    )
-    .await?;
+    if has_all_files(repo_dir).await {
+        run_git(
+            Some(repo_dir),
+            "fetch",
+            &["fetch", "--depth", "1", "origin", &remote_ref],
+        )
+        .await?;
+        run_git(
+            Some(repo_dir),
+            "update-ref",
+            &["update-ref", &remote_ref, &remote_tip],
+        )
+        .await?;
+    } else {
+        clone_again(url, repo_dir).await?;
+    }
     report.action = Some(SyncAction::Updated {
         old_tip: local_tip,
         new_tip: remote_tip,
