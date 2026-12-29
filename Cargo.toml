@@ -6,7 +6,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 license = "MIT"
 repository = "https://github.com/sblattj/oss-search"
 homepage = "https://github.com/sblattj/oss-search"
+
+# Measured on oss-mcp: half the size of the default, and a little faster.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
