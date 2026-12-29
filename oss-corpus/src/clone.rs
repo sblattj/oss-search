@@ -188,12 +188,12 @@ async fn sync_repo_inner(
     gate: &AdmissionGate,
     report: &mut RepoCloneReport,
 ) -> Result<()> {
-    // No version of this program has checked out files in its clones.
-    if repo_dir.join(".git/index").exists() {
-        return Err(crate::Error::Git {
-            context: format!("{} has a checkout that was not made here, it is left alone", repo_dir.display()),
-            stderr: String::new(),
-        });
+    // No version of this program has checked out files in its clones, and their
+    // `.git` is a folder. That of a worktree is a file.
+    let git = repo_dir.join(".git");
+    if git.join("index").exists() || git.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        let what = format!("{} has a checkout that was not made here, it is left alone", repo_dir.display());
+        return Err(std::io::Error::other(what).into());
     }
     tidy(repo_dir).await?;
     if repo_dir.join(".git").exists() {

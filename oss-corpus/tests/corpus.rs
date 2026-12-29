@@ -455,7 +455,8 @@ async fn an_address_without_a_name_touches_nothing() {
 
 #[tokio::test]
 async fn a_checkout_of_someone_else_is_left_alone() {
-    for more in [&["--filter=blob:none"][..], &[]] {
+    // With all files, without them, and with a `.git` that is a file.
+    for more in [&[][..], &["--filter=blob:none"], &["--filter=blob:none", "--separate-git-dir", "../elsewhere"]] {
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("origin");
         fixture_repo(&origin, &[("a.rs", "one\n")]);
@@ -468,6 +469,7 @@ async fn a_checkout_of_someone_else_is_left_alone() {
         args.extend(more);
         args.extend([url.as_str(), theirs.to_str().unwrap()]);
         git(&root, &args);
+        assert_eq!(theirs.join(".git").is_file(), more.len() == 3);
         std::fs::write(theirs.join("new.rs"), "mine").unwrap();
         std::fs::write(origin.join("a.rs"), "two\n").unwrap();
         git(&origin, &["commit", "-qam", "two"]);
