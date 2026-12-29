@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use store::Texts;
 use thiserror::Error;
 
-pub use store::{saved_version, INDEX_VERSION};
+pub use store::{is_current, saved_version, INDEX_VERSION};
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -628,7 +628,7 @@ mod tests {
         let files = [("a.py", &b"caf\xe9 url_for\n"[..]), ("b.py", &b"other\n"[..])];
         let docs = files.map(|(path, text)| ("o/r".to_string(), path.to_string(), text.to_vec()));
         let index = TrigramIndex::build(docs).unwrap();
-        for pattern in ["url_for", "(url_for)?", "caf\u{FFFD}", r"\u{fffd} url"] {
+        for pattern in ["url_for", "(url_for)?", "caf\u{FFFD}", r"\u{fffd} url", r"caf[\x{FFFC}-\x{FFFE}] url", r"(?x)caf\x{FF FD}"] {
             let found = index.search_regex(pattern, &Filters::default(), 9).unwrap().results;
             assert!(found.iter().any(|r| r.path == "a.py"), "{pattern}");
         }
@@ -1014,9 +1014,12 @@ mod tests {
             let ask = |i: &TrigramIndex| i.search_regex(p, &Filters::default(), 100).unwrap().results;
             assert_eq!(ask(&old), ask(&built), "{p}");
         }
-        // A new build takes its place and its files.
+        // A new build takes its place. A program that has the old one open can
+        // still search; the build after that removes the old files.
         built.save(tmp.path()).unwrap();
         assert_eq!(saved_version(tmp.path()), Some(INDEX_VERSION));
+        assert!(!old.search_regex("url_for", &Filters::default(), 100).unwrap().results.is_empty());
+        built.save(tmp.path()).unwrap();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 4);
     }
 
@@ -1040,13 +1043,34 @@ mod tests {
         TrigramIndex::build(near_misses()).unwrap().save(tmp.path()).unwrap();
         for entry in std::fs::read_dir(tmp.path()).unwrap().flatten() {
             let whole = std::fs::read(entry.path()).unwrap();
-            std::fs::write(entry.path(), &whole[..whole.len() - 1]).unwrap();
-            assert!(TrigramIndex::load(tmp.path()).is_err(), "{:?} cut", entry.file_name());
+            for len in 0..whole.len() {
+                std::fs::write(entry.path(), &whole[..len]).unwrap();
+                assert!(TrigramIndex::load(tmp.path()).is_err(), "{:?} cut to {len}", entry.file_name());
+                assert!(!is_current(tmp.path()));
+            }
             std::fs::remove_file(entry.path()).unwrap();
             assert!(TrigramIndex::load(tmp.path()).is_err(), "{:?} gone", entry.file_name());
             std::fs::write(entry.path(), &whole).unwrap();
         }
         assert!(TrigramIndex::load(tmp.path()).is_ok());
+        assert!(is_current(tmp.path()));
+    }
+
+    #[test]
+    fn a_save_leaves_what_another_one_is_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = TrigramIndex::build(near_misses()).unwrap();
+        index.save(tmp.path()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let (writing, crashed) = (format!("texts-{now:x}-1.bin"), "texts-1-1.bin".to_string());
+        for name in [&writing, &crashed, &"docs-2024.json".to_string()] {
+            std::fs::write(tmp.path().join(name), "x").unwrap();
+        }
+        index.save(tmp.path()).unwrap();
+        assert!(tmp.path().join(&writing).exists());
+        assert!(tmp.path().join("docs-2024.json").exists(), "not a file of an index");
+        assert!(!tmp.path().join(&crashed).exists());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 6);
     }
 
     #[test]

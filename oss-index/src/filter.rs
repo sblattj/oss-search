@@ -37,10 +37,7 @@ pub(crate) fn plan(pattern: &str) -> Result<Plan, String> {
     let mut run = Run::default();
     run.walk(&hir);
     run.stop();
-    // Bytes that are not UTF-8 are read as U+FFFD, which has no group in the index.
-    let odd = pattern.contains('\u{FFFD}') || pattern.to_ascii_lowercase().contains("fffd");
-    let need = if odd { Need::Nothing } else { row(&hir).need() };
-    Ok(Plan { need, has_text: run.best >= 3 })
+    Ok(Plan { need: row(&hir).need(), has_text: run.best >= 3 })
 }
 
 pub(crate) fn grams(bytes: &[u8]) -> Vec<u32> {
@@ -87,11 +84,16 @@ fn members(class: &Class) -> Option<Vec<Vec<u8>>> {
     })
 }
 
+/// Bytes that are not UTF-8 are read as U+FFFD: the index has other groups there.
+fn can_be_unreadable(texts: &[Vec<u8>]) -> bool {
+    texts.iter().any(|t| t.windows(3).any(|w| w == "\u{FFFD}".as_bytes()))
+}
+
 fn row(hir: &Hir) -> Row {
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => Row::default(),
-        HirKind::Literal(l) => Row::of(vec![l.0.to_vec()]),
-        HirKind::Class(c) => members(c).map_or_else(|| Row::anything(Need::Nothing), Row::of),
+        HirKind::Literal(l) => Row::known(vec![l.0.to_vec()]),
+        HirKind::Class(c) => members(c).map_or_else(|| Row::anything(Need::Nothing), Row::known),
         HirKind::Capture(c) => row(&c.sub),
         HirKind::Repetition(r) => {
             if r.max == Some(0) {
@@ -160,6 +162,10 @@ impl Default for Row {
 impl Row {
     fn of(texts: Vec<Vec<u8>>) -> Self {
         Row { texts, start: None, needs: Vec::new() }
+    }
+
+    fn known(texts: Vec<Vec<u8>>) -> Self {
+        if can_be_unreadable(&texts) { Row::anything(Need::Nothing) } else { Row::of(texts) }
     }
 
     fn anything(need: Need) -> Self {

@@ -22,6 +22,9 @@ struct Manifest {
     /// Not in version 1.
     #[serde(default)]
     build: String,
+    /// The sizes of the docs, the texts and the postings file. Not in version 1.
+    #[serde(default)]
+    bytes: [u64; 3],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,7 +71,7 @@ fn doc_file(dir: &Path, id: u32) -> PathBuf {
 }
 
 fn named<T>(path: &Path, act: impl FnOnce(&Path) -> std::io::Result<T>) -> Result<T, IndexError> {
-    act(path).map_err(|e| IndexError::Other(format!("read {}: {e}", path.display())))
+    act(path).map_err(|e| std::io::Error::new(e.kind(), format!("read {}: {e}", path.display())).into())
 }
 
 fn parsed<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, IndexError> {
@@ -107,56 +110,114 @@ fn files(build: &str) -> Files {
     }
 }
 
-/// A file of an index, of any build or of version 1.
-fn is_ours(name: &str) -> bool {
-    let between = |start: &str, end: &str| {
-        name.strip_prefix(start)
-            .and_then(|rest| rest.strip_suffix(end))
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
-    };
+/// The build in the name of one of its files.
+fn build_of(name: &str) -> Option<&str> {
+    let between = |start, end| name.strip_prefix(start)?.strip_suffix(end);
+    let build: &str = between("docs-", ".json")
+        .or_else(|| between("texts-", ".bin"))
+        .or_else(|| between("postings-", ".bin"))?;
+    let (time, process) = build.split_once('-')?;
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex(time) && hex(process)).then_some(build)
+}
+
+fn is_version_1(name: &str) -> bool {
+    let id = name.strip_prefix("doc_").and_then(|rest| rest.strip_suffix(".bin"));
     ["docs.json", "postings.bin"].contains(&name)
-        || between("doc_", ".bin")
-        || between("docs-", ".json")
-        || between("texts-", ".bin")
-        || between("postings-", ".bin")
+        || id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a build was begun so long ago that nobody is still writing it.
+fn is_abandoned(build: &str, now: u128) -> bool {
+    let begun = build.split_once('-').and_then(|(time, _)| u128::from_str_radix(time, 16).ok());
+    begun.is_some_and(|begun| now.saturating_sub(begun) > A_DAY)
+}
+
+const A_DAY: u128 = 24 * 60 * 60 * 1_000_000_000;
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Writes a file so that it is on the disk before the manifest names it.
+fn written(path: &Path, fill: impl FnOnce(&mut BufWriter<File>) -> Result<(), IndexError>) -> Result<u64, IndexError> {
+    let mut out = BufWriter::new(File::create(path)?);
+    fill(&mut out)?;
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    Ok(file.metadata()?.len())
+}
+
+/// An error if a file of the build is not there or was cut: a search in a part
+/// of the lists would leave out files without a word.
+fn check_sizes(dir: &Path, manifest: &Manifest) -> Result<(), IndexError> {
+    let files = files(&manifest.build);
+    for (name, bytes) in [&files.docs, &files.texts, &files.postings].into_iter().zip(manifest.bytes) {
+        let path = dir.join(name);
+        let size = named(&path, |p| std::fs::metadata(p))?.len();
+        if size != bytes {
+            return Err(IndexError::Other(format!("{} has {size} bytes, not {bytes}", path.display())));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dir` has an index of the current version with all its files.
+pub fn is_current(dir: &Path) -> bool {
+    manifest(dir).is_ok_and(|m| m.version == INDEX_VERSION && check_sizes(dir, &m).is_ok())
 }
 
 impl TrigramIndex {
     pub fn save(&self, dir: &Path) -> Result<(), IndexError> {
         std::fs::create_dir_all(dir)?;
         let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let build = format!("{:x}-{:x}", since_1970.map_or(0, |t| t.as_nanos()), std::process::id());
+        let now = since_1970.map_or(0, |t| t.as_nanos());
+        let build = format!("{now:x}-{:x}", std::process::id());
         let files = files(&build);
 
         let mut docs: Vec<&StoredDoc> = self.docs.values().collect();
         docs.sort_unstable_by_key(|d| d.meta.id);
         let mut rows = Vec::with_capacity(docs.len());
-        let mut texts = BufWriter::new(File::create(dir.join(&files.texts))?);
-        for doc in docs {
-            let text = self.texts.read(doc.meta.id, &doc.text)?;
-            texts.write_all(&text)?;
-            rows.push(SavedDoc { meta: doc.meta.clone(), len: text.len() as u32 });
-        }
-        texts.flush()?;
-        std::fs::write(dir.join(&files.docs), serde_json::to_vec(&rows)?)?;
-        let mut postings = BufWriter::new(File::create(dir.join(&files.postings))?);
-        self.postings.write(&mut postings, |id| self.docs.contains_key(&id))?;
-        postings.flush()?;
+        let texts = written(&dir.join(&files.texts), |out| {
+            for doc in docs {
+                let text = self.texts.read(doc.meta.id, &doc.text)?;
+                out.write_all(&text)?;
+                rows.push(SavedDoc { meta: doc.meta.clone(), len: text.len() as u32 });
+            }
+            Ok(())
+        })?;
+        let docs = written(&dir.join(&files.docs), |out| Ok(serde_json::to_writer(out, &rows)?))?;
+        let postings = written(&dir.join(&files.postings), |out| {
+            self.postings.write(out, |id| self.docs.contains_key(&id))
+        })?;
 
-        let manifest = Manifest { version: INDEX_VERSION, docs: rows.len(), build };
-        let new = dir.join("manifest.json.new");
-        std::fs::write(&new, serde_json::to_vec(&manifest)?)?;
+        let new = dir.join(format!("manifest-{build}.json.new"));
+        let named = Manifest { version: INDEX_VERSION, docs: rows.len(), build, bytes: [docs, texts, postings] };
+        written(&new, |out| Ok(serde_json::to_writer(out, &named)?))?;
+        let before = manifest(dir).ok();
         std::fs::rename(&new, dir.join("manifest.json"))?;
+        self.clean(dir, &named, before, now)
+    }
 
-        // This index still reads the files of version 1 it was loaded from.
-        if !matches!(&self.texts, Texts::Folder(from) if from == dir) {
-            let current = [files.docs, files.texts, files.postings];
-            for entry in std::fs::read_dir(dir)?.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if is_ours(&name) && !current.contains(&name) {
-                    // Another program can have it open; the next save tries again.
-                    let _ = std::fs::remove_file(entry.path());
+    /// Removes the build that was replaced and what an older crash left. A
+    /// build that another program is writing now stays.
+    fn clean(&self, dir: &Path, current: &Manifest, before: Option<Manifest>, now: u128) -> Result<(), IndexError> {
+        // A program that has version 1 open reads its files at each search, so
+        // they stay until the save after the one that replaced them.
+        let version_1 = before.as_ref().is_some_and(|m| m.version == INDEX_VERSION)
+            && !matches!(&self.texts, Texts::Folder(from) if same_folder(from, dir));
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let old = match build_of(&name) {
+                Some(build) => {
+                    build != current.build
+                        && (before.as_ref().is_some_and(|m| m.build == build) || is_abandoned(build, now))
                 }
+                None => version_1 && is_version_1(&name),
+            };
+            if old {
+                // Another program can have it open; it goes a day later.
+                let _ = std::fs::remove_file(entry.path());
             }
         }
         Ok(())
@@ -185,6 +246,7 @@ impl TrigramIndex {
         if manifest.version == 1 {
             return Self::load_version_1(dir);
         }
+        check_sizes(dir, manifest)?;
         let files = files(&manifest.build);
         let rows: Vec<SavedDoc> = parsed(&dir.join(&files.docs))?;
         let path = dir.join(&files.texts);
@@ -195,9 +257,8 @@ impl TrigramIndex {
             index.insert(meta, Text::Saved { at, len });
             at += len as u64;
         }
-        let size = named(&path, |_| texts.metadata())?.len();
-        if size != at || index.docs.len() != manifest.docs {
-            return Err(IndexError::Other(format!("{} has {size} bytes, not {at}", path.display())));
+        if at != manifest.bytes[1] || index.docs.len() != manifest.docs {
+            return Err(IndexError::Other(format!("{} is not of this list of files", path.display())));
         }
         index.texts = Texts::Packed(Mutex::new(texts));
         index.postings = Postings::read(named(&dir.join(&files.postings), |p| std::fs::read(p))?)?;

@@ -5,7 +5,7 @@
 //!
 //! Path convention (shared with oss-cli): the home directory is
 //! `OSS_SEARCH_HOME` when set (non-empty), else `~/.cache/oss-search`, and
-//! the built index lives at `<home>/index` (manifest version 1).
+//! the built index lives at `<home>/index`.
 //!
 //! Truthfulness rules mirror the live engine's:
 //! * local hits are attributed `backend=local_index` in both the result

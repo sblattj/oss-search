@@ -355,10 +355,13 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
     let whole_names: Vec<String> = ingested.iter().map(|name| whole_name(&home, name)).collect();
     let index_dir = home.join("index");
     let index_version = oss_index::saved_version(&index_dir);
-    let index_fresh = index_version == Some(oss_index::INDEX_VERSION)
+    let whole = oss_index::is_current(&index_dir);
+    let index_fresh = whole
         && state.index.as_ref().is_some_and(|ix| ix.repos == whole_names);
     if let Some(old) = index_version.filter(|v| *v != oss_index::INDEX_VERSION) {
         eprintln!("[index] the index has the old format {old}; building it again from the clones, which needs less memory to search");
+    } else if index_version.is_some() && !whole {
+        eprintln!("[index] a file of the index is missing or cut; building it again");
     }
     let index_docs;
     if index_fresh {
