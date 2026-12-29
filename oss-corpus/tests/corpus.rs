@@ -330,10 +330,46 @@ async fn a_replacement_that_was_stopped_is_put_right() {
     assert!(matches!(report.action, Some(SyncAction::Unchanged { .. })), "{:?}", report.action);
     assert_eq!(names_in(&repos), ["origin"]);
 
+    // Stopped while the files were written.
+    std::fs::remove_dir_all(root.join("work/origin")).unwrap();
+    std::fs::create_dir_all(root.join("work/origin.new-files")).unwrap();
+    std::fs::write(root.join("work/origin.new-files/half.rs"), "half").unwrap();
+    assert_eq!(sync().await.accepted, ["a.rs"]);
+    assert_eq!(names_in(&root.join("work")), ["origin"]);
+    assert_eq!(names_in(&root.join("work/origin")), ["a.rs"]);
+
     // Stopped while the old one was deleted.
     std::fs::create_dir_all(repos.join("origin.old-clone/.git")).unwrap();
     assert_eq!(sync().await.error, None);
     assert_eq!(names_in(&repos), ["origin"]);
+}
+
+/// Files of the old commit must not pass for those of the new one, wherever a
+/// sync that moves the clone stops.
+#[tokio::test]
+async fn a_sync_that_fails_after_the_move_leaves_no_old_files() {
+    for old in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        fixture_repo(&origin, &[("a.rs", "one\n")]);
+        let (url, root) = (file_url(&origin), tmp.path().join("corpus"));
+        let sync = || async { CloneCoordinator::new(&root).sync_repo(&url).await };
+        assert_eq!(sync().await.error, None);
+        if old {
+            std::fs::remove_dir_all(root.join("repos/origin")).unwrap();
+            old_clone(&url, &root.join("repos/origin"));
+        }
+        std::fs::write(origin.join("a.rs"), "two\n").unwrap();
+        git(&origin, &["commit", "-qam", "two"]);
+
+        // The files cannot be written: a file is where their folder goes.
+        let block = root.join("work/origin.new-files");
+        std::fs::write(&block, "x").unwrap();
+        assert!(sync().await.error.is_some());
+        std::fs::remove_file(&block).unwrap();
+        assert_eq!(sync().await.error, None);
+        assert_eq!(std::fs::read_to_string(root.join("work/origin/a.rs")).unwrap(), "two\n", "old {old}");
+    }
 }
 
 #[tokio::test]

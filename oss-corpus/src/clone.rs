@@ -214,7 +214,7 @@ fn beside(repo_dir: &Path, end: &str) -> PathBuf {
 
 /// Clones again from where the clone that is there came from. The old one is
 /// moved away whole, so that a stop at any point leaves one that works.
-async fn clone_again(repo_dir: &Path, branch: &str, tip: &str) -> Result<()> {
+async fn clone_again(repo_dir: &Path, work_dir: &Path, branch: &str, tip: &str) -> Result<()> {
     let (new, old) = (beside(repo_dir, NEW), beside(repo_dir, OLD));
     let url = run_git(Some(repo_dir), "config", &["config", "--get", "remote.origin.url"]).await?;
     clone(url.trim(), &new, &["--branch", branch]).await?;
@@ -222,13 +222,25 @@ async fn clone_again(repo_dir: &Path, branch: &str, tip: &str) -> Result<()> {
     if got.trim() != tip {
         tokio::fs::remove_dir_all(&new).await?;
         return Err(crate::Error::Git {
-            context: format!("{} is at another commit than expected, {tip}", url.trim()),
+            // Without the address: it can hold a password.
+            context: format!("the address of the clone is at another commit than expected, {tip}"),
             stderr: String::new(),
         });
     }
+    drop_files(work_dir).await?;
     tokio::fs::rename(repo_dir, &old).await?;
     tokio::fs::rename(&new, repo_dir).await?;
-    tokio::fs::remove_dir_all(&old).await?;
+    // What stays goes at the next sync.
+    let _ = tokio::fs::remove_dir_all(&old).await;
+    Ok(())
+}
+
+/// Before a clone moves to another commit: a sync that finds the clone current
+/// takes the files that are there for the files of that commit.
+async fn drop_files(work_dir: &Path) -> Result<()> {
+    if work_dir.exists() {
+        tokio::fs::remove_dir_all(work_dir).await?;
+    }
     Ok(())
 }
 
@@ -294,7 +306,7 @@ async fn update_existing(
         report.action = Some(SyncAction::Unchanged { tip: local_tip });
         if !work_dir.exists() || tokio::fs::read_dir(work_dir).await?.next_entry().await?.is_none() {
             if !has_all_files(repo_dir).await {
-                clone_again(repo_dir, &branch, &remote_tip).await?;
+                clone_again(repo_dir, work_dir, &branch, &remote_tip).await?;
             }
             materialize(repo_dir, work_dir, gate, report).await?;
         }
@@ -307,6 +319,7 @@ async fn update_existing(
             &["fetch", "--depth", "1", "origin", &remote_ref],
         )
         .await?;
+        drop_files(work_dir).await?;
         run_git(
             Some(repo_dir),
             "update-ref",
@@ -314,7 +327,7 @@ async fn update_existing(
         )
         .await?;
     } else {
-        clone_again(repo_dir, &branch, &remote_tip).await?;
+        clone_again(repo_dir, work_dir, &branch, &remote_tip).await?;
     }
     report.action = Some(SyncAction::Updated {
         old_tip: local_tip,
@@ -376,12 +389,14 @@ async fn materialize(
             path: path.to_string(),
         });
     }
-    if work_dir.exists() {
-        tokio::fs::remove_dir_all(work_dir).await?;
-    }
+    // Written beside it and moved there at the end, so that a stop leaves no
+    // folder with only some of the files.
+    let part = beside(work_dir, ".new-files");
+    drop_files(&part).await?;
     if pending.is_empty() {
-        return Ok(());
+        return drop_files(work_dir).await;
     }
+    tokio::fs::create_dir_all(&part).await?;
     let mut child = Command::new("git")
         .arg("cat-file")
         .arg("--batch")
@@ -426,7 +441,7 @@ async fn materialize(
                     }
                     match gate.check(&data) {
                         Ok(()) => {
-                            let target = work_dir.join(path);
+                            let target = part.join(path);
                             if let Some(parent) = target.parent() {
                                 let _ = tokio::fs::create_dir_all(parent).await;
                             }
@@ -466,6 +481,8 @@ async fn materialize(
             stderr: format!("exit status {status}"),
         });
     }
+    drop_files(work_dir).await?;
+    tokio::fs::rename(&part, work_dir).await?;
     Ok(())
 }
 
