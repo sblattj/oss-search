@@ -358,7 +358,7 @@ impl BackendClient for SourcegraphClient {
         )?;
         let mut req = self
             .client
-            .get()
+            .get()?
             .get(&url)
             .header("Accept", "text/event-stream");
         if let Some(token) = &self.token {

@@ -17,7 +17,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 
-use crate::http::{error_chain, header_value, make_client};
+use crate::http::{error_chain, header_value, make_client, MadeClient};
 
 /// Longest one page may take, redirects included.
 pub const PAGE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -130,7 +130,7 @@ impl RequestBudget {
 
 #[derive(Clone)]
 pub struct PageFetcher {
-    client: Arc<OnceLock<Client>>,
+    client: Arc<OnceLock<MadeClient>>,
     /// Hosts answered by a stand-in server, for tests. Every other host keeps
     /// every check; there is no switch that turns the checks off.
     stand_ins: Arc<HashMap<String, String>>,
@@ -151,8 +151,8 @@ impl PageFetcher {
 
     /// Its own client, never the one the services share: that one follows
     /// redirects and connects to private addresses.
-    fn client(&self) -> &Client {
-        self.client.get_or_init(|| {
+    fn client(&self) -> Result<&Client, PageError> {
+        let made = self.client.get_or_init(|| {
             make_client(
                 Client::builder()
                     .redirect(Policy::none())
@@ -160,7 +160,8 @@ impl PageFetcher {
                     .no_proxy()
                     .dns_resolver(Arc::new(PublicOnly)),
             )
-        })
+        });
+        made.as_ref().map_err(|e| PageError::Failed(e.clone()))
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -264,7 +265,7 @@ impl PageFetcher {
     }
 
     async fn send(&self, url: &str) -> Result<reqwest::Response, PageError> {
-        self.client()
+        self.client()?
             .get(url)
             .header("Accept", "text/markdown, text/plain;q=0.9, */*;q=0.1")
             .send()
