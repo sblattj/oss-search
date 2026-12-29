@@ -24,7 +24,7 @@ The newest heading's version must match the `[workspace.package]` version and
 
 - The local index needs about a twentieth of the memory. It keeps only file numbers for each group of three bytes, and reads a file when a search needs it. Before, every text and every position was held in memory.
 - The saved index has a new format, about a third of the size. An index from 0.8.0 or older still works and gives the same answers. The next `hotset build` makes it anew, and says so in one line.
-- A pattern without three bytes of literal text in a row (`ab`, `a.b`, `[a-z]+`) is still refused by the local index. The message now says why and what to add.
+- A pattern without three bytes of literal text in a row (`ab`, `a.b`, `[a-z]+`) is still refused by the local index. The message now says why and what to add. The error code is `invalid_value`; for some it was `engine_error`, with the advice to try again.
 - `hotset build` gets the files with the clone. It used to fetch them one by one afterwards. A clone made the old way is made anew when a sync finds that its project has changed, or has to read its files again.
 - Starting is faster: web clients are made when first needed, and one is shared by the services. crates.io and the reader for web pages keep their own, with their own rules for redirects.
 - The programs are smaller: oss-mcp is about half the size and oss-cli about a quarter smaller.

@@ -173,6 +173,8 @@ pub(crate) struct Inner {
     pub grep_app: McpGrepAppClient,
     pub sourcegraph: SourcegraphClient,
     pub raw_files: RawFileClient,
+    /// The one that the clients here share.
+    pub web: oss_facade::WebClient,
     pub github_content: GithubContentClient,
     pub npms: NpmsClient,
     pub ecosystems: EcosystemsClient,
@@ -194,8 +196,11 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    pub fn rt(&self) -> &tokio::runtime::Runtime {
-        self.runtime.as_ref().expect("runtime present until drop")
+    /// Runs a call to its end. The web client is made first: that blocks, and
+    /// inside the call it would count against the time limit of every source.
+    fn run<F: Future>(&self, call: F) -> F::Output {
+        self.web.make_ready();
+        self.runtime.as_ref().expect("runtime present until drop").block_on(call)
     }
 
     pub fn record(&self, tool: &str, statuses: Vec<BackendStatus>) {
@@ -301,6 +306,7 @@ impl LiveEngine {
                     .package_search
                     .then(|| package_search::Registries::new(&config, &ecosystems, &web)),
                 ecosystems,
+                web,
                 ranker: Ranker::new(repo_search::signal_weights()),
                 repo_search_deadline: config.repo_search_deadline,
                 code_search_wait: config.code_search_wait,
@@ -334,16 +340,12 @@ impl LiveEngine {
         params: &SearchCodeParams,
         cursor: &code_search::Cursor,
     ) -> Result<code_search::Group, ToolError> {
-        self.inner
-            .rt()
-            .block_on(code_search::group(&self.inner, params, cursor))
+        self.inner.run(code_search::group(&self.inner, params, cursor))
     }
 
     /// Finds the matching lines the sources did not send, for a page of rows.
     pub(crate) fn look_up_lines(&self, rows: &mut [serde_json::Value], params: &SearchCodeParams) {
-        self.inner
-            .rt()
-            .block_on(evidence::look_up(&self.inner.raw_files, rows, params.mode))
+        self.inner.run(evidence::look_up(&self.inner.raw_files, rows, params.mode))
     }
 }
 
@@ -385,42 +387,46 @@ impl SearchEngine for LiveEngine {
     }
 
     fn search_repos(&self, params: &SearchReposParams) -> Result<EngineOutput, ToolError> {
-        self.inner
-            .rt()
-            .block_on(repo_search::run(&self.inner, params))
+        if let Some(registries) = &self.inner.registries {
+            registries.make_ready();
+        }
+        self.inner.run(repo_search::run(&self.inner, params))
     }
 
     fn search_code(&self, params: &SearchCodeParams) -> Result<EngineOutput, ToolError> {
-        self.inner
-            .rt()
-            .block_on(code_search::run(&self.inner, params))
+        self.inner.run(code_search::run(&self.inner, params))
     }
 
     fn repo_profile(&self, params: &RepoProfileParams) -> Result<EngineOutput, ToolError> {
-        self.inner
-            .rt()
-            .block_on(profile::run(&self.inner, params))
+        self.inner.run(profile::run(&self.inner, params))
     }
 
     fn repo_tree(&self, params: &RepoTreeParams) -> Result<EngineOutput, ToolError> {
-        self.inner
-            .rt()
-            .block_on(content::run_tree(&self.inner, params))
+        self.inner.run(content::run_tree(&self.inner, params))
     }
 
     fn fetch_file(&self, params: &FetchFileParams) -> Result<EngineOutput, ToolError> {
-        self.inner
-            .rt()
-            .block_on(content::run_file(&self.inner, params))
+        self.inner.run(content::run_file(&self.inner, params))
     }
 
     fn fetch_docs(&self, params: &FetchDocsParams) -> Result<EngineOutput, ToolError> {
-        self.inner
-            .rt()
-            .block_on(docs::run(&self.inner, params))
+        self.inner.run(docs::run(&self.inner, params))
     }
 
     fn guide(&self, _params: &GuideParams) -> Result<EngineOutput, ToolError> {
         Ok(EngineOutput::complete(vec![guide::guide_document()]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Else a slow start of the client looks like services that do not answer.
+    #[test]
+    fn the_web_client_is_made_before_any_time_limit_starts() {
+        let inner = LiveEngine::with_config(LiveEngineConfig::all_at("http://127.0.0.1:9".to_string())).inner.clone();
+        assert!(!inner.web.is_ready(), "at the start");
+        assert!(inner.run(async { inner.web.is_ready() }), "when a call begins");
     }
 }

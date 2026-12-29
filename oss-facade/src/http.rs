@@ -50,6 +50,18 @@ pub struct WebClient {
 }
 
 impl WebClient {
+    /// Makes the client now. Making it blocks, for seconds on a busy machine,
+    /// so do this before the time limit of a request starts. A failure is
+    /// told by the request.
+    pub fn make_ready(&self) {
+        let _ = self.get();
+    }
+
+    #[doc(hidden)]
+    pub fn is_ready(&self) -> bool {
+        self.made.0.lock().is_ok_and(|made| made.is_some())
+    }
+
     pub(crate) fn get(&self) -> Result<Client> {
         let redirects = || if self.no_redirects { Policy::none() } else { Policy::default() };
         self.made.get(|| Client::builder().redirect(redirects())).map_err(FacadeError::Transport)
@@ -86,6 +98,11 @@ impl Http {
     /// The same time limit on a client that others use too.
     pub fn sharing(&self, client: &WebClient) -> Self {
         Self { client: client.clone(), timeout: self.timeout }
+    }
+
+    /// See [`WebClient::make_ready`].
+    pub fn make_ready(&self) {
+        self.client.make_ready();
     }
 
     /// The same client with another time limit per request.

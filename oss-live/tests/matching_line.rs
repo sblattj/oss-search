@@ -645,8 +645,11 @@ async fn source_that_hangs_is_named_and_not_waited_for() {
         grep(&server, answer("grep.app", grep_answer("Repository: acme/two\nPath: 2.rs\n--- Snippet 1 (Line 3) ---\nspawn_zorb spawn_blarg\n"))).await;
         sourcegraph(&server, answer("sourcegraph", sourcegraph_match("acme/three", "3.rs", "spawn_zorb spawn_blarg", 0))).await;
 
-        // Not timed: building the engine takes seconds on a busy machine.
+        // Not timed: building the engine, and its web client at the first
+        // call, takes seconds on a busy machine.
         let engine = live(&server).await;
+        let first = engine.clone();
+        let _ = tokio::task::spawn_blocking(move || call_tool(&*first, "oss_repo_tree", Some(json!({"repo": "acme/none"})))).await.unwrap();
         let start = Instant::now();
         let out = ask(&engine, json!({"probes": ["spawn_zorb", "spawn_blarg"]})).await.unwrap();
         let took = start.elapsed();

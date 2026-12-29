@@ -99,6 +99,10 @@ pub(crate) struct Registries {
 }
 
 impl Registries {
+    pub fn make_ready(&self) {
+        self.crates_io.make_ready();
+    }
+
     pub fn new(config: &LiveEngineConfig, ecosystems: &EcosystemsClient, web: &oss_facade::WebClient) -> Self {
         let spacing = if config.uncapped_limiters { Duration::ZERO } else { CRATES_IO_SPACING };
         Self {

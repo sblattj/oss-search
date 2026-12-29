@@ -46,6 +46,11 @@ struct Row {
 }
 
 impl CratesIoClient {
+    /// Makes its web client, before the time limit of a search starts.
+    pub fn make_ready(&self) {
+        self.http.make_ready();
+    }
+
     pub fn with_base(base: impl Into<String>, spacing: Duration) -> Self {
         Self {
             http: Http::without_redirects(PACKAGE_TIMEOUT),
