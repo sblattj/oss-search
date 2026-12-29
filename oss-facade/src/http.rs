@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderMap;
@@ -17,33 +17,42 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 #[doc(hidden)]
 pub static CLIENTS_MADE: AtomicUsize = AtomicUsize::new(0);
 
-/// A client, or why there is none: certificates that cannot be read, say.
-pub(crate) type MadeClient = std::result::Result<Client, String>;
+/// A web client made at the first request, and again after a failure.
+#[derive(Clone, Default)]
+pub(crate) struct Lazy(Arc<Mutex<Option<Client>>>);
+
+impl Lazy {
+    /// The error says why there is none: certificates that cannot be read, say.
+    pub fn get(&self, new: impl FnOnce() -> reqwest::ClientBuilder) -> std::result::Result<Client, String> {
+        let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = &*made {
+            return Ok(client.clone());
+        }
+        let client = make_client(new()).map_err(|e| format!("no web client: {}", error_chain(&e)))?;
+        Ok(made.insert(client).clone())
+    }
+}
 
 /// Makes `made` into a client. Reading the system's certificates makes this
 /// slow (about 0.1 s on macOS), so it is done once, when first needed.
-pub(crate) fn make_client(made: reqwest::ClientBuilder) -> MadeClient {
+fn make_client(made: reqwest::ClientBuilder) -> reqwest::Result<Client> {
     CLIENTS_MADE.fetch_add(1, Ordering::Relaxed);
     made.user_agent(concat!("oss-facade/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| format!("no web client: {}", error_chain(&e)))
 }
 
 /// The web client that the services share, made at the first request. It
 /// belongs to the async runtime of that request: do not share it between two.
 #[derive(Clone, Default)]
 pub struct WebClient {
-    made: Arc<OnceLock<MadeClient>>,
+    made: Lazy,
     no_redirects: bool,
 }
 
 impl WebClient {
-    pub(crate) fn get(&self) -> Result<&Client> {
-        let made = self.made.get_or_init(|| {
-            let redirects = if self.no_redirects { Policy::none() } else { Policy::default() };
-            make_client(Client::builder().redirect(redirects))
-        });
-        made.as_ref().map_err(|e| FacadeError::Transport(e.clone()))
+    pub(crate) fn get(&self) -> Result<Client> {
+        let redirects = || if self.no_redirects { Policy::none() } else { Policy::default() };
+        self.made.get(|| Client::builder().redirect(redirects())).map_err(FacadeError::Transport)
     }
 }
 
@@ -349,6 +358,15 @@ mod tests {
 
     fn real_now_secs() -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    #[test]
+    fn a_client_that_could_not_be_made_is_made_later() {
+        let lazy = Lazy::default();
+        let error = lazy.get(|| Client::builder().user_agent("no\nheader")).unwrap_err();
+        assert!(error.starts_with("no web client: "), "{error}");
+        assert!(lazy.get(Client::builder).is_ok());
+        lazy.get(|| panic!("made twice")).unwrap();
     }
 
     #[tokio::test]

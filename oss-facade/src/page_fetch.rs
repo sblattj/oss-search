@@ -10,14 +10,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 
-use crate::http::{error_chain, header_value, make_client, MadeClient};
+use crate::http::{error_chain, header_value, Lazy};
 
 /// Longest one page may take, redirects included.
 pub const PAGE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -130,7 +130,7 @@ impl RequestBudget {
 
 #[derive(Clone)]
 pub struct PageFetcher {
-    client: Arc<OnceLock<MadeClient>>,
+    client: Lazy,
     /// Hosts answered by a stand-in server, for tests. Every other host keeps
     /// every check; there is no switch that turns the checks off.
     stand_ins: Arc<HashMap<String, String>>,
@@ -146,22 +146,20 @@ impl Default for PageFetcher {
 impl PageFetcher {
     /// `stand_ins` maps a host name to the base address that answers for it.
     pub fn with_stand_ins(stand_ins: HashMap<String, String>) -> Self {
-        Self { client: Arc::default(), stand_ins: Arc::new(stand_ins), timeout: PAGE_TIMEOUT }
+        Self { client: Lazy::default(), stand_ins: Arc::new(stand_ins), timeout: PAGE_TIMEOUT }
     }
 
     /// Its own client, never the one the services share: that one follows
     /// redirects and connects to private addresses.
-    fn client(&self) -> Result<&Client, PageError> {
-        let made = self.client.get_or_init(|| {
-            make_client(
-                Client::builder()
-                    .redirect(Policy::none())
-                    // A proxy would resolve the name itself, past the address check.
-                    .no_proxy()
-                    .dns_resolver(Arc::new(PublicOnly)),
-            )
-        });
-        made.as_ref().map_err(|e| PageError::Failed(e.clone()))
+    fn client(&self) -> Result<Client, PageError> {
+        let new = || {
+            Client::builder()
+                .redirect(Policy::none())
+                // A proxy would resolve the name itself, past the address check.
+                .no_proxy()
+                .dns_resolver(Arc::new(PublicOnly))
+        };
+        self.client.get(new).map_err(PageError::Failed)
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
