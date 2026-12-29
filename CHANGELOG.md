@@ -15,7 +15,7 @@ The newest heading's version must match the `[workspace.package]` version and
 
 - The local index left out files that match, without a warning, for patterns with `|`, `(?i)`, optional parts (`colou?r`, `(foo)?bar`), counted repeats (`abc{2,3}`), `(?s)` and `(?x)`. It also did so for some letters in any-case searches, such as `ß`. It now works out from the parsed pattern what a file must contain, and reads every file that could match.
 - The local index left out files that are not all UTF-8. They are now searched as they are shown, with `U+FFFD` for the bytes that cannot be read.
-- `hotset build`: when a sync was stopped while it wrote the files of a repository, the next one could take the files that were there for all of them. They now come into place together. Files that could not be written are named.
+- `hotset build`: when a sync was stopped while it wrote the files of a repository, the next one could take the files that were there for all of them. They now come into place together. A full disk fails the sync, and the number of files left out is printed.
 - With `--live`, a probe that only the local index cannot look up (`/[a-f0-9]{128}/`) is still sent to the other sources, and `backend_status` says why the index did not answer.
 - An invalid pattern gives the regex error. For some, the local index said "not indexable".
 
@@ -24,12 +24,12 @@ The newest heading's version must match the `[workspace.package]` version and
 - The local index needs about a twentieth of the memory. It keeps only file numbers for each group of three bytes, and reads a file when a search needs it. Before, every text and every position was held in memory.
 - The saved index has a new format, about a third of the size. An index from 0.8.0 or older still works and gives the same answers. The next `hotset build` makes it anew, and says so in one line.
 - A pattern without three bytes of literal text in a row (`ab`, `a.b`, `[a-z]+`) is still refused by the local index. The message now says why and what to add.
-- `hotset build` gets the files with the clone. It used to fetch them one by one afterwards. A clone made the old way is made anew when its project has changed or its files are read again.
+- `hotset build` gets the files with the clone. It used to fetch them one by one afterwards. A clone made the old way is made anew when a sync finds that its project has changed, or has to read its files again.
 - Starting is faster: web clients are made when first needed, and one is shared by the services. crates.io and the reader for web pages keep their own, with their own rules for redirects.
 - The programs are smaller: oss-mcp is about half the size and oss-cli about a quarter smaller.
-- An index with a missing or cut file does not load, and the next `hotset build` makes it again. It used to say the index was up to date.
+- An index in the new format with a missing or cut file does not load, and the next `hotset build` makes it again. It used to say the index was up to date.
 - Library API: `oss_index` answers patterns such as `a{3}`, `sk?ip` and `\x41\x42\x43`, which it used to refuse. The tools still ask for three characters of literal text.
-- Library API: `oss_index::TrigramIndex` has `text(id)`, `docs()` gives an iterator, and `saved_version`, `is_current` and `INDEX_VERSION` are new. `oss_facade` has `WebClient`, and its clients have `sharing`, to use one web client for several services.
+- Library API: `oss_index::TrigramIndex` has `text(id)`, `docs()` gives an iterator, and `saved_version`, `is_current` and `INDEX_VERSION` are new. `oss_facade` has `WebClient`, and most of its clients have `sharing`, to use one web client for several services.
 
 ### Removed
 

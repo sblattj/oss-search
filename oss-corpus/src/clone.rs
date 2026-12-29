@@ -180,6 +180,8 @@ async fn sync_repo_inner(
         if let Some(parent) = repo_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        // Files of an earlier clone that is gone.
+        drop_files(work_dir).await?;
         clone(url, repo_dir, &[]).await?;
         report.action = Some(SyncAction::Cloned);
         materialize(repo_dir, work_dir, gate, report).await
@@ -442,11 +444,12 @@ async fn materialize(
                     match gate.check(&data) {
                         Ok(()) => {
                             let target = part.join(path);
-                            if let Some(parent) = target.parent() {
-                                let _ = tokio::fs::create_dir_all(parent).await;
-                            }
-                            match tokio::fs::write(&target, &data).await {
+                            match write_file(&target, &data).await {
                                 Ok(()) => report.accepted.push(path.clone()),
+                                Err(e) if concerns_every_file(&e) => {
+                                    failure = Some(e.into());
+                                    break;
+                                }
                                 Err(e) => report.errors.push(format!("write {path}: {e}")),
                             }
                         }
@@ -471,10 +474,12 @@ async fn materialize(
         }
     }
     drop(stdin);
-    let status = child.wait().await?;
     if let Some(e) = failure {
+        // It may still wait for someone to read the files it was asked for.
+        let _ = child.kill().await;
         return Err(e);
     }
+    let status = child.wait().await?;
     if !status.success() {
         return Err(crate::Error::Git {
             context: "cat-file --batch".into(),
@@ -484,6 +489,22 @@ async fn materialize(
     drop_files(work_dir).await?;
     tokio::fs::rename(&part, work_dir).await?;
     Ok(())
+}
+
+async fn write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(target, data).await
+}
+
+/// A full disk is not about one file: the sync has failed and is to be done
+/// again. A name that this disk cannot hold leaves out that file only.
+fn concerns_every_file(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    // 5, 23 and 24: the disk does not answer, too many open files.
+    matches!(e.kind(), StorageFull | QuotaExceeded | ReadOnlyFilesystem | PermissionDenied)
+        || matches!(e.raw_os_error(), Some(5 | 23 | 24))
 }
 
 async fn read_frame(
@@ -511,6 +532,17 @@ async fn read_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_fails_the_sync_and_a_bad_name_does_not() {
+        let e = std::io::Error::from_raw_os_error;
+        for code in [28, 13, 30, 5, 24] {
+            assert!(concerns_every_file(&e(code)), "{code}");
+        }
+        for code in [2, 17, 20, 21, 22, 36, 63, 84, 92] {
+            assert!(!concerns_every_file(&e(code)), "{code}");
+        }
+    }
 
     #[test]
     fn repo_name_extraction() {
