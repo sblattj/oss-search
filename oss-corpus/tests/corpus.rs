@@ -436,3 +436,19 @@ fn ingest_worktree_walks_nested_tree_in_sorted_order() {
     let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, vec!["a/b.txt", "a/b2.txt", "z.txt"]);
 }
+
+#[tokio::test]
+async fn an_address_without_a_name_touches_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    fixture_repo(&origin, &[("a.rs", "one\n")]);
+    let root = tmp.path().join("corpus");
+    let coordinator = CloneCoordinator::new(&root);
+    assert_eq!(coordinator.sync_repo(&file_url(&origin)).await.error, None);
+    for end in ["..", ".", ".git", "...git", "../"] {
+        let report = coordinator.sync_repo(&format!("file:///{end}")).await;
+        assert!(report.error.is_some_and(|e| e.contains("name of a repository")), "{end:?}");
+        assert!(root.join("work/origin/a.rs").is_file(), "{end:?}");
+        assert!(root.join("repos/origin/.git").is_dir(), "{end:?}");
+    }
+}

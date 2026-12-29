@@ -499,7 +499,7 @@ fn resolve_specs(args: &HotsetBuildArgs) -> Result<Vec<RepoSpec>, String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let add = |url: String, specs: &mut Vec<RepoSpec>, seen: &mut BTreeSet<String>| -> Result<(), String> {
         let name = repo_name_from_url(&url);
-        if name.is_empty() {
+        if matches!(name.as_str(), "" | "." | "..") {
             return Err(format!("cannot derive a repo name from {url:?}"));
         }
         if seen.insert(name.clone()) {

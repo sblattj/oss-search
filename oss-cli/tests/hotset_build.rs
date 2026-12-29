@@ -303,3 +303,19 @@ fn hotset_build_rejects_repoless_invocation() {
         .expect("run oss-cli hotset build");
     assert_eq!(out.status.code(), Some(2), "clap should reject missing --repos");
 }
+
+#[test]
+fn an_address_without_a_name_leaves_the_home_as_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (url_a, _) = fixtures(tmp.path());
+    let home = tmp.path().join("home");
+    assert_eq!(build(&home, &url_a, &["--no-semantic"]).code, Some(0));
+    for repos in ["..", ".", "./", "a/.."] {
+        let run = build(&home, repos, &["--no-semantic"]);
+        assert_ne!(run.code, Some(0), "{repos}");
+        assert!(run.stderr.contains("cannot derive a repo name"), "{repos}: {}", run.stderr);
+        for left in ["work/fx-alpha/src/lib.rs", "repos/fx-alpha/.git", "index/manifest.json", "hotset-state.json"] {
+            assert!(home.join(left).exists(), "{repos}: {left} is gone");
+        }
+    }
+}

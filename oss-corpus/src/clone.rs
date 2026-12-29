@@ -150,6 +150,13 @@ async fn run_git(dir: Option<&Path>, context: &str, args: &[&str]) -> Result<Str
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `..`, `.` and nothing would name the folder with everything in it, and what
+/// is there is deleted before a clone.
+fn names_one_folder(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 async fn sync_repo(root: PathBuf, gate: AdmissionGate, url: String) -> RepoCloneReport {
     let repo = repo_name_from_url(&url);
     let mut report = RepoCloneReport {
@@ -157,6 +164,10 @@ async fn sync_repo(root: PathBuf, gate: AdmissionGate, url: String) -> RepoClone
         repo: repo.clone(),
         ..Default::default()
     };
+    if !names_one_folder(&repo) {
+        report.error = Some(format!("the address does not end in the name of a repository: {repo:?}"));
+        return report;
+    }
     let repo_dir = root.join("repos").join(&repo);
     let work_dir = root.join("work").join(&repo);
     let result = sync_repo_inner(&repo_dir, &work_dir, &url, &gate, &mut report).await;
@@ -502,9 +513,12 @@ async fn write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
 /// again. A name that this disk cannot hold leaves out that file only.
 fn concerns_every_file(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
-    // 5, 23 and 24: the disk does not answer, too many open files.
-    matches!(e.kind(), StorageFull | QuotaExceeded | ReadOnlyFilesystem | PermissionDenied)
-        || matches!(e.raw_os_error(), Some(5 | 23 | 24))
+    // By number: the disk does not answer (5) or is gone (6, 19), too many
+    // open files (23, 24).
+    matches!(
+        e.kind(),
+        StorageFull | QuotaExceeded | ReadOnlyFilesystem | PermissionDenied | OutOfMemory | StaleNetworkFileHandle | TimedOut
+    ) || matches!(e.raw_os_error(), Some(5 | 6 | 19 | 23 | 24))
 }
 
 async fn read_frame(
@@ -536,7 +550,7 @@ mod tests {
     #[test]
     fn a_full_disk_fails_the_sync_and_a_bad_name_does_not() {
         let e = std::io::Error::from_raw_os_error;
-        for code in [28, 13, 30, 5, 24] {
+        for code in [28, 13, 30, 5, 6, 12, 19, 24] {
             assert!(concerns_every_file(&e(code)), "{code}");
         }
         for code in [2, 17, 20, 21, 22, 36, 63, 84, 92] {
