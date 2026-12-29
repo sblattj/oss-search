@@ -134,9 +134,7 @@ fn alternation_bomb(with_literal: bool) -> String {
 #[test]
 fn redos_alternation_bomb_10kb_bounded() {
     let idx = redos_index();
-    // Bomb without an explicit trailing literal: the last alternation arm
-    // still leaks a depth-0 literal run past the closing paren (extract_
-    // literal_runs quirk), so this ALSO runs the full engine — 10KB of
+    // Every arm has the same text, so the filter needs `aaaa` and 10KB of
     // alternation must compile and execute within the bound.
     let start = std::time::Instant::now();
     let out = idx

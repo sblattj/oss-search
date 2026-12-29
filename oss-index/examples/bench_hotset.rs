@@ -118,7 +118,7 @@ fn main() {
         .into();
     let index_dir = root.join("index");
     assert!(
-        index_dir.join("docs.json").exists(),
+        index_dir.join("manifest.json").exists(),
         "index not built: run `cargo run --release -p oss-index --example index_hotset` first"
     );
 

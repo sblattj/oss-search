@@ -45,7 +45,7 @@ fn hotset_dirs() -> Option<(PathBuf, PathBuf)> {
             &manifest_parent.join("data/corpus/index"),
         ),
     ] {
-        if sem.join("vectors.ossv").exists() && idx.join("docs.json").exists() {
+        if sem.join("vectors.ossv").exists() && idx.join("manifest.json").exists() {
             return Some((sem.to_path_buf(), idx.to_path_buf()));
         }
     }

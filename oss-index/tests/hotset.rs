@@ -110,8 +110,8 @@ fn real_corpus_update_doc_reindexes_exactly_one_file() {
         "update replaces, not appends"
     );
 
-    // Postings bound: removal touches each DISTINCT old trigram once;
-    // insertion touches every new trigram OCCURRENCE. Two-sided check.
+    // Postings bound: removal and insertion each touch a DISTINCT trigram
+    // once. Two-sided check.
     let old_distinct = gram_set(&original).len() as u64;
     let new_total = gram_count(&mutated);
     assert!(

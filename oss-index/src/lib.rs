@@ -1,8 +1,16 @@
+mod filter;
+mod postings;
+mod store;
+
+use filter::{grams, Need, Plan};
+use postings::Postings;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use store::Texts;
 use thiserror::Error;
+
+pub use store::{saved_version, INDEX_VERSION};
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -88,12 +96,15 @@ pub struct SearchOutcome {
 #[derive(Debug, Clone, Default)]
 pub struct UpdateStats {
     pub docs_reindexed: u64,
+    /// Lists that lost or got a file: one for each different three-byte group.
     pub postings_touched: u64,
 }
 
 pub const DEFAULT_MAX_RESULTS: usize = 50;
 pub const MAX_FILE_BYTES: usize = 1_048_576;
 const MAX_LINE_LEN: usize = 500;
+/// Files whose groups `build_parallel` has in memory at the same time.
+const BUILD_BATCH: usize = 512;
 
 #[derive(Debug, Clone, Default)]
 pub struct Filters {
@@ -177,115 +188,24 @@ pub fn admitted(path: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct Trigram(u32);
-
-fn trigrams_of(bytes: &[u8]) -> Vec<Trigram> {
-    let mut out = Vec::with_capacity(bytes.len().saturating_sub(2));
-    for w in bytes.windows(3) {
-        let v = (w[0] as u32) << 16 | (w[1] as u32) << 8 | w[2] as u32;
-        out.push(Trigram(v));
-    }
-    out
-}
-
-fn push_uvarint(buf: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            buf.push(b);
-            return;
-        }
-        buf.push(b | 0x80);
-    }
-}
-
-fn read_uvarint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut v: u64 = 0;
-    let mut shift = 0;
-    loop {
-        let b = *buf.get(*pos)?;
-        *pos += 1;
-        v |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Some(v);
-        }
-        shift += 7;
-        if shift > 63 {
-            return None;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct PostingList {
-    entries: BTreeMap<u32, Vec<u32>>,
-}
-
-impl PostingList {
-    fn add(&mut self, doc: u32, offset: u32) {
-        self.entries.entry(doc).or_default().push(offset);
-    }
-
-    fn remove_doc(&mut self, doc: u32) -> bool {
-        self.entries.remove(&doc).is_some()
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        push_uvarint(&mut buf, self.entries.len() as u64);
-        let mut last_doc = 0u32;
-        for (doc, offsets) in &self.entries {
-            push_uvarint(&mut buf, (*doc - last_doc) as u64);
-            last_doc = *doc;
-            push_uvarint(&mut buf, offsets.len() as u64);
-            let mut last_off = 0u32;
-            for off in offsets {
-                push_uvarint(&mut buf, (*off - last_off) as u64);
-                last_off = *off;
-            }
-        }
-        buf
-    }
-
-    fn decode(buf: &[u8]) -> Option<PostingList> {
-        let mut pos = 0usize;
-        let ndocs = read_uvarint(buf, &mut pos)?;
-        let mut entries = BTreeMap::new();
-        let mut last_doc = 0u32;
-        for _ in 0..ndocs {
-            let delta = read_uvarint(buf, &mut pos)?;
-            let doc = last_doc.checked_add(delta as u32)?;
-            last_doc = doc;
-            let noffs = read_uvarint(buf, &mut pos)?;
-            let mut offsets = Vec::with_capacity(noffs as usize);
-            let mut last_off = 0u32;
-            for _ in 0..noffs {
-                let d = read_uvarint(buf, &mut pos)?;
-                let off = last_off.checked_add(d as u32)?;
-                last_off = off;
-                offsets.push(off);
-            }
-            entries.insert(doc, offsets);
-        }
-        Some(PostingList { entries })
-    }
+#[derive(Debug, Clone)]
+enum Text {
+    Memory(Vec<u8>),
+    /// On disk, where `Texts` says.
+    Saved { at: u64, len: u32 },
 }
 
 #[derive(Debug, Clone)]
 struct StoredDoc {
     meta: DocMeta,
-    content: Vec<u8>,
-    ngrams: u32,
+    text: Text,
 }
-
-type ExtractedDoc = (usize, (String, String), Vec<u8>, Vec<(u32, u32)>);
 
 pub struct TrigramIndex {
     docs: HashMap<u32, StoredDoc>,
     key_to_id: HashMap<(String, String), u32>,
-    postings: HashMap<u32, PostingList>,
+    postings: Postings,
+    texts: Texts,
     next_id: u32,
 }
 
@@ -294,7 +214,8 @@ impl TrigramIndex {
         TrigramIndex {
             docs: HashMap::new(),
             key_to_id: HashMap::new(),
-            postings: HashMap::new(),
+            postings: Postings::default(),
+            texts: Texts::default(),
             next_id: 0,
         }
     }
@@ -314,36 +235,21 @@ impl TrigramIndex {
     where
         I: IntoIterator<Item = (String, String, Vec<u8>)>,
     {
-        let docs: Vec<(String, String, Vec<u8>)> = docs.into_iter().collect();
-        let extracted: Vec<ExtractedDoc> = docs
-            .into_par_iter()
-            .enumerate()
-            .map(|(i, (repo, path, bytes))| {
-                let grams = trigrams_of(&bytes);
-                let positioned: Vec<(u32, u32)> = grams
-                    .iter()
-                    .enumerate()
-                    .map(|(off, t)| (t.0, off as u32))
-                    .collect();
-                (i, (repo, path), bytes, positioned)
-            })
-            .collect();
         let mut idx = Self::in_memory();
-        for (_, (repo, path), bytes, positioned) in extracted {
-            if admitted(&path, &bytes).is_err() {
-                continue;
+        let mut docs = docs.into_iter().filter(|(_, path, bytes)| admitted(path, bytes).is_ok());
+        loop {
+            let batch: Vec<_> = docs.by_ref().take(BUILD_BATCH).collect();
+            if batch.is_empty() {
+                return Ok(idx);
             }
-            let id = idx.alloc_id(&repo, &path, bytes, 0);
-            let ngrams = positioned.len() as u32;
-            idx.docs.get_mut(&id).unwrap().ngrams = ngrams;
-            for (gram, off) in positioned {
-                idx.postings.entry(gram).or_default().add(id, off);
+            let found: Vec<Vec<u32>> = batch.par_iter().map(|(_, _, bytes)| grams(bytes)).collect();
+            for ((repo, path, bytes), grams) in batch.into_iter().zip(found) {
+                idx.insert_new(&repo, &path, bytes, &grams);
             }
         }
-        Ok(idx)
     }
 
-    fn alloc_id(&mut self, repo: &str, path: &str, content: Vec<u8>, ngrams: u32) -> u32 {
+    fn insert_new(&mut self, repo: &str, path: &str, bytes: Vec<u8>, grams: &[u32]) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         let meta = DocMeta {
@@ -354,14 +260,8 @@ impl TrigramIndex {
         };
         self.key_to_id
             .insert((repo.to_string(), path.to_string()), id);
-        self.docs.insert(
-            id,
-            StoredDoc {
-                meta,
-                content,
-                ngrams,
-            },
-        );
+        self.docs.insert(id, StoredDoc { meta, text: Text::Memory(bytes) });
+        self.postings.add(id, grams);
         id
     }
 
@@ -374,12 +274,8 @@ impl TrigramIndex {
         if admitted(path, &bytes).is_err() {
             return Ok(None);
         }
-        let grams = trigrams_of(&bytes);
-        let id = self.alloc_id(repo, path, bytes, grams.len() as u32);
-        for (off, t) in grams.iter().enumerate() {
-            self.postings.entry(t.0).or_default().add(id, off as u32);
-        }
-        Ok(Some(id))
+        let grams = grams(&bytes);
+        Ok(Some(self.insert_new(repo, path, bytes, &grams)))
     }
 
     pub fn update_doc(
@@ -390,57 +286,46 @@ impl TrigramIndex {
     ) -> Result<UpdateStats, IndexError> {
         let mut stats = UpdateStats::default();
         let key = (repo.to_string(), path.to_string());
-        if let Some(&old_id) = self.key_to_id.get(&key) {
-            stats.postings_touched += self.remove_doc_postings(old_id) as u64;
-            self.docs.remove(&old_id);
-            self.key_to_id.remove(&key);
+        if let Some(old_id) = self.key_to_id.remove(&key) {
+            stats.postings_touched += self.remove_doc(old_id);
             stats.docs_reindexed += 1;
         }
         if admitted(path, &bytes).is_ok() {
-            let grams = trigrams_of(&bytes);
-            let id = self.alloc_id(repo, path, bytes, grams.len() as u32);
-            for (off, t) in grams.iter().enumerate() {
-                self.postings.entry(t.0).or_default().add(id, off as u32);
-                stats.postings_touched += 1;
-            }
+            let grams = grams(&bytes);
+            self.insert_new(repo, path, bytes, &grams);
+            stats.postings_touched += grams.len() as u64;
         }
         Ok(stats)
     }
 
-    fn remove_doc_postings(&mut self, id: u32) -> usize {
-        let mut touched = 0;
-        let doc = match self.docs.get(&id) {
-            Some(d) => d,
-            None => return 0,
-        };
-        let grams: HashSet<u32> = trigrams_of(&doc.content).iter().map(|t| t.0).collect();
-        for gram in grams {
-            if let Some(pl) = self.postings.get_mut(&gram) {
-                if pl.remove_doc(id) {
-                    touched += 1;
-                }
-            }
-        }
+    /// Its id is never used again, so the lists can keep it until they are
+    /// saved: searches skip ids without a file.
+    fn remove_doc(&mut self, id: u32) -> u64 {
+        let touched = self.text(id).map_or(0, |text| grams(&text).len() as u64);
+        self.docs.remove(&id);
         touched
     }
 
     pub fn remove_repo(&mut self, repo: &str) -> UpdateStats {
-        let ids: Vec<u32> = self
-            .docs
-            .values()
-            .filter(|d| d.meta.repo == repo)
-            .map(|d| d.meta.id)
-            .collect();
+        let gone: Vec<DocMeta> = self.docs().filter(|d| d.repo == repo).cloned().collect();
         let mut stats = UpdateStats::default();
-        for id in ids {
-            stats.postings_touched += self.remove_doc_postings(id) as u64;
-            if let Some(d) = self.docs.remove(&id) {
-                self.key_to_id
-                    .remove(&(d.meta.repo.clone(), d.meta.path.clone()));
-                stats.docs_reindexed += 1;
-            }
+        for doc in gone {
+            stats.postings_touched += self.remove_doc(doc.id);
+            self.key_to_id.remove(&(doc.repo, doc.path));
+            stats.docs_reindexed += 1;
         }
         stats
+    }
+
+    /// Every file, in no order.
+    pub fn docs(&self) -> impl Iterator<Item = &DocMeta> {
+        self.docs.values().map(|d| &d.meta)
+    }
+
+    /// The text of a file as it was indexed.
+    pub fn text(&self, id: u32) -> Result<Vec<u8>, IndexError> {
+        let doc = self.docs.get(&id).ok_or_else(|| IndexError::Other(format!("no file {id}")))?;
+        self.texts.read(id, &doc.text)
     }
 
     pub fn doc_count(&self) -> usize {
@@ -488,22 +373,26 @@ impl TrigramIndex {
         max: usize,
         start: std::time::Instant,
     ) -> Result<SearchOutcome, IndexError> {
-        let required = extract_required_trigrams(regex_src);
-        if required.is_none() && !self.docs.is_empty() {
-            return Err(IndexError::NotIndexable(format!(
-                "pattern `{display_pattern}` yields no required trigram set"
-            )));
-        }
         let re_src = if case_insensitive {
             format!("(?i){regex_src}")
         } else {
             regex_src.to_string()
         };
         let re = regex::Regex::new(&re_src)?;
-
-        let candidate_ids: Vec<u32> = match &required {
-            Some(sets) => self.intersect_postings(&expand_case_variants(sets, case_insensitive)),
-            None => self.docs.keys().copied().collect(),
+        let Plan { need, has_text } = filter::plan(&re_src).map_err(IndexError::Other)?;
+        if need == Need::Nothing && !has_text && !self.docs.is_empty() {
+            return Err(IndexError::NotIndexable(format!(
+                "`{display_pattern}` has no 3 characters in a row to look up, and the index finds \
+                 files by groups of 3. Add a longer piece of literal text"
+            )));
+        }
+        let candidate_ids = match self.postings.files(&need)? {
+            Some(ids) => ids,
+            None => {
+                let mut every: Vec<u32> = self.docs.keys().copied().collect();
+                every.sort_unstable();
+                every
+            }
         };
 
         let mut results = Vec::new();
@@ -518,11 +407,10 @@ impl TrigramIndex {
                 continue;
             }
             scanned += 1;
-            let content = match std::str::from_utf8(&doc.content) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let matches = find_line_matches(&re, content);
+            // A file that is not all UTF-8 is searched too, as it is shown.
+            let content = String::from_utf8(self.texts.read(id, &doc.text)?)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let matches = find_line_matches(&re, &content);
             if matches.is_empty() {
                 continue;
             }
@@ -536,18 +424,12 @@ impl TrigramIndex {
                 score,
                 score_components,
             });
+            // The lines of files that will not be returned are not kept.
+            if results.len() >= max.saturating_mul(2).max(BUILD_BATCH) {
+                truncated |= keep_best(&mut results, max);
+            }
         }
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.repo.cmp(&b.repo))
-        });
-        if results.len() > max {
-            results.truncate(max);
-            truncated = true;
-        }
+        truncated |= keep_best(&mut results, max);
         Ok(SearchOutcome {
             results,
             truncated,
@@ -555,213 +437,20 @@ impl TrigramIndex {
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
-
-    fn intersect_postings(&self, sets: &[Vec<u32>]) -> Vec<u32> {
-        let mut acc: Option<HashSet<u32>> = None;
-        for alternatives in sets {
-            let mut ids: HashSet<u32> = HashSet::new();
-            for gram in alternatives {
-                if let Some(pl) = self.postings.get(gram) {
-                    ids.extend(pl.entries.keys().copied());
-                }
-            }
-            acc = Some(match acc {
-                None => ids,
-                Some(prev) => prev.intersection(&ids).copied().collect(),
-            });
-        }
-        let mut v: Vec<u32> = acc.unwrap_or_default().into_iter().collect();
-        v.sort_unstable();
-        v
-    }
-
-    pub fn save(&self, dir: &Path) -> Result<(), IndexError> {
-        std::fs::create_dir_all(dir)?;
-        let manifest = serde_json::json!({ "version": 1, "docs": self.docs.len() });
-        std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-        let mut meta_rows = Vec::new();
-        for doc in self.docs.values() {
-            meta_rows.push(doc.meta.clone());
-            let doc_path = dir.join(format!("doc_{}.bin", doc.meta.id));
-            std::fs::write(doc_path, &doc.content)?;
-        }
-        std::fs::write(dir.join("docs.json"), serde_json::to_vec(&meta_rows)?)?;
-        let mut posting_files = HashMap::new();
-        for (gram, pl) in &self.postings {
-            posting_files.insert(gram.to_string(), pl.encode());
-        }
-        let mut postings_bin = Vec::new();
-        push_uvarint(&mut postings_bin, posting_files.len() as u64);
-        for (gram, bytes) in &posting_files {
-            let g: u32 = gram
-                .parse()
-                .map_err(|e| IndexError::Other(format!("bad gram: {e}")))?;
-            push_uvarint(&mut postings_bin, g as u64);
-            push_uvarint(&mut postings_bin, bytes.len() as u64);
-            postings_bin.extend_from_slice(bytes);
-        }
-        std::fs::write(dir.join("postings.bin"), postings_bin)?;
-        Ok(())
-    }
-
-    pub fn load(dir: &Path) -> Result<Self, IndexError> {
-        let metas: Vec<DocMeta> = serde_json::from_slice(&std::fs::read(dir.join("docs.json"))?)?;
-        let mut docs = HashMap::new();
-        let mut key_to_id = HashMap::new();
-        let mut next_id = 0u32;
-        for meta in metas {
-            let content = std::fs::read(dir.join(format!("doc_{}.bin", meta.id)))?;
-            let ngrams = content.len().saturating_sub(2) as u32;
-            key_to_id.insert((meta.repo.clone(), meta.path.clone()), meta.id);
-            next_id = next_id.max(meta.id + 1);
-            docs.insert(
-                meta.id,
-                StoredDoc {
-                    meta,
-                    content,
-                    ngrams,
-                },
-            );
-        }
-        let postings_bin = std::fs::read(dir.join("postings.bin"))?;
-        let mut pos = 0usize;
-        let ngrams = read_uvarint(&postings_bin, &mut pos)
-            .ok_or_else(|| IndexError::Other("corrupt postings".into()))?;
-        let mut postings = HashMap::new();
-        for _ in 0..ngrams {
-            let gram = read_uvarint(&postings_bin, &mut pos)
-                .ok_or_else(|| IndexError::Other("corrupt postings".into()))?;
-            let len = read_uvarint(&postings_bin, &mut pos)
-                .ok_or_else(|| IndexError::Other("corrupt postings".into()))?;
-            let bytes = postings_bin
-                .get(pos..pos + len as usize)
-                .ok_or_else(|| IndexError::Other("corrupt postings".into()))?;
-            let pl = PostingList::decode(bytes)
-                .ok_or_else(|| IndexError::Other("corrupt posting list".into()))?;
-            postings.insert(gram as u32, pl);
-            pos += len as usize;
-        }
-        Ok(TrigramIndex {
-            docs,
-            key_to_id,
-            postings,
-            next_id,
-        })
-    }
 }
 
-fn extract_required_trigrams(regex_src: &str) -> Option<Vec<Vec<u32>>> {
-    let lits = extract_literal_runs(regex_src);
-    if lits.is_empty() {
-        return None;
-    }
-    let mut sets = Vec::new();
-    for run in lits {
-        let grams: Vec<u32> = trigrams_of(run.as_bytes()).iter().map(|t| t.0).collect();
-        if let Some(first) = grams.first() {
-            sets.push(vec![*first]);
-        }
-    }
-    if sets.is_empty() {
-        None
-    } else {
-        Some(sets)
-    }
-}
-
-fn extract_literal_runs(pattern: &str) -> Vec<String> {
-    let mut runs = Vec::new();
-    let mut cur = String::new();
-    let mut chars = pattern.chars().peekable();
-    let mut depth = 0i32;
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    match n {
-                        'd' | 's' | 'w' | 'b' | 'D' | 'S' | 'W' | 'B' | 'n' | 't' | 'r' | '0'
-                        | 'x' | 'u' | 'p' => {
-                            if cur.len() >= 3 && depth == 0 {
-                                runs.push(std::mem::take(&mut cur));
-                            } else {
-                                cur.clear();
-                            }
-                        }
-                        other => {
-                            cur.push(other);
-                        }
-                    }
-                }
-            }
-            '(' => depth += 1,
-            ')' => depth = (depth - 1).max(0),
-            '[' => {
-                let mut d = 1;
-                while let Some(c2) = chars.next() {
-                    match c2 {
-                        '[' => d += 1,
-                        ']' => {
-                            d -= 1;
-                            if d == 0 {
-                                break;
-                            }
-                        }
-                        '\\' => {
-                            chars.next();
-                        }
-                        _ => {}
-                    }
-                }
-                if cur.len() >= 3 && depth == 0 {
-                    runs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-            }
-            '.' | '*' | '+' | '?' | '{' | '}' | '|' | '^' | '$' => {
-                if cur.len() >= 3 && depth == 0 {
-                    runs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-            }
-            other => cur.push(other),
-        }
-    }
-    if cur.len() >= 3 && depth == 0 {
-        runs.push(cur);
-    }
-    runs
-}
-
-fn expand_case_variants(sets: &[Vec<u32>], case_insensitive: bool) -> Vec<Vec<u32>> {
-    if !case_insensitive {
-        return sets.to_vec();
-    }
-    sets.iter()
-        .map(|alts| {
-            let mut out: Vec<u32> = Vec::new();
-            for &g in alts {
-                let b0 = (g >> 16) as u8;
-                let b1 = (g >> 8) as u8;
-                let b2 = g as u8;
-                if b0.is_ascii_lowercase() && b1.is_ascii_lowercase() && b2.is_ascii_lowercase() {
-                    for m0 in [b0, b0.to_ascii_uppercase()] {
-                        for m1 in [b1, b1.to_ascii_uppercase()] {
-                            for m2 in [b2, b2.to_ascii_uppercase()] {
-                                out.push((m0 as u32) << 16 | (m1 as u32) << 8 | m2 as u32);
-                            }
-                        }
-                    }
-                } else {
-                    out.push(g);
-                }
-            }
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect()
+/// Best first. Says whether some were left out.
+fn keep_best(results: &mut Vec<SearchResult>, max: usize) -> bool {
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.repo.cmp(&b.repo))
+    });
+    let more = results.len() > max;
+    results.truncate(max);
+    more
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -886,37 +575,10 @@ fn score_doc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn doc(repo: &str, path: &str, content: &str) -> (String, String, Vec<u8>) {
         (repo.into(), path.into(), content.as_bytes().to_vec())
-    }
-
-    #[test]
-    fn trigram_extraction() {
-        let grams = trigrams_of(b"abcd");
-        assert_eq!(grams.len(), 2);
-        assert_eq!(
-            grams[0].0,
-            (b'a' as u32) << 16 | (b'b' as u32) << 8 | b'c' as u32
-        );
-    }
-
-    #[test]
-    fn trigram_short_input() {
-        assert!(trigrams_of(b"ab").is_empty());
-        assert!(trigrams_of(b"").is_empty());
-    }
-
-    #[test]
-    fn posting_roundtrip() {
-        let mut pl = PostingList::default();
-        pl.add(1, 10);
-        pl.add(1, 20);
-        pl.add(5, 0);
-        pl.add(1000, 65535);
-        let bytes = pl.encode();
-        let back = PostingList::decode(&bytes).unwrap();
-        assert_eq!(pl, back);
     }
 
     #[test]
@@ -959,6 +621,17 @@ mod tests {
             .unwrap();
         assert_eq!(out.results.len(), 1);
         assert!(out.results[0].path.ends_with("a.rs"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_all_utf8_is_searched_too() {
+        let files = [("a.py", &b"caf\xe9 url_for\n"[..]), ("b.py", &b"other\n"[..])];
+        let docs = files.map(|(path, text)| ("o/r".to_string(), path.to_string(), text.to_vec()));
+        let index = TrigramIndex::build(docs).unwrap();
+        for pattern in ["url_for", "(url_for)?", "caf\u{FFFD}", r"\u{fffd} url"] {
+            let found = index.search_regex(pattern, &Filters::default(), 9).unwrap().results;
+            assert!(found.iter().any(|r| r.path == "a.py"), "{pattern}");
+        }
     }
 
     #[test]
@@ -1126,16 +799,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stats.docs_reindexed, 1);
-        let old_grams: HashSet<u32> = trigrams_of(b"unique_content_word_7 filler text here\n")
-            .iter()
-            .map(|t| t.0)
-            .collect();
-        let new_grams: HashSet<u32> = trigrams_of(b"unique_content_word_7 changed filler\n")
-            .iter()
-            .map(|t| t.0)
-            .collect();
-        let union: HashSet<_> = old_grams.union(&new_grams).collect();
-        assert!(stats.postings_touched <= (union.len() + new_grams.len()) as u64);
+        let old = grams(b"unique_content_word_7 filler text here\n").len();
+        let new = grams(b"unique_content_word_7 changed filler\n").len();
+        assert_eq!(stats.postings_touched, (old + new) as u64);
     }
 
     #[test]
@@ -1220,6 +886,178 @@ mod tests {
             .unwrap();
         assert_eq!(a.results.len(), b.results.len());
         assert_eq!(loaded.doc_count(), 2);
+    }
+
+    fn paths(out: &SearchOutcome) -> Vec<String> {
+        let mut paths: Vec<String> = out.results.iter().map(|r| r.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Files that differ in one letter, one case or one optional part, so a
+    /// filter that asks for too much drops one of them.
+    fn near_misses() -> Vec<(String, String, Vec<u8>)> {
+        [
+            "url_for", "url_fo", "url_forx", "url_fortt", "URL_FOR", "Url_For", "_struct", "url_for_struct",
+            "deserialize_struct", "serialize_struct", "a_struct", "abcdefghijkl_struct", "ab", "abc", "abcc",
+            "bcd", "colour", "Color", "colr", "gray", "stop", "\u{17F}top", "\u{212A}elvin", "kelvin",
+            "caf\u{E9}", "CAF\u{C9}", "foo.bar", "foobar", "barbaz", "foobarbaz", "xxx", "xx", "one two",
+            "one\ntwo", "get_attr", "del_attr", "attr", "", "TIMEOUT retry", "retry\r\nbackoff\r\n",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| doc("t/t", &format!("f{i}.txt"), text))
+        .collect()
+    }
+
+    #[test]
+    fn every_matching_file_is_found() {
+        let docs = near_misses();
+        let built = TrigramIndex::build(docs.clone()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        built.save(tmp.path()).unwrap();
+        let loaded = TrigramIndex::load(tmp.path()).unwrap();
+        for p in [
+            "url_for", "url_forx?", "url_fort*", "url_fort+", "(url_for)?_struct", "(?i)Url_For", "(?i:url)_for",
+            "deserialize_struct|url_for", "(deserialize|serialize)_struct", "[a-z]{10,20}_struct", "(abc)", "abc?",
+            "abc{2}", "abc{0,2}", "a|bcd", "ab|bcd", "colou?r", "[Cc]olou?r|gray", "(?i)stop", "(?i)KELVIN",
+            "(?i)caf\u{E9}", "caf(\u{E9}|\u{E8})", r"foo\.bar", "foo.bar", "(foo)?barbaz", "(foo|)barbaz", "x{3}", "x{2,}x",
+            "^two", "one$", "(?s)one.two", "one\ntwo", r"(get|set|del)_attr", "timeout|retry|backoff", r"\x61bc",
+            "(ab|cd)c", "(foo)*", "(?i)(url|foo)_?(for|bar)", r"\bbar", "retry$", "[ab][bc][cd]", "abc|", "no_such_text",
+        ] {
+            let re = regex::Regex::new(p).unwrap();
+            let mut want: Vec<String> = docs
+                .iter()
+                .filter(|d| std::str::from_utf8(&d.2).unwrap().lines().any(|l| re.is_match(l)))
+                .map(|d| d.1.clone())
+                .collect();
+            want.sort();
+            for index in [&built, &loaded] {
+                let out = index.search_regex(p, &Filters::default(), 1000).unwrap_or_else(|e| panic!("{p}: {e}"));
+                assert_eq!(paths(&out), want, "{p}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_reads_only_files_that_have_the_text() {
+        let mut docs: Vec<_> = (0..300).map(|i| doc("a/b", &format!("f{i}.rs"), "deserialize_map\n")).collect();
+        docs.push(doc("a/b", "one.rs", "deserialize_struct\n"));
+        docs.push(doc("a/b", "two.rs", "url_for\n"));
+        let idx = TrigramIndex::build(docs).unwrap();
+        for (p, reads) in [("deserialize_struct", 1), ("deserialize_struct|url_for", 2), ("(de)?serialize_struct", 1), ("(?i)URL_for", 1)] {
+            assert_eq!(idx.search_regex(p, &Filters::default(), 10).unwrap().candidates_scanned, reads, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_group_costs_the_same_however_often_a_file_has_it() {
+        let saved = |text: String| {
+            let tmp = tempfile::tempdir().unwrap();
+            TrigramIndex::build(vec![doc("a/b", "a.rs", &text)]).unwrap().save(tmp.path()).unwrap();
+            let file = std::fs::read_dir(tmp.path()).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("postings-"));
+            file.unwrap().metadata().unwrap().len()
+        };
+        assert_eq!(saved("abcabcab".into()), saved("abc".repeat(10_000)));
+    }
+
+    #[test]
+    fn a_loaded_index_has_no_text_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        TrigramIndex::build(near_misses()).unwrap().save(tmp.path()).unwrap();
+        let loaded = TrigramIndex::load(tmp.path()).unwrap();
+        assert!(loaded.docs.values().all(|d| matches!(d.text, Text::Saved { .. })));
+        for (_, path, bytes) in near_misses() {
+            let id = loaded.docs().find(|d| d.path == path).unwrap().id;
+            assert_eq!(loaded.text(id).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_loaded_index_can_be_updated_and_saved_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        for old in [false, true] {
+            let first = tmp.path().join(format!("first-{old}"));
+            let built = TrigramIndex::build(vec![
+                doc("a/b", "keep.rs", "shared keep\n"),
+                doc("a/b", "change.rs", "shared before\n"),
+                doc("c/d", "drop.rs", "shared drop\n"),
+            ])
+            .unwrap();
+            if old { store::save_version_1(&built, &first) } else { built.save(&first).unwrap() }
+            let mut idx = TrigramIndex::load(&first).unwrap();
+            assert_eq!(idx.update_doc("a/b", "change.rs", b"shared after\n".to_vec()).unwrap().docs_reindexed, 1);
+            idx.update_doc("a/b", "new.rs", b"shared new\n".to_vec()).unwrap();
+            assert_eq!(idx.remove_repo("c/d").docs_reindexed, 1);
+            // Into its own folder and into another one.
+            idx.save(&first).unwrap();
+            let second = tmp.path().join(format!("second-{old}"));
+            idx.save(&second).unwrap();
+            for index in [&idx, &TrigramIndex::load(&first).unwrap(), &TrigramIndex::load(&second).unwrap()] {
+                let found = |p: &str| paths(&index.search_literal(p, &Filters::default(), 10).unwrap());
+                assert_eq!(found("shared"), ["change.rs", "keep.rs", "new.rs"]);
+                assert_eq!(found("after"), ["change.rs"]);
+                assert!(found("before").is_empty() && found("drop").is_empty());
+                assert_eq!(index.doc_count(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_of_version_1_gives_the_same_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = TrigramIndex::build(near_misses()).unwrap();
+        store::save_version_1(&built, tmp.path());
+        assert_eq!(saved_version(tmp.path()), Some(1));
+        let old = TrigramIndex::load(tmp.path()).unwrap();
+        for p in ["url_for", "(?i)url_for", "abc|struct", "(foo)?bar"] {
+            let ask = |i: &TrigramIndex| i.search_regex(p, &Filters::default(), 100).unwrap().results;
+            assert_eq!(ask(&old), ask(&built), "{p}");
+        }
+        // A new build takes its place and its files.
+        built.save(tmp.path()).unwrap();
+        assert_eq!(saved_version(tmp.path()), Some(INDEX_VERSION));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_new_build_does_not_change_an_open_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        TrigramIndex::build(vec![doc("a/b", "a.rs", "needle one\n")]).unwrap().save(tmp.path()).unwrap();
+        let open = TrigramIndex::load(tmp.path()).unwrap();
+        TrigramIndex::build(vec![doc("c/d", "b.rs", "other text, longer\n")]).unwrap().save(tmp.path()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(paths(&open.search_literal("needle", &Filters::default(), 10).unwrap()), ["a.rs"]);
+        drop(open);
+        let new = TrigramIndex::load(tmp.path()).unwrap();
+        assert_eq!(paths(&new.search_literal("other", &Filters::default(), 10).unwrap()), ["b.rs"]);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 4, "one build is left");
+    }
+
+    #[test]
+    fn a_damaged_index_does_not_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        TrigramIndex::build(near_misses()).unwrap().save(tmp.path()).unwrap();
+        for entry in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+            let whole = std::fs::read(entry.path()).unwrap();
+            std::fs::write(entry.path(), &whole[..whole.len() - 1]).unwrap();
+            assert!(TrigramIndex::load(tmp.path()).is_err(), "{:?} cut", entry.file_name());
+            std::fs::remove_file(entry.path()).unwrap();
+            assert!(TrigramIndex::load(tmp.path()).is_err(), "{:?} gone", entry.file_name());
+            std::fs::write(entry.path(), &whole).unwrap();
+        }
+        assert!(TrigramIndex::load(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn the_best_are_kept_when_there_are_many() {
+        let docs = (0..2000).map(|i| doc("a/b", &format!("{i:04}.rs"), &"needle\n".repeat(1 + i * 7 % 50)));
+        let idx = TrigramIndex::build(docs).unwrap();
+        let all = idx.search_literal("needle", &Filters::default(), 5000).unwrap();
+        let few = idx.search_literal("needle", &Filters::default(), 20).unwrap();
+        assert_eq!((all.results.len(), all.truncated), (2000, false));
+        assert!(few.truncated);
+        assert_eq!(few.results[..], all.results[..20]);
     }
 
     #[test]

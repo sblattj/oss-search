@@ -2169,7 +2169,7 @@ version = "0.8.0"
 dependencies = [
  "rayon",
  "regex",
- "rusqlite",
+ "regex-syntax",
  "serde",
  "serde_json",
  "tempfile",

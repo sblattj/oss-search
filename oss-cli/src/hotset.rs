@@ -1,6 +1,6 @@
 //! `oss-cli hotset build`: the staged, resumable local hot-set builder.
 //!
-//! Stages: clone (blobless depth-1 git clones via `oss_corpus::CloneCoordinator`)
+//! Stages: clone (depth-1 git clones via `oss_corpus::CloneCoordinator`)
 //! -> ingest (CasStore + dedup + license via `oss_corpus::CorpusIngestor`)
 //! -> index (trigram index via `oss_index::TrigramIndex`)
 //! -> semantic (chunk + embed via `oss_semantic`, real vectors only when
@@ -354,9 +354,12 @@ pub fn run(args: &HotsetBuildArgs) -> i32 {
     // ones, so an older index gets them without cloning again.
     let whole_names: Vec<String> = ingested.iter().map(|name| whole_name(&home, name)).collect();
     let index_dir = home.join("index");
-    let index_fresh = state.index.as_ref().is_some_and(|ix| {
-        ix.repos == whole_names && index_dir.join("manifest.json").is_file()
-    });
+    let index_version = oss_index::saved_version(&index_dir);
+    let index_fresh = index_version == Some(oss_index::INDEX_VERSION)
+        && state.index.as_ref().is_some_and(|ix| ix.repos == whole_names);
+    if let Some(old) = index_version.filter(|v| *v != oss_index::INDEX_VERSION) {
+        eprintln!("[index] the index has the old format {old}; building it again from the clones, which needs less memory to search");
+    }
     let index_docs;
     if index_fresh {
         index_docs = state.index.as_ref().map(|ix| ix.docs).unwrap_or(0);

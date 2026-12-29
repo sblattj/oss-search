@@ -64,8 +64,8 @@ pub fn default_index_dir() -> PathBuf {
 /// [`SearchEngine`] over a locally built hot-set index.
 ///
 /// Search runs on the loaded [`TrigramIndex`]; repo/file/docs/profile tools
-/// read the saved snapshot (the `docs.json` manifest plus lazy `doc_N.bin`
-/// content reads) so `oss_repo_tree` and `oss_fetch_file` degrade
+/// read the saved snapshot (its list of files, and their texts from disk when
+/// they are asked for) so `oss_repo_tree` and `oss_fetch_file` degrade
 /// truthfully to typed `NotFound` errors when a repo or path is not in the
 /// snapshot.
 pub struct HotsetEngine {
@@ -91,27 +91,10 @@ impl HotsetEngine {
     /// reason when the directory is missing, unreadable, or a manifest
     /// version this engine does not understand.
     pub fn open(index_dir: &Path) -> Result<Self, String> {
-        let manifest_path = index_dir.join("manifest.json");
-        let manifest: Value = serde_json::from_slice(
-            &std::fs::read(&manifest_path)
-                .map_err(|e| format!("read {}: {e}", manifest_path.display()))?,
-        )
-        .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
-        let version = manifest["version"].as_u64().unwrap_or(0);
-        if version != 1 {
-            return Err(format!(
-                "unsupported hot-set manifest version {version} (expected 1)"
-            ));
-        }
-        let metas: Vec<DocMeta> = serde_json::from_slice(
-            &std::fs::read(index_dir.join("docs.json"))
-                .map_err(|e| format!("read docs.json: {e}"))?,
-        )
-        .map_err(|e| format!("parse docs.json: {e}"))?;
-        let index = TrigramIndex::load(index_dir).map_err(|e| format!("load index: {e}"))?;
+        let index = TrigramIndex::load(index_dir).map_err(|e| e.to_string())?;
         let mut repos: BTreeMap<String, Vec<DocMeta>> = BTreeMap::new();
-        for meta in metas {
-            repos.entry(meta.repo.clone()).or_default().push(meta);
+        for meta in index.docs() {
+            repos.entry(meta.repo.clone()).or_default().push(meta.clone());
         }
         for docs in repos.values_mut() {
             docs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -170,12 +153,9 @@ impl HotsetEngine {
     /// Read one snapshot file. The trigram admission gate already rejected
     /// NUL-containing bytes; lossy decoding is a final display safety net.
     fn read_doc(&self, meta: &DocMeta) -> Result<String, ToolError> {
-        let bytes =
-            std::fs::read(self.index_dir.join(format!("doc_{}.bin", meta.id))).map_err(|e| {
-                ToolError::Engine {
-                    message: format!("read snapshot blob for {}:{}: {e}", meta.repo, meta.path),
-                }
-            })?;
+        let bytes = self.index.text(meta.id).map_err(|e| ToolError::Engine {
+            message: format!("read snapshot blob for {}:{}: {e}", meta.repo, meta.path),
+        })?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -330,8 +310,7 @@ impl HotsetEngine {
 
         // Per-file merge across probes, local_index attribution. Literal
         // probes are lowercased for the index call: the tool surface has no
-        // case flag and the live-engine default is case-insensitive, and
-        // the trigram case expansion only grows lowercase grams. Regex
+        // case flag and the live-engine default is case-insensitive. Regex
         // probes stay case-sensitive (lowercasing a pattern would rewrite
         // character classes).
         let mut left_out = false;

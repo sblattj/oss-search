@@ -165,6 +165,17 @@ fn hotset_build_indexes_fixtures_and_resumes() {
         run2.elapsed,
         run1.elapsed
     );
+
+    // ---- run 3: an index in the format of versions before 0.9.0 ----
+    let manifest = home.join("index/manifest.json");
+    std::fs::write(&manifest, r#"{"docs":4,"version":1}"#).unwrap();
+    let run3 = build(&home, &repos, &["--no-semantic"]);
+    assert_eq!(run3.code, Some(0), "run 3 failed:\n{}", run3.stderr);
+    let lines = run3.stderr.lines().filter(|l| l.contains("old format 1")).count();
+    assert_eq!(lines, 1, "{}", run3.stderr);
+    assert!(run3.stderr.contains("[clone] 2/2 up to date"), "{}", run3.stderr);
+    assert_eq!(oss_index::saved_version(&home.join("index")), Some(oss_index::INDEX_VERSION));
+    assert_eq!(TrigramIndex::load(&home.join("index")).unwrap().docs().count(), 4);
 }
 
 /// The index has whole names, so `--repo-filter owner/name` finds them. An
@@ -190,8 +201,8 @@ fn index_has_the_owner_of_a_github_repo() {
     };
     let build = ["hotset", "build", "--repos", "acme/fx-alpha,acme/fx-beta", "--no-semantic"];
     let names = || -> std::collections::BTreeSet<String> {
-        let docs: Vec<Value> = serde_json::from_slice(&std::fs::read(home.join("index/docs.json")).unwrap()).unwrap();
-        docs.iter().map(|d| d["repo"].as_str().unwrap().to_string()).collect()
+        let index = TrigramIndex::load(&home.join("index")).unwrap();
+        index.docs().map(|d| d.repo.clone()).collect()
     };
     let whole = ["acme/fx-alpha", "acme/fx-beta"].map(String::from).into();
     run(&build);
